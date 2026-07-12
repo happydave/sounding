@@ -5307,6 +5307,16 @@ mod tests {
             Catalog::merge(&[&p1], &[&s_dup]),
             Err(ContentError::DuplicateSource { .. })
         ));
+        // Duplicate pack id (pack vs pack) — refused by the same one-namespace
+        // check before any record collection, never last-wins; the carried id
+        // names the collision (WI 900). Record ids are distinct so the failure
+        // can only come from the source-id check, not `DuplicateId`.
+        let dup_a = pack_named("alpha", "", r#"Resource(( id: "ore_a" )),"#);
+        let dup_b = pack_named("alpha", "", r#"Resource(( id: "ore_b" )),"#);
+        match Catalog::merge(&[&dup_a, &dup_b], &[]) {
+            Err(ContentError::DuplicateSource { id }) => assert_eq!(id, "alpha"),
+            other => panic!("expected DuplicateSource, got {other:?}"),
+        }
         // Duplicate record definition across packs.
         let pa = pack_named("alpha", "", r#"Resource(( id: "fuel" )),"#);
         let pb = pack_named("beta", "", r#"Resource(( id: "fuel" )),"#);
