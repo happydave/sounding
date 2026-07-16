@@ -55,6 +55,7 @@ mod floating_origin;
 mod flooding_scene;
 mod gallery_scene;
 mod gamepad;
+mod generate_system_cli;
 mod ground;
 mod harbor_scene;
 mod harness_fixture;
@@ -177,6 +178,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("export-body") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(export_cli::run(&args));
+    }
+    // `sounding generate-system` (WI 946): generate a whole system from a
+    // star + seed as a self-verified pack + system document; same dispatch.
+    if std::env::args().nth(1).as_deref() == Some("generate-system") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(generate_system_cli::run(&args));
     }
     // Toys 1–3 keep running headless: the on-rails orbit and the runtime bus stay
     // live so the companion still works, whichever scene is shown. All SI (WI 527):

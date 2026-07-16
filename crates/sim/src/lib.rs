@@ -65,6 +65,7 @@ pub mod surface_field;
 pub mod surface_mesh;
 pub mod surface_scan;
 pub mod system;
+pub mod system_emit;
 pub mod system_library;
 pub mod telemetry;
 pub mod terrain;

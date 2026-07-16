@@ -129,6 +129,35 @@
             ocean_surface_density_min: 950.0, ocean_surface_density_max: 1100.0,
             ocean_temperature_min: 275.0, ocean_temperature_max: 300.0,
         )),
+        // The abstract gas-giant base (WI 946, universe-gen slice 4): authored
+        // medium intent for an H₂/He envelope at the **1-bar reference
+        // radius** (a giant's `radius` is defined at the 1-bar level —
+        // pressure is the reference-level convention, not a surface). Data
+        // only: `abstract: true` makes it an inheritance target, never a
+        // catalog entry, so no existing golden moves and there is no sampler
+        // arm (a first-class sampled gas-giant archetype is a deferred
+        // recipes-design touch). `greenhouse_delta_t: 0.0` — internal heat is
+        // unmodeled (the WI 942 tidal-heat deferral's sibling).
+        // `rotation_period` 36000 s (10 h) is the Jupiter-class placeholder
+        // for unlocked giants; `bond_albedo` 0.34 is the Jupiter-class
+        // default (the system emitter overrides it per child from its own
+        // pinned stream). Children author `mu`, `radius`,
+        // `nominal_insolation`, `bond_albedo`, `surface_seed`, and (locked
+        // giants) `rotation_period`.
+        BodyRecipe((
+            id: "gas-giant",
+            name: "Gas Giant",
+            abstract: true,
+            atmosphere_surface_pressure: 101325.0,
+            mean_molar_mass: 0.0023,
+            greenhouse_delta_t: 0.0,
+            bond_albedo: 0.34,
+            rotation_period: 36000.0,
+            ocean_surface_density: 0.0,
+            ocean_density_gradient: 0.0,
+            ocean_temperature: 0.0,
+            surface_seed: 0,
+        )),
         // Stellar archetypes (WI 943): class-band records over the sampled
         // independent trio (mass [solar masses], age [Gyr], metallicity
         // [Fe/H dex]); luminosity/temperature/radius/lifetime/HZ are DERIVED

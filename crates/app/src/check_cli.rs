@@ -7,13 +7,14 @@
 //! failures (and a usage error) are nonzero. Read-only by construction: the
 //! engine renders strings; nothing here writes.
 
-use sounding_sim::check::{check_report, SaveCheck};
+use sounding_sim::check::{check_report, system_report, SaveCheck};
 use sounding_sim::content::{self, Catalog};
+use sounding_sim::system_library;
 use sounding_sim::world_save;
 use std::path::PathBuf;
 
 /// Parsed `check` arguments: `sounding check [recipe-id] [--pack FILE ...]
-/// [--save FILE]`.
+/// [--save FILE] [--system FILE]`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CheckArgs {
     /// Narrow the report to one body recipe.
@@ -22,9 +23,13 @@ pub struct CheckArgs {
     pub packs: Vec<PathBuf>,
     /// A world save to classify against the composed catalog.
     pub save: Option<PathBuf>,
+    /// A system document to compile against the composed catalog (WI 946):
+    /// appends the placed system section to the report.
+    pub system: Option<PathBuf>,
 }
 
-pub const USAGE: &str = "usage: sounding check [recipe-id] [--pack FILE ...] [--save FILE]";
+pub const USAGE: &str =
+    "usage: sounding check [recipe-id] [--pack FILE ...] [--save FILE] [--system FILE]";
 
 /// Parse the arguments after `check`. Pure (unit-tested); unknown flags and
 /// duplicate positionals are usage errors (nonzero exit, per review).
@@ -41,6 +46,11 @@ pub fn parse_args(args: &[String]) -> Result<CheckArgs, String> {
                 Some(path) if parsed.save.is_none() => parsed.save = Some(PathBuf::from(path)),
                 Some(_) => return Err("--save given twice".into()),
                 None => return Err("--save requires a file path".into()),
+            },
+            "--system" => match it.next() {
+                Some(path) if parsed.system.is_none() => parsed.system = Some(PathBuf::from(path)),
+                Some(_) => return Err("--system given twice".into()),
+                None => return Err("--system requires a file path".into()),
             },
             flag if flag.starts_with("--") => return Err(format!("unknown flag `{flag}`")),
             id if parsed.recipe.is_none() => parsed.recipe = Some(id.to_string()),
@@ -112,13 +122,40 @@ pub fn run(args: &[String]) -> i32 {
             if payload.is_some() && save_slice.is_none() {
                 println!("world save: no scenario state (no body records to check)");
             }
-            0
         }
         Err(e) => {
             eprintln!("{e}");
-            1
+            return 1;
         }
     }
+
+    // The system section (WI 946): load the document, compile it against the
+    // composed catalog, append the placed report. Warnings exit 0 — only the
+    // typed load/compose/compile errors are nonzero (the existing tiers).
+    if let Some(path) = &parsed.system {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("cannot read system {}: {e}", path.display());
+                return 1;
+            }
+        };
+        let system = match system_library::system_from_document(&text) {
+            Ok(system) => system,
+            Err(e) => {
+                eprintln!("cannot load system {}: {e}", path.display());
+                return 1;
+            }
+        };
+        match system_report(&catalog, &system) {
+            Ok(output) => print!("{}", output.text),
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -135,6 +172,8 @@ mod tests {
             "b.ron",
             "--save",
             "w.json",
+            "--system",
+            "s.json",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -145,6 +184,7 @@ mod tests {
                 recipe: Some("earthlike".into()),
                 packs: vec!["a.ron".into(), "b.ron".into()],
                 save: Some("w.json".into()),
+                system: Some("s.json".into()),
             }
         );
         assert_eq!(parse_args(&[]).unwrap(), CheckArgs::default());
@@ -156,8 +196,10 @@ mod tests {
             vec!["--nope".to_string()],
             vec!["--pack".to_string()],
             vec!["--save".to_string()],
+            vec!["--system".to_string()],
             vec!["a".to_string(), "b".to_string()],
             vec!["--save".into(), "x".into(), "--save".into(), "y".into()],
+            vec!["--system".into(), "x".into(), "--system".into(), "y".into()],
         ] {
             assert!(parse_args(&bad).is_err(), "{bad:?}");
         }

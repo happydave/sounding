@@ -29,6 +29,7 @@ use crate::body_derive;
 use crate::body_digest::{digest_hex, BODY_OUTPUT_VERSION};
 use crate::bodygen;
 use crate::content::{BodyRecipeRecord, Catalog, Entry, Record, SourceRef, StarRecord};
+use crate::placed;
 use crate::star_derive;
 use crate::world_save::{ContentIdentity, PackIdentity, SavedBodyRecord};
 use std::collections::BTreeMap;
@@ -739,6 +740,154 @@ fn save_report(
     warnings
 }
 
+/// Why a system check failed (WI 946): typed, non-panicking — the compose/
+/// compile error tiers stay nonzero at the CLI while section warnings exit 0.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SystemCheckError {
+    /// A system body references an asset id with no `BodyRecipe` record in
+    /// the composed catalog.
+    UnknownAsset(String),
+    /// The placed compile refused (structural or stellar — the existing
+    /// typed error tier).
+    Placed(crate::placed::PlacedError),
+}
+
+impl fmt::Display for SystemCheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SystemCheckError::UnknownAsset(id) => {
+                write!(
+                    f,
+                    "system references `{id}`: no body recipe in the composed catalog"
+                )
+            }
+            SystemCheckError::Placed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SystemCheckError {}
+
+/// The system section of the check report (WI 946, plan §F): build the asset
+/// list from the composed catalog's `BodyRecipe` records for every referenced
+/// asset id (unknown id ⇒ typed error), compile through
+/// [`crate::placed::compile_system`], and render per body — frame, asset id,
+/// governing `a` (m and AU), `e`, the record's inert flag tags
+/// (locked/stripped/migrated) when present, flux, and placed vs intrinsic
+/// surface temperature. One warning class (the check philosophy —
+/// legal-but-worth-eyes): a placed body whose placed temperature deviates
+/// from intrinsic beyond representation tolerance — exactly the
+/// post-hand-move divergence C3 anticipates. Freshly generated systems
+/// report zero such warnings (C3 rule-1 bit-identity); a hand-moved orbit
+/// warns.
+pub fn system_report(
+    catalog: &Catalog,
+    system: &crate::system::System,
+) -> Result<CheckOutput, SystemCheckError> {
+    // Assets: every referenced record, catalog-resolved (recipe-backed only —
+    // the placed posture).
+    let mut assets: Vec<crate::body_asset::BodyAsset> = Vec::new();
+    for body in &system.bodies {
+        if assets.iter().any(|a| a.id == body.asset_id) {
+            continue;
+        }
+        match catalog.get(&body.asset_id).map(|e| &e.record) {
+            Some(Record::BodyRecipe(r)) => assets.push(r.body.clone()),
+            _ => return Err(SystemCheckError::UnknownAsset(body.asset_id.clone())),
+        }
+    }
+    let compiled =
+        placed::compile_system(system, &assets, catalog).map_err(SystemCheckError::Placed)?;
+
+    let mut out = String::new();
+    let mut warnings = 0usize;
+    out.push_str(&format!(
+        "\n== system `{}` — {} ==\n",
+        system.id, system.name
+    ));
+    match &system.primary {
+        Some(primary) => {
+            // compile_system validated the reference; render its luminosity.
+            if let Some(Record::Star(s)) = catalog.get(&primary.star).map(|e| &e.record) {
+                out.push_str(&format!(
+                    "  primary: {} (L {} Lsun)\n",
+                    primary.star, s.star.luminosity
+                ));
+            }
+        }
+        None => out.push_str("  primary: (star-less — no placed views)\n"),
+    }
+    out.push_str(&format!(
+        "  bodies: {} ({} placed)\n",
+        system.bodies.len(),
+        compiled.views.len()
+    ));
+
+    let mut bodies: Vec<&crate::system::SystemBody> = system.bodies.iter().collect();
+    bodies.sort_by_key(|b| b.frame.0);
+    for body in bodies {
+        match &body.placement {
+            crate::system::Placement::Root => {
+                out.push_str(&format!(
+                    "  frame {}: {} (root — the primary's seat, no view)\n",
+                    body.frame.0, body.asset_id
+                ));
+            }
+            crate::system::Placement::Orbiting { orbit, .. } => {
+                // The record's inert flag tags, rendered when present.
+                let flags = match catalog.get(&body.asset_id).map(|e| &e.record) {
+                    Some(Record::BodyRecipe(r)) => {
+                        let hits: Vec<&str> = ["locked", "stripped", "migrated"]
+                            .iter()
+                            .copied()
+                            .filter(|t| r.tags.iter().any(|tag| tag == t))
+                            .collect();
+                        if hits.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · tags {}", hits.join(","))
+                        }
+                    }
+                    _ => String::new(),
+                };
+                out.push_str(&format!(
+                    "  frame {}: {} · a {} m ({} AU) · e {}{flags}\n",
+                    body.frame.0,
+                    body.asset_id,
+                    orbit.semi_major_axis,
+                    orbit.semi_major_axis / crate::system_emit::AU_M,
+                    orbit.eccentricity
+                ));
+                if let Some(view) = compiled.view(body.frame) {
+                    let intrinsic = match catalog.get(&body.asset_id).map(|e| &e.record) {
+                        Some(Record::BodyRecipe(r)) => r.body.fluid_medium.atmosphere_temperature,
+                        _ => unreachable!("assets were catalog-resolved above"),
+                    };
+                    let placed_t = view.medium.atmosphere_temperature;
+                    out.push_str(&format!(
+                        "      flux {} W/m² · T placed {} K / intrinsic {} K\n",
+                        view.flux, placed_t, intrinsic
+                    ));
+                    if relative_deviation(placed_t, intrinsic) > PIN_MATCH_RTOL {
+                        out.push_str(&format!(
+                            "  WARN {}: placed temperature {} K deviates from intrinsic \
+                             {} K — the orbit no longer matches the recipe's authored \
+                             insolation (a hand-moved orbit, or retuned content)\n",
+                            body.asset_id, placed_t, intrinsic
+                        ));
+                        warnings += 1;
+                    }
+                }
+            }
+        }
+    }
+    out.push_str(&format!("{warnings} system warning(s)\n"));
+    Ok(CheckOutput {
+        text: out,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,6 +906,105 @@ mod tests {
     fn report(pack_text: &str) -> CheckOutput {
         let catalog = Catalog::merge(&[pack_text], &[]).unwrap();
         check_report(&catalog, None, None).unwrap()
+    }
+
+    // --- WI 946: the system section (`check --system`) ---
+
+    /// A generated system + the catalog it composes under (sol @ 11 — the
+    /// full-mapping seed: giants, icy, stripped, locked, migrated).
+    fn generated_fixture() -> (crate::system_emit::GeneratedSystem, Catalog) {
+        let gen = crate::system_emit::generate_system(
+            &[content::embedded_pack_source()],
+            "sol",
+            11,
+            None,
+            None,
+        )
+        .unwrap();
+        let catalog =
+            Catalog::compose(&[content::embedded_pack_source(), &gen.pack], &[], &[]).unwrap();
+        (gen, catalog)
+    }
+
+    /// §F: a freshly generated system checks with the section rendered and 0
+    /// system warnings (C3 rule-1 bit-identity — placed == intrinsic).
+    #[test]
+    fn generated_system_checks_clean_with_the_section_rendered() {
+        let (gen, catalog) = generated_fixture();
+        let output = system_report(&catalog, &gen.system).unwrap();
+        assert_eq!(output.warnings, 0, "{}", output.text);
+        assert!(output
+            .text
+            .contains(&format!("== system `{}`", gen.system.id)));
+        assert!(output.text.contains("primary: sol (L 1 Lsun)"));
+        assert!(
+            output.text.contains("(root — the primary's seat, no view)"),
+            "{}",
+            output.text
+        );
+        assert!(output.text.contains("flux "), "{}", output.text);
+        assert!(output.text.contains(" AU) · e "), "{}", output.text);
+        // Seed 11 carries flagged planets — the inert tags render.
+        assert!(output.text.contains("tags "), "{}", output.text);
+        assert!(
+            output.text.contains("0 system warning(s)"),
+            "{}",
+            output.text
+        );
+    }
+
+    /// §F: a hand-doubled semi-major axis diverges placed from intrinsic —
+    /// exactly one warning (the post-hand-move surface C3 anticipates).
+    #[test]
+    fn hand_moved_orbit_warns_exactly_once() {
+        let (gen, catalog) = generated_fixture();
+        let mut system = gen.system.clone();
+        for body in &mut system.bodies {
+            if let crate::system::Placement::Orbiting { orbit, .. } = &mut body.placement {
+                orbit.semi_major_axis *= 2.0;
+                break;
+            }
+        }
+        let output = system_report(&catalog, &system).unwrap();
+        assert_eq!(output.warnings, 1, "{}", output.text);
+        assert!(
+            output.text.contains("deviates from intrinsic"),
+            "{}",
+            output.text
+        );
+    }
+
+    /// §F: typed refusals — a missing body record and a bad star reference
+    /// (the placed error tier, surfaced).
+    #[test]
+    fn system_check_refusals_are_typed() {
+        let (gen, catalog) = generated_fixture();
+        let mut missing = gen.system.clone();
+        missing.bodies[0].asset_id = "nope".to_string();
+        assert!(matches!(
+            system_report(&catalog, &missing),
+            Err(SystemCheckError::UnknownAsset(id)) if id == "nope"
+        ));
+        let mut bad_star = gen.system.clone();
+        bad_star.primary.as_mut().unwrap().star = "nope".to_string();
+        assert!(matches!(
+            system_report(&catalog, &bad_star),
+            Err(SystemCheckError::Placed(
+                crate::placed::PlacedError::UnknownStar { .. }
+            ))
+        ));
+    }
+
+    /// §F: a star-less system still renders (no views, no flux lines).
+    #[test]
+    fn star_less_system_renders_without_views() {
+        let (gen, catalog) = generated_fixture();
+        let mut system = gen.system.clone();
+        system.primary = None;
+        let output = system_report(&catalog, &system).unwrap();
+        assert_eq!(output.warnings, 0);
+        assert!(output.text.contains("star-less"), "{}", output.text);
+        assert!(!output.text.contains("flux "), "{}", output.text);
     }
 
     /// A valid fixed recipe with `extra` fields spliced in.
