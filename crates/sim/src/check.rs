@@ -28,7 +28,8 @@
 use crate::body_derive;
 use crate::body_digest::{digest_hex, BODY_OUTPUT_VERSION};
 use crate::bodygen;
-use crate::content::{BodyRecipeRecord, Catalog, Entry, Record, SourceRef};
+use crate::content::{BodyRecipeRecord, Catalog, Entry, Record, SourceRef, StarRecord};
+use crate::star_derive;
 use crate::world_save::{ContentIdentity, PackIdentity, SavedBodyRecord};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -54,8 +55,8 @@ pub struct CheckOutput {
 /// typed, at composition or save parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckError {
-    /// The requested record id is not in the composed catalog (or is not a
-    /// body recipe).
+    /// The requested record id is not in the composed catalog (or is neither
+    /// a body recipe nor a star — the two reportable kinds since WI 943).
     UnknownRecipe(String),
 }
 
@@ -63,7 +64,7 @@ impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CheckError::UnknownRecipe(id) => {
-                write!(f, "no body recipe `{id}` in the composed catalog")
+                write!(f, "no body recipe or star `{id}` in the composed catalog")
             }
         }
     }
@@ -121,8 +122,20 @@ pub fn check_report(
             }
         })
         .collect();
+    let stars: Vec<(&str, &Entry, &StarRecord)> = catalog
+        .ids()
+        .filter_map(|id| {
+            let entry = catalog.get(id)?;
+            match &entry.record {
+                Record::Star(s) => Some((id, entry, s)),
+                _ => None,
+            }
+        })
+        .collect();
     if let Some(id) = only {
-        if !recipes.iter().any(|(rid, _, _)| *rid == id) {
+        let known = recipes.iter().any(|(rid, _, _)| *rid == id)
+            || stars.iter().any(|(sid, _, _)| *sid == id);
+        if !known {
             return Err(CheckError::UnknownRecipe(id.to_string()));
         }
     }
@@ -131,10 +144,11 @@ pub fn check_report(
     let mut warnings = 0usize;
 
     out.push_str(&format!(
-        "sounding check — catalog `{}` ({} records, {} body recipes)\n",
+        "sounding check — catalog `{}` ({} records, {} body recipes, {} stars)\n",
         catalog.pack_id,
         catalog.len(),
-        recipes.len()
+        recipes.len(),
+        stars.len()
     ));
     out.push_str(&format!("sources: {}\n", catalog.sources.join(", ")));
 
@@ -216,6 +230,14 @@ pub fn check_report(
         }
     }
 
+    // Star sections (WI 943), after the body recipes, in catalog (id) order.
+    for (id, entry, r) in &stars {
+        if only.is_some_and(|o| o != *id) {
+            continue;
+        }
+        star_section(&mut out, &mut warnings, id, entry, r);
+    }
+
     if let Some(save) = save {
         warnings += save_report(&mut out, catalog, save, &recipes);
     }
@@ -225,6 +247,188 @@ pub fn check_report(
         text: out,
         warnings,
     })
+}
+
+/// One star's report section (WI 943): mode, independents with units (drawn
+/// values with their stream tags on sampled records), every derived quantity
+/// with unit + pin annotation (winning source), the age/lifetime fraction and
+/// stage — plus the stellar plausibility warnings (the legal-but-worth-eyes
+/// tier): pin-vs-relation deviation (the same `star_derive` relations the
+/// resolver ran, recomputed from the **effective** upstream values), post-
+/// main-sequence age, mass outside the relations' calibrated range, an age
+/// above the universe's, an implausible metallicity.
+fn star_section(out: &mut String, warnings: &mut usize, id: &str, entry: &Entry, r: &StarRecord) {
+    let mut warn = |out: &mut String, text: String| {
+        out.push_str(&format!("  WARN {text}\n"));
+        *warnings += 1;
+    };
+    let s = &r.star;
+    let mode = if r.star.seed.is_some() {
+        "sampled"
+    } else {
+        "fixed"
+    };
+    out.push_str(&format!(
+        "\n== {id} — star ({mode}) · defined by pack `{}` ==\n",
+        entry.provenance.pack_id
+    ));
+
+    // Independents, with units; sampled draws carry their stream tags.
+    // Render order IS the drawn vocabulary (one source of truth with the
+    // sampler's stream tags).
+    let [f_mass, f_age, f_metallicity] = bodygen::STAR_DRAWN_FIELDS;
+    let independents: [(&str, f64, &str); 3] = [
+        (f_mass, s.mass, "Msun"),
+        (f_age, s.age, "Gyr"),
+        (f_metallicity, s.metallicity, "dex [Fe/H]"),
+    ];
+    match s.seed {
+        Some(seed) => {
+            out.push_str(&format!("  drawn independents (seed {seed}):\n"));
+            for (name, value, unit) in independents {
+                out.push_str(&format!(
+                    "    {name} = {value} {unit}  [stream {}]\n",
+                    bodygen::star_stream_tag(name)
+                ));
+            }
+        }
+        None => {
+            out.push_str("  independents:\n");
+            for (name, value, unit) in independents {
+                out.push_str(&format!("    {name} = {value} {unit}\n"));
+            }
+        }
+    }
+
+    // The derived set, pin-annotated (fixed arm only — sampled stars are
+    // never pinned; presence in field_provenance marks the pin).
+    let derived: [(&str, f64, &str); 6] = [
+        ("luminosity", s.luminosity, "Lsun"),
+        ("effective_temperature", s.effective_temperature, "K"),
+        ("radius", s.radius, "Rsun"),
+        ("main_sequence_lifetime", s.main_sequence_lifetime, "Gyr"),
+        ("habitable_zone_inner", s.habitable_zone_inner, "AU"),
+        ("habitable_zone_outer", s.habitable_zone_outer, "AU"),
+    ];
+    let pinned = |name: &str| s.seed.is_none() && entry.field_provenance.contains_key(name);
+    out.push_str("  derived:\n");
+    for (name, value, unit) in derived {
+        match (pinned(name), entry.field_provenance.get(name)) {
+            (true, Some(fp)) => out.push_str(&format!(
+                "    {name} = {value} {unit}  (pinned ← {})\n",
+                source_label(&fp.source)
+            )),
+            _ => out.push_str(&format!("    {name} = {value} {unit}\n")),
+        }
+    }
+    // The fraction is a display-only ratio — fixed 3 decimals reads cleanly
+    // (the raw f64 spelling of e.g. 4.6/10 is line noise) and stays
+    // deterministic; the exact values are on the lines above.
+    out.push_str(&format!(
+        "  stage: {} (age/lifetime {:.3})\n",
+        s.stage.label(),
+        s.age / s.main_sequence_lifetime
+    ));
+
+    // Pin-vs-relation deviation (the body report-1 mirror, same tolerance):
+    // every stellar pin is recomputable — mass and the effective (pinned-or-
+    // derived) luminosity/radius are always on the definition.
+    let mut deviation = |out: &mut String, field: &str, pin: f64, relation: f64| {
+        if relative_deviation(pin, relation) > PIN_MATCH_RTOL {
+            warn(
+                out,
+                format!("{id}: pinned {field} = {pin} deviates from its relation ({relation})"),
+            );
+        }
+    };
+    if pinned("luminosity") {
+        deviation(
+            out,
+            "luminosity",
+            s.luminosity,
+            star_derive::luminosity_from_mass(s.mass),
+        );
+    }
+    if pinned("radius") {
+        deviation(
+            out,
+            "radius",
+            s.radius,
+            star_derive::radius_from_mass(s.mass),
+        );
+    }
+    if pinned("effective_temperature") {
+        deviation(
+            out,
+            "effective_temperature",
+            s.effective_temperature,
+            star_derive::effective_temperature(s.luminosity, s.radius),
+        );
+    }
+    if pinned("main_sequence_lifetime") {
+        deviation(
+            out,
+            "main_sequence_lifetime",
+            s.main_sequence_lifetime,
+            star_derive::main_sequence_lifetime(s.mass, s.luminosity),
+        );
+    }
+    if pinned("habitable_zone_inner") {
+        deviation(
+            out,
+            "habitable_zone_inner",
+            s.habitable_zone_inner,
+            star_derive::habitable_zone_inner(s.luminosity),
+        );
+    }
+    if pinned("habitable_zone_outer") {
+        deviation(
+            out,
+            "habitable_zone_outer",
+            s.habitable_zone_outer,
+            star_derive::habitable_zone_outer(s.luminosity),
+        );
+    }
+
+    // Plausibility (legal-but-worth-eyes; exit stays 0).
+    if s.age >= s.main_sequence_lifetime {
+        warn(
+            out,
+            format!(
+                "{id}: post-main-sequence (age {} Gyr at/above lifetime {} Gyr) — \
+                 the relations assume main sequence",
+                s.age, s.main_sequence_lifetime
+            ),
+        );
+    }
+    if !(0.08..=20.0).contains(&s.mass) {
+        warn(
+            out,
+            format!(
+                "{id}: mass {} Msun outside [0.08, 20] (hydrogen burning / the \
+                 relations' calibrated range)",
+                s.mass
+            ),
+        );
+    }
+    if s.age > 14.0 {
+        warn(
+            out,
+            format!(
+                "{id}: age {} Gyr exceeds 14 (older than the universe)",
+                s.age
+            ),
+        );
+    }
+    if !(-4.0..=1.0).contains(&s.metallicity) {
+        warn(
+            out,
+            format!(
+                "{id}: metallicity {} dex outside [-4, +1] (implausible [Fe/H])",
+                s.metallicity
+            ),
+        );
+    }
 }
 
 /// Reports 1–3 on a fixed record: pin-vs-relation deviation, pin-shadowed
@@ -842,6 +1046,130 @@ mod tests {
         assert!(out.text.contains("== d1 — fixed"), "{}", out.text);
         assert!(out.text.contains("authored inputs:"), "{}", out.text);
         assert!(out.text.contains("layers: (none)"), "{}", out.text);
+    }
+
+    // --- WI 943: star sections ---
+
+    #[test]
+    fn canonical_star_sections_render_deterministically_and_stay_quiet() {
+        // The embedded catalog now carries 6 stars (5 archetypes + sol);
+        // determinism is re-pinned over the extended render, the canonical
+        // stellar family adds NO warnings (main-sequence-safe bands), and the
+        // sampled sections carry the star/<field> stream tags.
+        let catalog = content::embedded_catalog();
+        let a = check_report(catalog, None, None).unwrap();
+        let b = check_report(catalog, None, None).unwrap();
+        assert_eq!(a.text, b.text, "same inputs => byte-identical report");
+        assert_eq!(a.warnings, 2, "still only the two ISA anchors:\n{}", a.text);
+        assert!(a.text.contains("6 stars"), "{}", a.text);
+        assert!(a.text.contains("== sol — star (fixed)"), "{}", a.text);
+        assert!(a.text.contains("== g_dwarf — star (sampled)"), "{}", a.text);
+        assert!(a.text.contains("[stream star/mass]"), "{}", a.text);
+        assert!(a.text.contains("[stream star/metallicity]"), "{}", a.text);
+        assert!(
+            a.text.contains("effective_temperature = 5772 K"),
+            "{}",
+            a.text
+        );
+        assert!(
+            a.text.contains("stage: main-sequence (age/lifetime 0.460)"),
+            "{}",
+            a.text
+        );
+    }
+
+    #[test]
+    fn pinned_stellar_luminosity_warns_with_the_deviation_and_annotates() {
+        let out = report(&pack(
+            r#"Star(( id: "s1", name: "S", mass: 1.0, age: 1.0, metallicity: 0.0,
+                luminosity: 2.0 )),"#,
+        ));
+        // The pin is annotated with its winning source…
+        assert!(
+            out.text
+                .contains("luminosity = 2 Lsun  (pinned ← pack `test`)"),
+            "{}",
+            out.text
+        );
+        // …and the deviation against the relation (mass 1 ⇒ L 1) warns.
+        assert!(
+            out.text
+                .contains("pinned luminosity = 2 deviates from its relation (1)"),
+            "{}",
+            out.text
+        );
+        // Downstream re-derives from the pin, so nothing else deviates.
+        assert_eq!(out.warnings, 1, "{}", out.text);
+    }
+
+    #[test]
+    fn aged_star_warns_post_main_sequence() {
+        // Mass 2.0 ⇒ L 16, lifetime 1.25 Gyr; age 2.0 is past it.
+        let out = report(&pack(
+            r#"Star(( id: "old", name: "Old", mass: 2.0, age: 2.0, metallicity: 0.0 )),"#,
+        ));
+        assert!(
+            out.text.contains("stage: post-main-sequence"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("old: post-main-sequence (age 2 Gyr at/above lifetime 1.25 Gyr)"),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.warnings, 1, "{}", out.text);
+    }
+
+    #[test]
+    fn stellar_plausibility_envelopes_warn_and_the_count_contract_holds() {
+        // Legal-but-implausible on every axis: mass past hydrogen burning's
+        // calibrated range, age older than the universe (and past the
+        // lifetime), metallicity absurd. All WARN lines, never errors.
+        let out = report(&pack(
+            r#"Star(( id: "wild", name: "W", mass: 25.0, age: 15.0, metallicity: -5.0 )),"#,
+        ));
+        assert!(
+            out.text.contains("mass 25 Msun outside [0.08, 20]"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("age 15 Gyr exceeds 14"), "{}", out.text);
+        assert!(
+            out.text.contains("metallicity -5 dex outside [-4, +1]"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("wild: post-main-sequence"),
+            "{}",
+            out.text
+        );
+        // The warnings count is exactly the WARN lines (the exit contract's
+        // engine half — the CLI exits 0 on warnings).
+        assert_eq!(
+            out.warnings,
+            out.text.matches("  WARN ").count(),
+            "{}",
+            out.text
+        );
+    }
+
+    #[test]
+    fn check_narrows_to_a_star_id_and_the_unknown_id_error_generalizes() {
+        let catalog = content::embedded_catalog();
+        let out = check_report(catalog, Some("sol"), None).unwrap();
+        assert!(out.text.contains("== sol — star (fixed)"), "{}", out.text);
+        assert!(!out.text.contains("== earthlike —"), "{}", out.text);
+        assert!(!out.text.contains("== g_dwarf —"), "{}", out.text);
+        let err = check_report(catalog, Some("nope"), None).unwrap_err();
+        assert_eq!(err, CheckError::UnknownRecipe("nope".into()));
+        // The message must not claim "body recipe" alone — star ids are legal.
+        assert_eq!(
+            err.to_string(),
+            "no body recipe or star `nope` in the composed catalog"
+        );
     }
 
     #[test]

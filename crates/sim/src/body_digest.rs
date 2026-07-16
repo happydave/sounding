@@ -72,30 +72,37 @@ pub const BODY_OUTPUT_VERSION: u32 = 3;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// Minimal FNV-1a 64 accumulator over the canonical layout.
-struct Fnv(u64);
+/// Minimal FNV-1a 64 accumulator over the canonical layout. `pub(crate)`
+/// since WI 943: the stellar digest (`star_digest.rs`) folds its own
+/// canonical layout through the **same** byte conventions (length-prefixed
+/// UTF-8 strings, `f64` as `to_bits` little-endian, integers little-endian) —
+/// one accumulator, so the conventions cannot drift apart.
+pub(crate) struct Fnv(u64);
 
 impl Fnv {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Fnv(FNV_OFFSET)
     }
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.0 = (self.0 ^ b as u64).wrapping_mul(FNV_PRIME);
         }
     }
-    fn u64(&mut self, v: u64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.bytes(&v.to_le_bytes());
     }
-    fn f64(&mut self, v: f64) {
+    pub(crate) fn f64(&mut self, v: f64) {
         self.bytes(&v.to_bits().to_le_bytes());
     }
-    fn str(&mut self, s: &str) {
+    pub(crate) fn str(&mut self, s: &str) {
         self.u64(s.len() as u64);
         self.bytes(s.as_bytes());
     }
     fn json(&mut self, v: &serde_json::Value) {
         self.str(&v.to_string());
+    }
+    pub(crate) fn finish(&self) -> u64 {
+        self.0
     }
 }
 

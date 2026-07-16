@@ -263,6 +263,38 @@ pub fn parse_generated_id(id: &str) -> Option<(Archetype, u64)> {
     Some((archetype, seed))
 }
 
+// ---------------------------------------------------------------------------
+// Stellar band sampling (WI 943, universe-gen slice 1).
+//
+// A sampled `Star` record draws each independent (mass, age, metallicity)
+// uniformly from its band as the **first draw of its own hash-derived
+// stream**, keyed by the stable domain tag `"star/<field>"` through the same
+// `child_seed` primitive the body draws use — the shift-free property holds
+// identically. All stellar archetypes draw the same independent trio, so
+// there is exactly one tag family (no per-archetype slug prefix — the record
+// id distinguishes archetypes, the seed distinguishes draws). The tag strings
+// are **output-contract** inputs (pinned by test): changing one is a
+// deliberate stream break requiring a `STAR_OUTPUT_VERSION` bump.
+// ---------------------------------------------------------------------------
+
+/// The stellar drawn independents, in draw-vocabulary order (also the check
+/// report's render order).
+pub(crate) const STAR_DRAWN_FIELDS: [&str; 3] = ["mass", "age", "metallicity"];
+
+/// The full stream tag of one stellar drawn field: `"star/<field>"`.
+pub(crate) fn star_stream_tag(field: &str) -> String {
+    format!("star/{field}")
+}
+
+/// The first draw of the `"star/<field>"` stream at `parent_seed`, uniform in
+/// `[lo, hi)` (degenerate `lo == hi` draws its single value). Equivalent to
+/// [`child_seed`] over the concatenated tag — pinned by test.
+pub(crate) fn star_field_draw(parent_seed: u64, field: &str, band: (f64, f64)) -> f64 {
+    let h = fnv1a(FNV_OFFSET, b"star/");
+    let h = fnv1a(h, field.as_bytes());
+    Rng::new(finish_child_seed(h, parent_seed)).range(band.0, band.1)
+}
+
 /// The sampler stream tag of a recipe-vocabulary field name — the inverse of
 /// [`recipe_alias`].
 fn tag_alias(recipe_name: &str) -> &str {
@@ -910,6 +942,59 @@ mod tests {
                     format!("{}/sidereal_period", arch.slug())
                 );
             }
+        }
+    }
+
+    // --- WI 943: stellar band draws ---
+
+    /// `star_field_draw` is the first draw of the `child_seed` stream over the
+    /// documented concatenated tag `"star/<field>"` — not a second scheme —
+    /// and the tag literals are pinned (output-contract discipline: a changed
+    /// tag is a deliberate `STAR_OUTPUT_VERSION` break).
+    #[test]
+    fn star_field_draw_is_the_first_draw_of_its_pinned_stream() {
+        for parent in [0u64, 42, u64::MAX] {
+            for field in STAR_DRAWN_FIELDS {
+                let tag = star_stream_tag(field);
+                let expected = Rng::new(child_seed(parent, &tag)).range(0.0, 1.0);
+                assert_eq!(star_field_draw(parent, field, (0.0, 1.0)), expected);
+            }
+        }
+        // The tag strings themselves are the contract.
+        assert_eq!(star_stream_tag("mass"), "star/mass");
+        assert_eq!(star_stream_tag("age"), "star/age");
+        assert_eq!(star_stream_tag("metallicity"), "star/metallicity");
+        // Cross-release stability canary (the child_seed_literals pattern).
+        assert_eq!(child_seed(0, "star/mass"), 0xBD11_16B9_5938_E6A1);
+        assert_eq!(child_seed(42, "star/age"), 0xCC2E_4731_E136_9F03);
+        assert_eq!(
+            child_seed(u64::MAX, "star/metallicity"),
+            0xF9A9_ABBF_A823_50F3
+        );
+    }
+
+    /// The three stellar streams never alias each other (or shift with the
+    /// seed), and a degenerate band draws its single value.
+    #[test]
+    fn star_streams_are_distinct_deterministic_and_band_shaped() {
+        for parent in [0u64, 7, 42, u64::MAX] {
+            let draws: Vec<f64> = STAR_DRAWN_FIELDS
+                .iter()
+                .map(|f| star_field_draw(parent, f, (0.0, 1.0)))
+                .collect();
+            assert_eq!(draws[0], star_field_draw(parent, "mass", (0.0, 1.0)));
+            assert!(draws[0] != draws[1] && draws[1] != draws[2] && draws[0] != draws[2]);
+            for (f, d) in STAR_DRAWN_FIELDS.iter().zip(&draws) {
+                assert!((0.0..1.0).contains(d), "{f} draw out of band");
+                // Uniform over [lo, hi): affine in the band, so a shifted
+                // band moves the draw with it.
+                assert_eq!(
+                    star_field_draw(parent, f, (2.0, 4.0)),
+                    2.0 + d * 2.0,
+                    "{f} draw is not the affine band map"
+                );
+            }
+            assert_eq!(star_field_draw(parent, "age", (3.5, 3.5)), 3.5);
         }
     }
 

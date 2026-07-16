@@ -16,6 +16,13 @@
 // so they resolve into the catalog, where their retained bands drive
 // `bodygen::generate` at arbitrary seeds — and they are legal parents for
 // future authored children.
+//
+// Since WI 943 (universe-gen slice 1) the pack also carries the STELLAR
+// family — the five class-band archetypes (m_dwarf … a_star, sampled,
+// concrete at seed 0, mirroring the body archetypes) and the fixed all-derived
+// reference star `sol`. The pack id stays `sim-canonical-bodies`: it is
+// recorded in persisted body refs as diagnostics-only provenance, so renaming
+// would be churn with no payoff.
 #![enable(implicit_some)]
 (
     format: 2,
@@ -121,6 +128,75 @@
             mean_molar_mass_min: 0.018, mean_molar_mass_max: 0.03,
             ocean_surface_density_min: 950.0, ocean_surface_density_max: 1100.0,
             ocean_temperature_min: 275.0, ocean_temperature_max: 300.0,
+        )),
+        // Stellar archetypes (WI 943): class-band records over the sampled
+        // independent trio (mass [solar masses], age [Gyr], metallicity
+        // [Fe/H dex]); luminosity/temperature/radius/lifetime/HZ are DERIVED
+        // via the `star_derive` relations, never authored. Mass bands are the
+        // conventional class boundaries; metallicity stays inside the
+        // check-quiet [-0.5, +0.3] dex envelope.
+        //
+        // Every `age_max` is MAIN-SEQUENCE-SAFE BY CONSTRUCTION: it stays
+        // below the class's shortest lifetime, t(mass_max) = 10·m/L(m) Gyr
+        // (and below the 14 Gyr plausibility ceiling where the lifetime is
+        // longer), so every draw from a canonical archetype resolves
+        // check-clean with no post-main-sequence warning — the gating
+        // mechanism is uniform, these bands just never trip it (the
+        // ocean-world precedent above).
+        Star((
+            id: "m_dwarf",
+            name: "M Dwarf",
+            seed: 0,
+            mass_min: 0.08, mass_max: 0.45,
+            // t(0.45) = 10·0.45/0.45⁴ ≈ 110 Gyr — the 14 Gyr ceiling binds.
+            age_min: 1.0, age_max: 13.0,
+            metallicity_min: -0.5, metallicity_max: 0.3,
+        )),
+        Star((
+            id: "k_dwarf",
+            name: "K Dwarf",
+            seed: 0,
+            mass_min: 0.45, mass_max: 0.8,
+            // t(0.8) = 10·0.8/0.8⁴ ≈ 19.5 Gyr — the 14 Gyr ceiling binds.
+            age_min: 1.0, age_max: 13.0,
+            metallicity_min: -0.5, metallicity_max: 0.3,
+        )),
+        Star((
+            id: "g_dwarf",
+            name: "G Dwarf",
+            seed: 0,
+            mass_min: 0.8, mass_max: 1.05,
+            // t(1.05) = 10·1.05/1.05⁴ ≈ 8.64 Gyr — age_max 8.0 keeps margin.
+            age_min: 0.5, age_max: 8.0,
+            metallicity_min: -0.4, metallicity_max: 0.3,
+        )),
+        Star((
+            id: "f_star",
+            name: "F Star",
+            seed: 0,
+            mass_min: 1.05, mass_max: 1.4,
+            // t(1.4) = 10·1.4/1.4⁴ ≈ 3.64 Gyr — age_max 3.2 keeps margin.
+            age_min: 0.2, age_max: 3.2,
+            metallicity_min: -0.3, metallicity_max: 0.3,
+        )),
+        Star((
+            id: "a_star",
+            name: "A Star",
+            seed: 0,
+            mass_min: 1.4, mass_max: 2.1,
+            // t(2.1) = 10·2.1/(√2·2.1^3.5) ≈ 1.11 Gyr — age_max 0.9 keeps margin.
+            age_min: 0.05, age_max: 0.9,
+            metallicity_min: -0.3, metallicity_max: 0.3,
+        )),
+        // The fixed all-derived reference star: mass 1.0, age 4.6, [Fe/H] 0.0,
+        // no pins — luminosity 1, radius 1, T_eff 5772 K, lifetime 10 Gyr,
+        // HZ ≈ [0.95, 1.37] AU, all exact by construction at mass 1.
+        Star((
+            id: "sol",
+            name: "Sol",
+            mass: 1.0,
+            age: 4.6,
+            metallicity: 0.0,
         )),
     ],
 )

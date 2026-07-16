@@ -53,6 +53,8 @@ pub mod scenario;
 pub mod session;
 pub mod shape;
 pub mod sim;
+mod star_derive;
+pub mod star_digest;
 pub mod surface;
 pub mod surface_field;
 pub mod surface_mesh;

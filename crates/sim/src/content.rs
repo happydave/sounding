@@ -78,6 +78,7 @@ use crate::body_asset::{BodyAsset, Rotation, SurfaceRecipe};
 use crate::body_derive;
 use crate::bodygen::{self, Archetype, ArchetypeBands};
 use crate::fluid::FluidMedium;
+use crate::star_derive;
 use crate::voxel::{Material, Thermal};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -351,6 +352,10 @@ enum RawRecord {
     BodyRecipe(Box<RawBodyRecipe>),
     /// One element definition of a body's surface-layer stack (WI 892).
     SurfaceLayer(RawSurfaceLayer),
+    /// A stellar definition (WI 943, universe-gen slice 1) — a **distinct**
+    /// kind beside `BodyRecipe` (design review C4), never the body kind with
+    /// a discriminator. Shares the ladder/`pin:`/provenance machinery.
+    Star(RawStar),
 }
 
 /// A record kind — the override target-selector vocabulary.
@@ -362,6 +367,7 @@ pub enum RecordKind {
     Body,
     BodyRecipe,
     SurfaceLayer,
+    Star,
 }
 
 impl RawRecord {
@@ -373,6 +379,7 @@ impl RawRecord {
             RawRecord::Body(r) => &r.id,
             RawRecord::BodyRecipe(r) => &r.id,
             RawRecord::SurfaceLayer(r) => &r.id,
+            RawRecord::Star(r) => &r.id,
         }
     }
     fn parent(&self) -> Option<&str> {
@@ -383,6 +390,7 @@ impl RawRecord {
             RawRecord::Body(r) => r.parent.as_deref(),
             RawRecord::BodyRecipe(r) => r.parent.as_deref(),
             RawRecord::SurfaceLayer(r) => r.parent.as_deref(),
+            RawRecord::Star(r) => r.parent.as_deref(),
         }
     }
     fn is_abstract(&self) -> bool {
@@ -393,6 +401,7 @@ impl RawRecord {
             RawRecord::Body(r) => r.is_abstract,
             RawRecord::BodyRecipe(r) => r.is_abstract,
             RawRecord::SurfaceLayer(r) => r.is_abstract,
+            RawRecord::Star(r) => r.is_abstract,
         }
     }
     fn kind(&self) -> RecordKind {
@@ -403,6 +412,7 @@ impl RawRecord {
             RawRecord::Body(_) => RecordKind::Body,
             RawRecord::BodyRecipe(_) => RecordKind::BodyRecipe,
             RawRecord::SurfaceLayer(_) => RecordKind::SurfaceLayer,
+            RawRecord::Star(_) => RecordKind::Star,
         }
     }
 
@@ -424,6 +434,7 @@ impl RawRecord {
             (RawRecord::SurfaceLayer(c), RawRecord::SurfaceLayer(p)) => {
                 Ok(RawRecord::SurfaceLayer(c.merge_over(p)))
             }
+            (RawRecord::Star(c), RawRecord::Star(p)) => Ok(RawRecord::Star(c.merge_over(p))),
             (c, p) => Err(ContentError::KindMismatch {
                 child: c.id().to_string(),
                 parent: p.id().to_string(),
@@ -896,6 +907,121 @@ impl RawBodyRecipe {
     }
 }
 
+/// A **stellar record** (WI 943, universe-gen slice 1): the intrinsic
+/// definition of a star as composable content. A distinct kind beside
+/// [`RawBodyRecipe`] (design review C4) sharing the merge ladder, `pin:`
+/// (pin-or-derive, the WI 886 semantics), and provenance machinery — with
+/// **no surface-layer stack** and **no `suppress`** vocabulary.
+///
+/// Two resolve modes, mirroring the body fixed/sampled split but *without* a
+/// `shape` discriminator (all stellar archetypes draw the same independent
+/// trio, so there is exactly one sampled structure). Presence of **any** band
+/// field selects sampled mode:
+/// - **Fixed**: authors the scalar independents `mass`, `age`, `metallicity`
+///   (+ optional derived-name pins). No `seed`.
+/// - **Sampled**: authors the six band bounds plus a required `seed`; the
+///   independents are drawn from the `"star/<field>"` streams
+///   ([`bodygen::star_field_draw`]) and derivation runs on the drawn values
+///   exactly as on fixed ones — one physics for both arms.
+///
+/// Independent (authored/override-targetable): mass (solar masses), age
+/// (Gyr), metallicity ([Fe/H] dex), + the seed on sampled records. Derived
+/// (pin-or-derive only): luminosity, effective temperature, radius,
+/// main-sequence lifetime, habitable-zone bounds. Evolutionary stage is a
+/// classification (age vs lifetime), not a field, and not pinnable.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStar {
+    id: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default, rename = "abstract")]
+    is_abstract: bool,
+    /// Human-facing display name.
+    #[serde(default)]
+    name: Option<String>,
+    // Independents (fixed mode).
+    /// Nominal solar masses; finite, strictly positive.
+    #[serde(default)]
+    mass: Option<f64>,
+    /// Age, Gyr; finite, ≥ 0.
+    #[serde(default)]
+    age: Option<f64>,
+    /// Metallicity [Fe/H], dex (0.0 = solar); finite (negative is legal — a
+    /// signed log quantity).
+    #[serde(default)]
+    metallicity: Option<f64>,
+    // Derived-name pins (fixed mode only; each finite and strictly positive —
+    // stricter than body pins, deliberately: a non-positive pin would poison
+    // the downstream sqrt chains with NaN on a digested path).
+    /// Pin: luminosity, nominal solar luminosities.
+    #[serde(default)]
+    luminosity: Option<f64>,
+    /// Pin: effective temperature, K.
+    #[serde(default)]
+    effective_temperature: Option<f64>,
+    /// Pin: radius, nominal solar radii.
+    #[serde(default)]
+    radius: Option<f64>,
+    /// Pin: main-sequence lifetime, Gyr.
+    #[serde(default)]
+    main_sequence_lifetime: Option<f64>,
+    /// Pin: habitable-zone inner bound, AU.
+    #[serde(default)]
+    habitable_zone_inner: Option<f64>,
+    /// Pin: habitable-zone outer bound, AU.
+    #[serde(default)]
+    habitable_zone_outer: Option<f64>,
+    // Bands (sampled mode) — all six required once any is present.
+    #[serde(default)]
+    mass_min: Option<f64>,
+    #[serde(default)]
+    mass_max: Option<f64>,
+    #[serde(default)]
+    age_min: Option<f64>,
+    #[serde(default)]
+    age_max: Option<f64>,
+    #[serde(default)]
+    metallicity_min: Option<f64>,
+    #[serde(default)]
+    metallicity_max: Option<f64>,
+    /// Variation seed (sampled mode; the authored-seed rule verbatim: whole,
+    /// ≥ 0, ≤ 2^53 — hard error outside).
+    #[serde(default)]
+    seed: Option<f64>,
+    /// Inert metadata tags.
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+impl RawStar {
+    fn merge_over(self, p: &RawStar) -> RawStar {
+        RawStar {
+            id: self.id,
+            parent: self.parent,
+            is_abstract: self.is_abstract,
+            name: self.name.or_else(|| p.name.clone()),
+            mass: self.mass.or(p.mass),
+            age: self.age.or(p.age),
+            metallicity: self.metallicity.or(p.metallicity),
+            luminosity: self.luminosity.or(p.luminosity),
+            effective_temperature: self.effective_temperature.or(p.effective_temperature),
+            radius: self.radius.or(p.radius),
+            main_sequence_lifetime: self.main_sequence_lifetime.or(p.main_sequence_lifetime),
+            habitable_zone_inner: self.habitable_zone_inner.or(p.habitable_zone_inner),
+            habitable_zone_outer: self.habitable_zone_outer.or(p.habitable_zone_outer),
+            mass_min: self.mass_min.or(p.mass_min),
+            mass_max: self.mass_max.or(p.mass_max),
+            age_min: self.age_min.or(p.age_min),
+            age_max: self.age_max.or(p.age_max),
+            metallicity_min: self.metallicity_min.or(p.metallicity_min),
+            metallicity_max: self.metallicity_max.or(p.metallicity_max),
+            seed: self.seed.or(p.seed),
+            tags: self.tags.or_else(|| p.tags.clone()),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Override sets (WI 548) — authored tuning documents on the merge ladder.
 // ---------------------------------------------------------------------------
@@ -1233,6 +1359,102 @@ pub struct BodyRecipeRecord {
     pub tags: Vec<String>,
 }
 
+/// The evolutionary stage of a resolved star (WI 943): a **classification**
+/// computed from age vs. main-sequence lifetime — applied last, never a field,
+/// never an override target (the ocean-gating analogy). Two states only; a
+/// finer taxonomy is additive later if ever designed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StellarStage {
+    /// Age below the main-sequence lifetime.
+    MainSequence,
+    /// Age at/above the main-sequence lifetime ("relations assume main
+    /// sequence" — `check` warns).
+    PostMainSequence,
+}
+
+impl StellarStage {
+    /// A stable, human-facing slug (also the digest spelling).
+    pub fn label(self) -> &'static str {
+        match self {
+            StellarStage::MainSequence => "main-sequence",
+            StellarStage::PostMainSequence => "post-main-sequence",
+        }
+    }
+}
+
+/// The resolved intrinsic definition of a star (WI 943): the independents
+/// (authored or drawn) plus every derived quantity. One spelling per
+/// redundant quantity (design N3): mass is independent; luminosity,
+/// temperature, and radius are always derived-or-pinned — no μ, no
+/// bolometric magnitude, no second mass spelling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StarDefinition {
+    /// Human-facing display name.
+    pub name: String,
+    /// Nominal solar masses (independent).
+    pub mass: f64,
+    /// Age, Gyr (independent).
+    pub age: f64,
+    /// Metallicity [Fe/H], dex (independent; feeds no slice-1 relation —
+    /// carried for formation [WI 945] and the galaxy fields [slice 5]).
+    pub metallicity: f64,
+    /// The seed the independents were drawn at (sampled records); `None` on
+    /// fixed records.
+    pub seed: Option<u64>,
+    /// Nominal solar luminosities (derived / pinned).
+    pub luminosity: f64,
+    /// Effective temperature, K (derived / pinned).
+    pub effective_temperature: f64,
+    /// Nominal solar radii (derived / pinned).
+    pub radius: f64,
+    /// Main-sequence lifetime, Gyr (derived / pinned).
+    pub main_sequence_lifetime: f64,
+    /// Age vs. lifetime classification (computed, never pinned).
+    pub stage: StellarStage,
+    /// Habitable-zone inner bound, AU (derived / pinned).
+    pub habitable_zone_inner: f64,
+    /// Habitable-zone outer bound, AU (derived / pinned).
+    pub habitable_zone_outer: f64,
+}
+
+/// The ladder-resolved independent bands of a sampled star record (WI 943) —
+/// retained so consumers can re-sample the family at other seeds (the
+/// slice-5 seam, mirroring [`BodyRecipeRecord::bands`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StarBands {
+    pub mass: (f64, f64),
+    pub age: (f64, f64),
+    pub metallicity: (f64, f64),
+}
+
+/// A resolved star record (WI 943): id + the resolved stellar definition,
+/// with the resolved bands retained on sampled records. No surface stack, no
+/// suppress list (design review C4). The independents and pins all live on
+/// the [`StarDefinition`] itself, so — unlike [`BodyRecipeRecord`] — there
+/// are no separate retained derivation inputs: `check` recomputes relations
+/// directly from the definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StarRecord {
+    pub id: String,
+    /// The resolved intrinsic star.
+    pub star: StarDefinition,
+    /// The bands a sampled record drew from (`None` = fixed).
+    pub(crate) bands: Option<StarBands>,
+    /// Inert metadata tags.
+    pub tags: Vec<String>,
+}
+
+impl StarRecord {
+    /// Re-sample this record's family at another `seed` (WI 943, the slice-5
+    /// seam): the same draw + derivation path the record itself resolved
+    /// through, at a different seed. `None` for fixed records (no bands).
+    #[allow(dead_code)] // the slice-5 seam; exercised/pinned from the golden matrix + tests
+    pub(crate) fn resample(&self, seed: u64) -> Option<StarDefinition> {
+        let bands = self.bands.as_ref()?;
+        Some(resolve_sampled_star(&self.star.name, bands, seed))
+    }
+}
+
 /// A resolved, concrete content record.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Record {
@@ -1244,6 +1466,8 @@ pub enum Record {
     BodyRecipe(Box<BodyRecipeRecord>),
     /// A resolved surface-layer element (WI 892).
     SurfaceLayer(SurfaceLayerRecord),
+    /// A resolved star (WI 943).
+    Star(StarRecord),
 }
 
 /// A catalog entry: the record, its defining pack, and per-field provenance
@@ -1479,6 +1703,27 @@ fn slot<'a>(rec: &'a mut RawRecord, field: &str) -> Option<Slot<'a>> {
             "tags" => Some(Slot::List(&mut l.tags)),
             _ => None,
         },
+        RawRecord::Star(s) => match field {
+            "name" => Some(Slot::Text(&mut s.name)),
+            "mass" => Some(Slot::Num(&mut s.mass)),
+            "age" => Some(Slot::Num(&mut s.age)),
+            "metallicity" => Some(Slot::Num(&mut s.metallicity)),
+            "luminosity" => Some(Slot::Num(&mut s.luminosity)),
+            "effective_temperature" => Some(Slot::Num(&mut s.effective_temperature)),
+            "radius" => Some(Slot::Num(&mut s.radius)),
+            "main_sequence_lifetime" => Some(Slot::Num(&mut s.main_sequence_lifetime)),
+            "habitable_zone_inner" => Some(Slot::Num(&mut s.habitable_zone_inner)),
+            "habitable_zone_outer" => Some(Slot::Num(&mut s.habitable_zone_outer)),
+            "mass_min" => Some(Slot::Num(&mut s.mass_min)),
+            "mass_max" => Some(Slot::Num(&mut s.mass_max)),
+            "age_min" => Some(Slot::Num(&mut s.age_min)),
+            "age_max" => Some(Slot::Num(&mut s.age_max)),
+            "metallicity_min" => Some(Slot::Num(&mut s.metallicity_min)),
+            "metallicity_max" => Some(Slot::Num(&mut s.metallicity_max)),
+            "seed" => Some(Slot::Num(&mut s.seed)),
+            "tags" => Some(Slot::List(&mut s.tags)),
+            _ => None,
+        },
     }
 }
 
@@ -1561,6 +1806,26 @@ fn field_names(kind: RecordKind) -> &'static [&'static str] {
             "temperature",
             "moisture",
             "moisture_scale",
+            "tags",
+        ],
+        RecordKind::Star => &[
+            "name",
+            "mass",
+            "age",
+            "metallicity",
+            "luminosity",
+            "effective_temperature",
+            "radius",
+            "main_sequence_lifetime",
+            "habitable_zone_inner",
+            "habitable_zone_outer",
+            "mass_min",
+            "mass_max",
+            "age_min",
+            "age_max",
+            "metallicity_min",
+            "metallicity_max",
+            "seed",
             "tags",
         ],
     }
@@ -2870,7 +3135,245 @@ fn validate(m: &RawRecord, merged: &HashMap<String, RawRecord>) -> Result<Record
                 tags: b.tags.clone().unwrap_or_default(),
             })))
         }
+        RawRecord::Star(s) => validate_star(s),
     }
+}
+
+/// The derived-name pin set of a fixed star record (WI 943): pin-or-derive
+/// per field, exactly the WI 886 semantics shared per design review C4.
+#[derive(Default)]
+struct StarPins {
+    luminosity: Option<f64>,
+    effective_temperature: Option<f64>,
+    radius: Option<f64>,
+    main_sequence_lifetime: Option<f64>,
+    habitable_zone_inner: Option<f64>,
+    habitable_zone_outer: Option<f64>,
+}
+
+/// The one stellar derivation spine (WI 943), shared by both resolve arms: an
+/// authored pin holds exactly; an absent field derives by its `star_derive`
+/// relation; downstream relations consume the **effective** (pinned-or-
+/// derived) upstream values, so pins re-flow. Stage is a classification
+/// applied last (age vs. effective lifetime), never pinnable.
+fn resolve_star_definition(
+    name: String,
+    mass: f64,
+    age: f64,
+    metallicity: f64,
+    seed: Option<u64>,
+    pins: &StarPins,
+) -> StarDefinition {
+    let luminosity = pins
+        .luminosity
+        .unwrap_or_else(|| star_derive::luminosity_from_mass(mass));
+    let radius = pins
+        .radius
+        .unwrap_or_else(|| star_derive::radius_from_mass(mass));
+    let effective_temperature = pins
+        .effective_temperature
+        .unwrap_or_else(|| star_derive::effective_temperature(luminosity, radius));
+    let main_sequence_lifetime = pins
+        .main_sequence_lifetime
+        .unwrap_or_else(|| star_derive::main_sequence_lifetime(mass, luminosity));
+    let stage = if age >= main_sequence_lifetime {
+        StellarStage::PostMainSequence
+    } else {
+        StellarStage::MainSequence
+    };
+    let habitable_zone_inner = pins
+        .habitable_zone_inner
+        .unwrap_or_else(|| star_derive::habitable_zone_inner(luminosity));
+    let habitable_zone_outer = pins
+        .habitable_zone_outer
+        .unwrap_or_else(|| star_derive::habitable_zone_outer(luminosity));
+    StarDefinition {
+        name,
+        mass,
+        age,
+        metallicity,
+        seed,
+        luminosity,
+        effective_temperature,
+        radius,
+        main_sequence_lifetime,
+        stage,
+        habitable_zone_inner,
+        habitable_zone_outer,
+    }
+}
+
+/// The sampled resolve arm (WI 943), shared by `validate_star` and
+/// [`StarRecord::resample`] so the record's own resolution and the slice-5
+/// re-sampling seam cannot drift apart: draw the independent trio from the
+/// `"star/<field>"` streams, then run the same derivation as the fixed arm
+/// (no pins — the sampled mode wall rejects them).
+fn resolve_sampled_star(name: &str, bands: &StarBands, seed: u64) -> StarDefinition {
+    let mass = bodygen::star_field_draw(seed, "mass", bands.mass);
+    let age = bodygen::star_field_draw(seed, "age", bands.age);
+    let metallicity = bodygen::star_field_draw(seed, "metallicity", bands.metallicity);
+    resolve_star_definition(
+        name.to_string(),
+        mass,
+        age,
+        metallicity,
+        Some(seed),
+        &StarPins::default(),
+    )
+}
+
+/// Validate a fully-merged concrete star record (WI 943). Mode selection
+/// resolves plan-review finding #1 deterministically: presence of **any**
+/// band field selects sampled mode FIRST; the mode wall then reports the
+/// first present off-mode field **relative to the selected mode**, in fixed
+/// table order (independents before pins) — so `mass` + `mass_min` is a
+/// sampled record and the error names `mass`.
+fn validate_star(s: &RawStar) -> Result<Record, ContentError> {
+    let missing = |field: &'static str| ContentError::MissingField {
+        id: s.id.clone(),
+        field,
+    };
+    let unphysical = |field: &'static str| ContentError::UnphysicalValue {
+        id: s.id.clone(),
+        field,
+    };
+    let inapplicable = |field: &'static str| ContentError::InapplicableField {
+        id: s.id.clone(),
+        field,
+    };
+    let req = |v: Option<f64>, field: &'static str| v.ok_or_else(|| missing(field));
+
+    let band_fields = [
+        (s.mass_min.is_some(), "mass_min"),
+        (s.mass_max.is_some(), "mass_max"),
+        (s.age_min.is_some(), "age_min"),
+        (s.age_max.is_some(), "age_max"),
+        (s.metallicity_min.is_some(), "metallicity_min"),
+        (s.metallicity_max.is_some(), "metallicity_max"),
+    ];
+    let fixed_scalars = [
+        (s.mass.is_some(), "mass"),
+        (s.age.is_some(), "age"),
+        (s.metallicity.is_some(), "metallicity"),
+        (s.luminosity.is_some(), "luminosity"),
+        (s.effective_temperature.is_some(), "effective_temperature"),
+        (s.radius.is_some(), "radius"),
+        (s.main_sequence_lifetime.is_some(), "main_sequence_lifetime"),
+        (s.habitable_zone_inner.is_some(), "habitable_zone_inner"),
+        (s.habitable_zone_outer.is_some(), "habitable_zone_outer"),
+    ];
+    let sampled = band_fields.iter().any(|(present, _)| *present);
+
+    // The mode wall (the WI 884 posture; no suppress-style admission — stars
+    // have no `suppress`, design review C4).
+    let off_mode = if sampled {
+        &fixed_scalars[..]
+    } else {
+        &band_fields[..]
+    };
+    if let Some((_, field)) = off_mode.iter().find(|(present, _)| *present) {
+        return Err(inapplicable(field));
+    }
+    if !sampled && s.seed.is_some() {
+        return Err(inapplicable("seed"));
+    }
+
+    // The authored-seed rule verbatim (WI 891): whole, ≥ 0, ≤ 2^53.
+    let authored_seed = || -> Result<u64, ContentError> {
+        let raw = req(s.seed, "seed")?;
+        let valid = raw.is_finite() && raw >= 0.0 && raw.fract() == 0.0 && raw <= MAX_AUTHORED_SEED;
+        if !valid {
+            return Err(unphysical("seed"));
+        }
+        Ok(raw as u64)
+    };
+
+    let name = s.name.clone().ok_or_else(|| missing("name"))?;
+    // The independents' physical domains (the relations' input domains).
+    let mass_ok = |v: f64| v.is_finite() && v > 0.0;
+    let age_ok = |v: f64| v.is_finite() && v >= 0.0;
+    let metallicity_ok = |v: f64| v.is_finite();
+
+    let star = if sampled {
+        // A used band requires both bounds; both finite, min ≤ max (a
+        // violating band names the min bound — the verified body posture),
+        // each bound in its scalar's domain.
+        let band = |lo: Option<f64>,
+                    hi: Option<f64>,
+                    ok: &dyn Fn(f64) -> bool,
+                    fmin: &'static str,
+                    fmax: &'static str| {
+            let lo = req(lo, fmin)?;
+            let hi = req(hi, fmax)?;
+            if !ok(lo) {
+                return Err(unphysical(fmin));
+            }
+            if !ok(hi) {
+                return Err(unphysical(fmax));
+            }
+            if lo > hi {
+                return Err(unphysical(fmin));
+            }
+            Ok::<(f64, f64), ContentError>((lo, hi))
+        };
+        let bands = StarBands {
+            mass: band(s.mass_min, s.mass_max, &mass_ok, "mass_min", "mass_max")?,
+            age: band(s.age_min, s.age_max, &age_ok, "age_min", "age_max")?,
+            metallicity: band(
+                s.metallicity_min,
+                s.metallicity_max,
+                &metallicity_ok,
+                "metallicity_min",
+                "metallicity_max",
+            )?,
+        };
+        let seed = authored_seed()?;
+        let star = resolve_sampled_star(&name, &bands, seed);
+        return Ok(Record::Star(StarRecord {
+            id: s.id.clone(),
+            star,
+            bands: Some(bands),
+            tags: s.tags.clone().unwrap_or_default(),
+        }));
+    } else {
+        let mass = req(s.mass, "mass")?;
+        if !mass_ok(mass) {
+            return Err(unphysical("mass"));
+        }
+        let age = req(s.age, "age")?;
+        if !age_ok(age) {
+            return Err(unphysical("age"));
+        }
+        let metallicity = req(s.metallicity, "metallicity")?;
+        if !metallicity_ok(metallicity) {
+            return Err(unphysical("metallicity"));
+        }
+        // Stellar pins are validated finite and strictly positive — stricter
+        // than body pins (accepted verbatim), deliberately: a non-positive
+        // pinned luminosity/radius would poison the downstream sqrt chains
+        // with NaN on a digested path (plan-review uncertain finding #2,
+        // endorsed).
+        let pin = |v: Option<f64>, field: &'static str| match v {
+            Some(p) if p.is_finite() && p > 0.0 => Ok(Some(p)),
+            Some(_) => Err(unphysical(field)),
+            None => Ok(None),
+        };
+        let pins = StarPins {
+            luminosity: pin(s.luminosity, "luminosity")?,
+            effective_temperature: pin(s.effective_temperature, "effective_temperature")?,
+            radius: pin(s.radius, "radius")?,
+            main_sequence_lifetime: pin(s.main_sequence_lifetime, "main_sequence_lifetime")?,
+            habitable_zone_inner: pin(s.habitable_zone_inner, "habitable_zone_inner")?,
+            habitable_zone_outer: pin(s.habitable_zone_outer, "habitable_zone_outer")?,
+        };
+        resolve_star_definition(name, mass, age, metallicity, None, &pins)
+    };
+    Ok(Record::Star(StarRecord {
+        id: s.id.clone(),
+        star,
+        bands: None,
+        tags: s.tags.clone().unwrap_or_default(),
+    }))
 }
 
 /// Build the class-specific spec, requiring the class's fields and rejecting
@@ -5604,5 +6107,472 @@ mod tests {
             cat.sources,
             vec!["example-settings", "core", "example-scenario"]
         );
+    }
+
+    // --- WI 943: the stellar record kind ---
+
+    fn resolved_star(cat: &Catalog, id: &str) -> StarRecord {
+        match &cat.get(id).unwrap().record {
+            Record::Star(s) => s.clone(),
+            other => panic!("expected star record, got {other:?}"),
+        }
+    }
+
+    fn sol_star() -> &'static str {
+        r#"Star(( id: "sol-test", name: "Sol", mass: 1.0, age: 4.6, metallicity: 0.0 )),"#
+    }
+
+    /// An abstract stellar base with bands (G-class-shaped numbers).
+    fn star_band_base() -> &'static str {
+        r#"Star(( id: "class_g", abstract: true, name: "G Class",
+            mass_min: 0.8, mass_max: 1.05,
+            age_min: 0.5, age_max: 8.0,
+            metallicity_min: -0.4, metallicity_max: 0.3 )),"#
+    }
+
+    #[test]
+    fn fixed_star_derives_by_the_relations_and_is_bit_deterministic() {
+        let p = pack(sol_star());
+        let a = resolved_star(&Catalog::merge(&[&p], &[]).unwrap(), "sol-test");
+        let b = resolved_star(&Catalog::merge(&[&p], &[]).unwrap(), "sol-test");
+        assert_eq!(a, b, "same pack => bit-identical resolved star");
+        let s = &a.star;
+        assert_eq!(s.luminosity, crate::star_derive::luminosity_from_mass(1.0));
+        assert_eq!(s.radius, crate::star_derive::radius_from_mass(1.0));
+        assert_eq!(
+            s.effective_temperature,
+            crate::star_derive::effective_temperature(s.luminosity, s.radius)
+        );
+        assert_eq!(
+            s.main_sequence_lifetime,
+            crate::star_derive::main_sequence_lifetime(1.0, s.luminosity)
+        );
+        assert_eq!(s.stage, StellarStage::MainSequence);
+        assert!((s.habitable_zone_inner - 0.9535).abs() <= 0.01);
+        assert!((s.habitable_zone_outer - 1.3736).abs() <= 0.01);
+        assert_eq!(s.seed, None, "fixed records carry no seed");
+        assert!(a.bands.is_none(), "fixed records retain no bands");
+    }
+
+    #[test]
+    fn stellar_abstract_base_flows_bands_to_a_seeded_child() {
+        let child = r#"Star(( id: "g1", parent: "class_g", seed: 7 )),"#;
+        let p = pack(&format!("{}{child}", star_band_base()));
+        let cat = Catalog::merge(&[&p], &[]).unwrap();
+        // The base is an inheritance target, not content.
+        assert!(cat.get("class_g").is_none(), "abstract base not in catalog");
+        let g1 = resolved_star(&cat, "g1");
+        let s = &g1.star;
+        assert_eq!(s.seed, Some(7));
+        assert!((0.8..1.05).contains(&s.mass), "mass {} in band", s.mass);
+        assert!((0.5..8.0).contains(&s.age), "age {} in band", s.age);
+        assert!(
+            (-0.4..0.3).contains(&s.metallicity),
+            "metallicity {} in band",
+            s.metallicity
+        );
+        // The draws are the pinned star/<field> streams, and derivation ran
+        // on them exactly as on fixed independents (one physics).
+        assert_eq!(s.mass, bodygen::star_field_draw(7, "mass", (0.8, 1.05)));
+        assert_eq!(
+            s.luminosity,
+            crate::star_derive::luminosity_from_mass(s.mass)
+        );
+        // Retained bands are the ladder-resolved ones (the slice-5 seam), and
+        // resampling at the record's own seed reproduces the record.
+        assert_eq!(
+            g1.bands,
+            Some(StarBands {
+                mass: (0.8, 1.05),
+                age: (0.5, 8.0),
+                metallicity: (-0.4, 0.3),
+            })
+        );
+        assert_eq!(g1.resample(7).as_ref(), Some(&g1.star));
+        assert_ne!(g1.resample(8).as_ref(), Some(&g1.star));
+    }
+
+    #[test]
+    fn star_body_cross_kind_parents_are_kind_mismatched() {
+        // A star naming a BodyRecipe parent…
+        let p = pack(&format!(
+            "{}{}",
+            earthlike_recipe(),
+            r#"Star(( id: "s1", parent: "earthlike", seed: 1 )),"#
+        ));
+        assert!(matches!(
+            Catalog::merge(&[&p], &[]),
+            Err(ContentError::KindMismatch { .. })
+        ));
+        // …and vice versa.
+        let p = pack(&format!(
+            "{}{}",
+            star_band_base(),
+            r#"BodyRecipe(( id: "b1", parent: "class_g", surface_seed: 1 )),"#
+        ));
+        assert!(matches!(
+            Catalog::merge(&[&p], &[]),
+            Err(ContentError::KindMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn multiply_on_mass_min_targeting_kind_star_moves_every_band_with_provenance() {
+        // Kind(Star) over concrete band-owning records: every band moves and
+        // the displaced values are shadowed. (An inheriting child with no own
+        // bound is the existing `UnsetField` guidance — reach it through its
+        // base, covered below — exactly the body ladder's semantics.)
+        let k = r#"Star(( id: "k", name: "K", seed: 5,
+            mass_min: 0.5, mass_max: 0.8,
+            age_min: 0.5, age_max: 8.0,
+            metallicity_min: -0.4, metallicity_max: 0.3 )),"#;
+        let g = r#"Star(( id: "g", name: "G", seed: 5,
+            mass_min: 0.9, mass_max: 1.05,
+            age_min: 0.5, age_max: 8.0,
+            metallicity_min: -0.4, metallicity_max: 0.3 )),"#;
+        let p = pack(&format!("{k}{g}"));
+        let ov = override_set(
+            "scn",
+            "Scenario",
+            "",
+            r#"( target: Kind(Star), field: "mass_min", op: Multiply(0.5) ),"#,
+        );
+        let cat = Catalog::merge(&[&p], &[&ov]).unwrap();
+        assert_eq!(resolved_star(&cat, "k").bands.unwrap().mass, (0.25, 0.8));
+        assert_eq!(resolved_star(&cat, "g").bands.unwrap().mass, (0.45, 1.05));
+        let fp = &cat.get("g").unwrap().field_provenance["mass_min"];
+        assert!(matches!(&fp.source, SourceRef::Override { source, .. } if source == "scn"));
+        assert_eq!(fp.shadows[0].value, ProvValue::Number(0.9));
+
+        // The canonical family-tuning move: a write on the stellar abstract
+        // base re-flows to every inheritor, provenance traced through it.
+        let child = r#"Star(( id: "g1", parent: "class_g", seed: 7 )),"#;
+        let p = pack(&format!("{}{child}", star_band_base()));
+        let ov = override_set(
+            "scn",
+            "Scenario",
+            "",
+            r#"( target: Id("class_g"), field: "mass_min", op: Multiply(0.5) ),"#,
+        );
+        let cat = Catalog::merge(&[&p], &[&ov]).unwrap();
+        assert_eq!(resolved_star(&cat, "g1").bands.unwrap().mass, (0.4, 1.05));
+        let fp = &cat.get("g1").unwrap().field_provenance["mass_min"];
+        assert!(matches!(&fp.source, SourceRef::Override { source, .. } if source == "scn"));
+        assert_eq!(fp.shadows[0].value, ProvValue::Number(0.8));
+    }
+
+    #[test]
+    fn star_mode_wall_is_loud_and_names_the_off_mode_field() {
+        // Mixed record: any band field selects sampled mode; the wall names
+        // the off-mode FIXED field (`mass`) in table order — the recorded
+        // resolution of plan-review finding #1.
+        let p = pack(
+            r#"Star(( id: "s1", name: "S", mass: 1.0, age: 1.0, metallicity: 0.0,
+                mass_min: 0.5, mass_max: 1.5, age_min: 0.1, age_max: 5.0,
+                metallicity_min: -0.1, metallicity_max: 0.1, seed: 1 )),"#,
+        );
+        match Catalog::merge(&[&p], &[]) {
+            Err(ContentError::InapplicableField { id, field }) => {
+                assert_eq!((id.as_str(), field), ("s1", "mass"));
+            }
+            other => panic!("expected InapplicableField, got {other:?}"),
+        }
+        // A sampled record authoring a derived-name pin.
+        let p = pack(&format!(
+            "{}{}",
+            star_band_base(),
+            r#"Star(( id: "g1", parent: "class_g", seed: 1, luminosity: 2.0 )),"#
+        ));
+        match Catalog::merge(&[&p], &[]) {
+            Err(ContentError::InapplicableField { id, field }) => {
+                assert_eq!((id.as_str(), field), ("g1", "luminosity"));
+            }
+            other => panic!("expected InapplicableField, got {other:?}"),
+        }
+        // A fixed record authoring a seed.
+        let p = pack(
+            r#"Star(( id: "s2", name: "S", mass: 1.0, age: 1.0, metallicity: 0.0, seed: 3 )),"#,
+        );
+        match Catalog::merge(&[&p], &[]) {
+            Err(ContentError::InapplicableField { id, field }) => {
+                assert_eq!((id.as_str(), field), ("s2", "seed"));
+            }
+            other => panic!("expected InapplicableField, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn star_missing_and_unphysical_fields_are_loud() {
+        // Missing mass on a concrete fixed star.
+        let p = pack(r#"Star(( id: "s1", name: "S", age: 1.0, metallicity: 0.0 )),"#);
+        match Catalog::merge(&[&p], &[]) {
+            Err(ContentError::MissingField { id, field }) => {
+                assert_eq!((id.as_str(), field), ("s1", "mass"));
+            }
+            other => panic!("expected MissingField, got {other:?}"),
+        }
+        // Zero mass, non-finite metallicity, negative age: UnphysicalValue.
+        for (extra, bad) in [
+            (r#"mass: 0.0, age: 1.0, metallicity: 0.0"#, "mass"),
+            (r#"mass: 1.0, age: 1.0, metallicity: inf"#, "metallicity"),
+            (r#"mass: 1.0, age: -1.0, metallicity: 0.0"#, "age"),
+        ] {
+            let p = pack(&format!(r#"Star(( id: "s1", name: "S", {extra} )),"#));
+            match Catalog::merge(&[&p], &[]) {
+                Err(ContentError::UnphysicalValue { id, field }) => {
+                    assert_eq!((id.as_str(), field), ("s1", bad));
+                }
+                other => panic!("expected UnphysicalValue for {bad}, got {other:?}"),
+            }
+        }
+        // A reversed band names the min bound (the verified body posture);
+        // a lone bound is a MissingField for its twin.
+        let p = pack(
+            r#"Star(( id: "s1", name: "S", mass_min: 0.5, mass_max: 1.5,
+                age_min: 6.0, age_max: 5.0,
+                metallicity_min: -0.1, metallicity_max: 0.1, seed: 1 )),"#,
+        );
+        match Catalog::merge(&[&p], &[]) {
+            Err(ContentError::UnphysicalValue { id, field }) => {
+                assert_eq!((id.as_str(), field), ("s1", "age_min"));
+            }
+            other => panic!("expected UnphysicalValue, got {other:?}"),
+        }
+        let p = pack(r#"Star(( id: "s1", name: "S", mass_min: 0.5, seed: 1 )),"#);
+        match Catalog::merge(&[&p], &[]) {
+            Err(ContentError::MissingField { id, field }) => {
+                assert_eq!((id.as_str(), field), ("s1", "mass_max"));
+            }
+            other => panic!("expected MissingField, got {other:?}"),
+        }
+        // The authored-seed rule verbatim (fractional here).
+        let p = pack(&format!(
+            "{}{}",
+            star_band_base(),
+            r#"Star(( id: "g1", parent: "class_g", seed: 1.5 )),"#
+        ));
+        match Catalog::merge(&[&p], &[]) {
+            Err(ContentError::UnphysicalValue { id, field }) => {
+                assert_eq!((id.as_str(), field), ("g1", "seed"));
+            }
+            other => panic!("expected UnphysicalValue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn suppress_aimed_at_a_star_fails_typed() {
+        // `Op::Suppress` structurally requires a BodyRecipe target — a star
+        // target is the existing typed `UnknownField` refusal (pinned, not
+        // changed; stars have no suppress vocabulary per review C4).
+        let p = pack(sol_star());
+        let ov = override_set(
+            "scn",
+            "Scenario",
+            "",
+            r#"( target: Id("sol-test"), field: "mass", op: Suppress ),"#,
+        );
+        match Catalog::merge(&[&p], &[&ov]) {
+            Err(ContentError::UnknownField { record, field }) => {
+                assert_eq!((record.as_str(), field.as_str()), ("sol-test", "mass"));
+            }
+            other => panic!("expected UnknownField, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn star_structural_fields_are_not_override_targets() {
+        let p = pack(sol_star());
+        let ov = override_set(
+            "scn",
+            "Scenario",
+            "",
+            r#"( target: Id("sol-test"), field: "parent", op: Set(Text("x")) ),"#,
+        );
+        assert!(matches!(
+            Catalog::merge(&[&p], &[&ov]),
+            Err(ContentError::StructuralField { .. })
+        ));
+    }
+
+    #[test]
+    fn stellar_pins_hold_reflow_and_repin_via_the_ladder() {
+        let p = pack(
+            r#"Star(( id: "s1", name: "S", mass: 1.0, age: 1.0, metallicity: 0.0,
+                luminosity: 2.0 )),"#,
+        );
+        let cat = Catalog::merge(&[&p], &[]).unwrap();
+        let s = resolved_star(&cat, "s1").star;
+        // The pin holds exactly; downstream re-derives from the pinned value.
+        assert_eq!(s.luminosity, 2.0);
+        assert_eq!(s.radius, crate::star_derive::radius_from_mass(1.0));
+        assert_eq!(
+            s.effective_temperature,
+            crate::star_derive::effective_temperature(2.0, s.radius)
+        );
+        assert_eq!(s.main_sequence_lifetime, 5.0, "10 Gyr × 1 / 2");
+        assert_eq!(
+            s.habitable_zone_inner,
+            crate::star_derive::habitable_zone_inner(2.0)
+        );
+        // The pin appears in field provenance (what `check` reads).
+        assert!(cat
+            .get("s1")
+            .unwrap()
+            .field_provenance
+            .contains_key("luminosity"));
+        // A ladder Set on the pinned field re-pins and re-flows.
+        let ov = override_set(
+            "scn",
+            "Scenario",
+            "",
+            r#"( target: Id("s1"), field: "luminosity", op: Set(Number(4.0)) ),"#,
+        );
+        let cat = Catalog::merge(&[&p], &[&ov]).unwrap();
+        let s = resolved_star(&cat, "s1").star;
+        assert_eq!(s.luminosity, 4.0);
+        assert_eq!(s.main_sequence_lifetime, 2.5);
+        let fp = &cat.get("s1").unwrap().field_provenance["luminosity"];
+        assert_eq!(fp.shadows[0].value, ProvValue::Number(2.0));
+    }
+
+    #[test]
+    fn non_positive_or_non_finite_stellar_pins_are_unphysical() {
+        // Stricter than body pins, deliberately: a non-positive pin would
+        // poison the digested sqrt chains with NaN.
+        for (extra, bad) in [
+            ("luminosity: 0.0", "luminosity"),
+            ("radius: -1.0", "radius"),
+            ("effective_temperature: inf", "effective_temperature"),
+        ] {
+            let p = pack(&format!(
+                r#"Star(( id: "s1", name: "S", mass: 1.0, age: 1.0, metallicity: 0.0, {extra} )),"#
+            ));
+            match Catalog::merge(&[&p], &[]) {
+                Err(ContentError::UnphysicalValue { id, field }) => {
+                    assert_eq!((id.as_str(), field), ("s1", bad));
+                }
+                other => panic!("expected UnphysicalValue for {bad}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_stars_differ_across_bands_at_the_same_seed() {
+        // Two archetypes with different bands at the same seed draw distinct
+        // values (each field's stream is seed-keyed, band-mapped).
+        let k = r#"Star(( id: "k", name: "K", seed: 5,
+            mass_min: 0.45, mass_max: 0.8,
+            age_min: 0.5, age_max: 8.0,
+            metallicity_min: -0.4, metallicity_max: 0.3 )),"#;
+        let g = r#"Star(( id: "g", name: "G", seed: 5,
+            mass_min: 0.8, mass_max: 1.05,
+            age_min: 0.5, age_max: 8.0,
+            metallicity_min: -0.4, metallicity_max: 0.3 )),"#;
+        let p = pack(&format!("{k}{g}"));
+        let cat = Catalog::merge(&[&p], &[]).unwrap();
+        let (ks, gs) = (resolved_star(&cat, "k").star, resolved_star(&cat, "g").star);
+        assert_ne!(ks.mass, gs.mass);
+        assert_eq!(ks.age, gs.age, "identical bands + seed draw identically");
+    }
+
+    #[test]
+    fn star_ids_share_the_flat_namespace_with_bodies() {
+        let p = pack(&format!(
+            "{}{}",
+            earthlike_recipe(),
+            r#"Star(( id: "earthlike", name: "E", mass: 1.0, age: 1.0, metallicity: 0.0 )),"#
+        ));
+        assert!(matches!(
+            Catalog::merge(&[&p], &[]),
+            Err(ContentError::DuplicateId { .. })
+        ));
+    }
+
+    /// The shipped stellar archetype ids, in temperature (mass) order.
+    const STELLAR_ARCHETYPES: [&str; 5] = ["m_dwarf", "k_dwarf", "g_dwarf", "f_star", "a_star"];
+
+    #[test]
+    fn shipped_stellar_archetypes_stay_in_their_class_envelopes_across_seeds() {
+        let cat = embedded_catalog();
+        for id in STELLAR_ARCHETYPES {
+            let rec = resolved_star(cat, id);
+            let bands = rec.bands.expect("archetypes are sampled");
+            for seed in [0u64, 1, 42, 7777, 123_456_789, u64::MAX] {
+                let s = rec.resample(seed).expect("sampled records resample");
+                assert!(
+                    s.mass >= bands.mass.0 && s.mass < bands.mass.1.max(bands.mass.0 + 1e-12),
+                    "{id}@{seed}: mass {} outside band",
+                    s.mass
+                );
+                // Main-sequence-safe by construction: no post-MS draw, ever —
+                // and the plausibility envelopes stay quiet (mass hydrogen-
+                // burning, age below 14 Gyr, metallicity sane).
+                assert_eq!(s.stage, StellarStage::MainSequence, "{id}@{seed}");
+                assert!(s.age < s.main_sequence_lifetime, "{id}@{seed}");
+                assert!((0.08..=20.0).contains(&s.mass), "{id}@{seed}");
+                assert!(s.age <= 14.0, "{id}@{seed}");
+                assert!((-4.0..=1.0).contains(&s.metallicity), "{id}@{seed}");
+                // Derived sanity: everything positive and finite.
+                for v in [
+                    s.luminosity,
+                    s.effective_temperature,
+                    s.radius,
+                    s.main_sequence_lifetime,
+                    s.habitable_zone_inner,
+                    s.habitable_zone_outer,
+                ] {
+                    assert!(v.is_finite() && v > 0.0, "{id}@{seed}: {v}");
+                }
+                assert!(s.habitable_zone_inner < s.habitable_zone_outer);
+            }
+        }
+        // Temperature ordering M < K < G < F < A at the band midpoints.
+        let mut prev = 0.0;
+        for id in STELLAR_ARCHETYPES {
+            let bands = resolved_star(cat, id).bands.unwrap();
+            let mid = (bands.mass.0 + bands.mass.1) / 2.0;
+            let t = crate::star_derive::effective_temperature(
+                crate::star_derive::luminosity_from_mass(mid),
+                crate::star_derive::radius_from_mass(mid),
+            );
+            assert!(t > prev, "{id}: T {t} not above the previous class");
+            prev = t;
+        }
+    }
+
+    #[test]
+    fn shipped_sol_is_the_exact_all_derived_reference_star() {
+        let s = resolved_star(embedded_catalog(), "sol").star;
+        let rel = |a: f64, b: f64| (a - b).abs() / a.abs().max(b.abs());
+        assert_eq!((s.mass, s.age, s.metallicity), (1.0, 4.6, 0.0));
+        assert!(rel(s.luminosity, 1.0) <= 1e-9);
+        assert!(rel(s.radius, 1.0) <= 1e-9);
+        assert!(rel(s.effective_temperature, 5772.0) <= 1e-9);
+        assert!(rel(s.main_sequence_lifetime, 10.0) <= 1e-9);
+        assert_eq!(s.stage, StellarStage::MainSequence);
+        assert!((s.habitable_zone_inner - 0.9535).abs() <= 0.01);
+        assert!((s.habitable_zone_outer - 1.3736).abs() <= 0.01);
+        // No pins: nothing in field provenance beyond the authored fields.
+        let entry = embedded_catalog().get("sol").unwrap();
+        for pin in [
+            "luminosity",
+            "effective_temperature",
+            "radius",
+            "main_sequence_lifetime",
+            "habitable_zone_inner",
+            "habitable_zone_outer",
+        ] {
+            assert!(!entry.field_provenance.contains_key(pin), "{pin} pinned?");
+        }
+    }
+
+    #[test]
+    fn settings_scalar_multiplies_star_fields_under_the_seam_rule() {
+        let p = pack(sol_star());
+        let bal = r#"(format: 2, id: "bal", scalars: [
+            ( name: "star_mass", factor: 2.0, target: Id("sol-test"), field: "mass" ),
+        ])"#;
+        let cat = Catalog::compose(&[&p], &[bal], &[]).unwrap();
+        assert_eq!(resolved_star(&cat, "sol-test").star.mass, 2.0);
     }
 }
