@@ -45,6 +45,8 @@ pub mod mission;
 pub mod orbit;
 pub mod panel_mesh;
 pub mod persist;
+pub mod placed;
+pub mod placed_digest;
 pub mod powertrain;
 pub mod propulsion;
 pub mod resource;

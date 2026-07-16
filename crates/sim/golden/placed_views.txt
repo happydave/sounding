@@ -1,0 +1,10 @@
+output_version: 1
+placed:golden-alpha:star ab5731d4f48a9ba1
+placed:golden-alpha:1 4d0d4bf0e3b9440e
+placed:golden-alpha:2 b50df79da1da306d
+placed:golden-alpha:3 e8ea51853c7e51e2
+placed:golden-alpha:4 c025d318590b4d21
+placed:golden-alpha:5 6152e0c78e19796d
+placed:golden-beta:star d857aca57cd90c10
+placed:golden-beta:1 a5b784ad4454caa0
+placed:golden-beta:2 43201d0b5a7a142d

@@ -22,6 +22,7 @@
 use crate::body_asset::BodyAsset;
 use crate::body_library;
 use crate::content::{Catalog, ContentError, DeviceClass, DeviceSpec, OverridePhase, Record};
+use crate::frame::FrameId;
 use crate::library::{self, LibraryError};
 use crate::mission::{parse_mission, Mission, MissionError, Offer};
 use crate::system::{CompileError, Placement, System};
@@ -169,6 +170,11 @@ pub enum ScenarioError {
     UnknownSystem { slug: String },
     /// The system references body assets the body library cannot supply.
     Compile(CompileError),
+    /// The placed compile refused (WI 944): a stellar reference did not
+    /// resolve, a star-placed body is not recipe-backed / drifted from its
+    /// record, or a governing distance is out of domain. Structural compile
+    /// errors keep surfacing as [`ScenarioError::Compile`].
+    Placed(crate::placed::PlacedError),
     /// A library document failed to load (blueprint / system / body asset).
     Library {
         what: &'static str,
@@ -223,6 +229,7 @@ impl fmt::Display for ScenarioError {
                 write!(f, "system `{slug}` not found in the system library")
             }
             ScenarioError::Compile(e) => write!(f, "system compile failed: {e:?}"),
+            ScenarioError::Placed(e) => write!(f, "placed compile failed: {e}"),
             ScenarioError::Library { what, error } => {
                 write!(f, "could not load {what}: {error:?}")
             }
@@ -314,8 +321,17 @@ pub struct Scenario {
     /// deduplicated (WI 891) — what per-body world-save records are built
     /// over. Includes the root; one entry per asset id even when several
     /// system bodies instance the same asset (per-body records are keyed by
-    /// asset id, and a duplicate id in a save is malformed).
+    /// asset id, and a duplicate id in a save is malformed). Always the
+    /// **intrinsic** assets — placed views never write back (WI 944, U4).
     pub assets: Vec<BodyAsset>,
+    /// The compiled world's root frame (the flight body's frame today).
+    pub root_frame: FrameId,
+    /// Placed-body views (WI 944): the placement-time re-derived climate per
+    /// placed body when the system carries a stellar primary; empty for every
+    /// star-less world (all current content). Consumers go through
+    /// [`Scenario::effective_medium`] — placed view when one exists,
+    /// intrinsic otherwise.
+    pub views: Vec<crate::placed::PlacedBodyView>,
     /// The starting craft's lattice, loaded from its blueprint.
     pub blueprint: VoxelCraft,
     /// The starting placement.
@@ -326,6 +342,31 @@ pub struct Scenario {
     pub lore: Option<String>,
     /// Resolved mission definitions, in the scenario's declared order (WI 551).
     pub missions: Vec<Mission>,
+}
+
+impl Scenario {
+    /// The placed-body view of the body at `frame`, if one exists (WI 944).
+    /// The root body and every body of a star-less world have none.
+    pub fn view_for(&self, frame: FrameId) -> Option<&crate::placed::PlacedBodyView> {
+        self.views.iter().find(|v| v.frame == frame)
+    }
+
+    /// The ONE consumer seam (WI 944, §C): the effective fluid medium of the
+    /// body at `frame` — the **placed view's re-derived medium when one
+    /// exists, the intrinsic asset's otherwise**. Thermal rest-quench, ocean
+    /// gating, and the biome-classifier base all read through here when
+    /// placed. Today's flight body is the root, which never has a view, so
+    /// every shipping scene's medium is bit-unchanged (the star-less
+    /// compatibility invariant, pinned by test).
+    pub fn effective_medium(
+        &self,
+        frame: FrameId,
+        intrinsic: &BodyAsset,
+    ) -> crate::fluid::FluidMedium {
+        self.view_for(frame)
+            .map(|v| v.medium)
+            .unwrap_or(intrinsic.fluid_medium)
+    }
 }
 
 /// A minimal probe for an override set's declared phase (the full document is
@@ -489,17 +530,26 @@ pub fn load_doc_resumed(
     // The world, by reference. Saved per-body records apply to the resolved
     // asset list before compile (WI 891): pinned snapshots substitute in,
     // digest fingerprints verify — the drift lines carry out to the caller.
-    let (universe, root_asset, assets, body_drift) = match &doc.world {
+    // Both arms route through the placed compile seam (WI 944): a star-less
+    // system takes the identical `System::compile` path inside it (zero
+    // views, bit-identical universe); a system with a stellar primary
+    // additionally yields the placed-body views.
+    let placed_compile = |system: &System, assets: &[BodyAsset], catalog: &Catalog| {
+        crate::placed::compile_system(system, assets, catalog).map_err(|e| match e {
+            // Structural failures keep their historical spelling.
+            crate::placed::PlacedError::Compile(c) => ScenarioError::Compile(c),
+            other => ScenarioError::Placed(other),
+        })
+    };
+    let (compiled, root_frame, root_asset, assets, body_drift) = match &doc.world {
         WorldRef::Earthlike => {
             let mut assets = vec![BodyAsset::earthlike()];
             let body_drift = crate::world_save::apply_body_records(saved_bodies, &mut assets)
                 .map_err(ScenarioError::BodyRecord)?;
             let asset = assets[0].clone();
             let system = System::single_body(EARTHLIKE_SLUG, "Earthlike", &asset.id);
-            let universe = system
-                .compile(std::slice::from_ref(&asset))
-                .map_err(ScenarioError::Compile)?;
-            (universe, asset, assets, body_drift)
+            let compiled = placed_compile(&system, std::slice::from_ref(&asset), &catalog)?;
+            (compiled, FrameId::CENTRAL_BODY, asset, assets, body_drift)
         }
         WorldRef::System(slug) => {
             let sys_path = system_library::system_path(&roots.saves.join("systems"), slug);
@@ -538,9 +588,7 @@ pub fn load_doc_resumed(
             }
             let body_drift = crate::world_save::apply_body_records(saved_bodies, &mut world_assets)
                 .map_err(ScenarioError::BodyRecord)?;
-            let universe = system
-                .compile(&world_assets)
-                .map_err(ScenarioError::Compile)?;
+            let compiled = placed_compile(&system, &world_assets, &catalog)?;
             let root = system
                 .bodies
                 .iter()
@@ -551,7 +599,7 @@ pub fn load_doc_resumed(
                 .find(|a| a.id == root.asset_id)
                 .expect("compile validated known assets")
                 .clone();
-            (universe, root_asset, world_assets, body_drift)
+            (compiled, root.frame, root_asset, world_assets, body_drift)
         }
     };
 
@@ -594,9 +642,11 @@ pub fn load_doc_resumed(
             version: doc.version,
             name: doc.name,
             catalog,
-            universe,
+            universe: compiled.universe,
             root_asset,
             assets,
+            root_frame,
+            views: compiled.views,
             blueprint,
             placement: doc.start.placement,
             bindings: doc.start.bindings,
@@ -874,6 +924,181 @@ mod tests {
         );
         let s = load_scenario(&path, &roots).unwrap();
         assert_eq!(s.root_asset.id, "mun");
+    }
+
+    /// WI 944 §C (star-less fallback identity): a primary-less world — the
+    /// `Earthlike` arm — compiles with **zero** views through the placed
+    /// seam, the spawn medium equals the intrinsic root medium exactly, and
+    /// the compiled universe is field-for-field bit-equal to a direct
+    /// `System::compile` of the same system.
+    #[test]
+    fn star_less_scenario_is_bit_identical_with_zero_views() {
+        let roots = scratch_roots("star-less-identity");
+        let path = standard_fixture(&roots, &base_scenario(""));
+        let s = load_scenario(&path, &roots).unwrap();
+        assert!(s.views.is_empty());
+        assert_eq!(s.root_frame, crate::frame::FrameId::CENTRAL_BODY);
+        // The seam falls back to the intrinsic medium — and the spawn medium
+        // flows through it, bit-equal to the historical value.
+        let spawn = crate::director::ScenarioSpawn::from_scenario(&s);
+        assert_eq!(spawn.medium, s.root_asset.fluid_medium());
+        assert_eq!(
+            s.effective_medium(s.root_frame, &s.root_asset),
+            s.root_asset.fluid_medium()
+        );
+        // Universe bit-equality against today's direct compile.
+        let direct = System::single_body(EARTHLIKE_SLUG, "Earthlike", "earthlike")
+            .compile(&[BodyAsset::earthlike()])
+            .unwrap();
+        let (a, b) = (
+            s.universe
+                .body(crate::frame::FrameId::CENTRAL_BODY)
+                .unwrap(),
+            direct.body(crate::frame::FrameId::CENTRAL_BODY).unwrap(),
+        );
+        assert_eq!(a.mu.to_bits(), b.mu.to_bits());
+        assert_eq!(a.radius.to_bits(), b.radius.to_bits());
+        assert_eq!(a.soi_radius.to_bits(), b.soi_radius.to_bits());
+        assert_eq!(a.parent, b.parent);
+    }
+
+    /// WI 944 §C (consumer switch + biome base): a star-bearing system world
+    /// yields placed views through the scenario load; the seam returns the
+    /// placed (here: boiled) medium for the placed body while the world-save
+    /// per-body records built from the same scenario still digest the
+    /// **intrinsic** assets; and `BodyClimate` reports the placed base
+    /// temperature / sea level via the placed path, the intrinsic ones via
+    /// the intrinsic path.
+    #[test]
+    fn star_bearing_world_switches_consumers_but_saves_intrinsic() {
+        use crate::body_digest::digest_hex;
+        use crate::frame::FrameId;
+        use crate::orbit::Orbit;
+        use crate::system::{StellarCompanion, StellarPrimary, SystemBody};
+        let roots = scratch_roots("star-bearing");
+        // The scenario's pack: devices + a fixed star + a recipe-backed ocean
+        // body with unpinned temperature (so placement re-derives it).
+        let pack = r#"#![enable(implicit_some)]
+        (format: 2, id: "p", version: "1", records: [
+            Device(( id: "eb", abstract: true, class: Engine, exhaust_velocity: 3000.0 )),
+            Device(( id: "e", parent: "eb", density: 3000.0, max_mass_flow: 2.0 )),
+            Device(( id: "t", class: Tank, density: 500.0, capacity: 800.0 )),
+            Star(( id: "sunny", name: "Sunny", mass: 1.0, age: 4.6, metallicity: 0.0 )),
+            BodyRecipe((
+                id: "hotocean",
+                name: "Hot Ocean",
+                mu: 4.0e14,
+                radius: 6.0e6,
+                rotation_period: 90000.0,
+                atmosphere_surface_pressure: 90000.0,
+                nominal_insolation: 1200.0,
+                bond_albedo: 0.25,
+                greenhouse_delta_t: 30.0,
+                mean_molar_mass: 0.029,
+                ocean_surface_density: 1020.0,
+                ocean_density_gradient: 0.0,
+                ocean_temperature: 285.0,
+                surface_seed: 5,
+            )),
+        ])"#;
+        // The body library carries the record's resolved intrinsic body
+        // (star-placed bodies must be recipe-backed, digest-verified — B5).
+        let offline = Catalog::from_ron_str(pack).unwrap();
+        let intrinsic = match &offline.get("hotocean").unwrap().record {
+            Record::BodyRecipe(r) => r.body.clone(),
+            other => panic!("not a recipe: {other:?}"),
+        };
+        assert!(
+            intrinsic.fluid_medium.ocean_surface_density > 0.0,
+            "the intrinsic body keeps its liquid ocean"
+        );
+        crate::body_library::save_body(&roots.saves.join("bodies"), &intrinsic).unwrap();
+        // The system: earthlike root (the primary's seat), the ocean body
+        // close-in (0.3 AU ⇒ boiled), a dormant companion for coverage.
+        let mut sys = System::single_body("home", "Home", "earthlike");
+        sys.primary = Some(StellarPrimary {
+            star: "sunny".to_string(),
+            companions: vec![StellarCompanion {
+                star: "sunny".to_string(),
+                orbit: Orbit {
+                    mu: 1.327e20,
+                    semi_major_axis: 1.0e13,
+                    eccentricity: 0.4,
+                    arg_periapsis: 0.0,
+                    mean_anomaly_at_epoch: 0.0,
+                    epoch: 0.0,
+                    sense: 1.0,
+                },
+            }],
+        });
+        sys.bodies.push(SystemBody {
+            frame: FrameId(1),
+            asset_id: "hotocean".to_string(),
+            placement: Placement::Orbiting {
+                parent: FrameId::CENTRAL_BODY,
+                orbit: Orbit {
+                    mu: 1.327e20,
+                    semi_major_axis: 4.487936121e10, // 0.3 AU, metres
+                    eccentricity: 0.0,
+                    arg_periapsis: 0.0,
+                    mean_anomaly_at_epoch: 0.0,
+                    epoch: 0.0,
+                    sense: 1.0,
+                },
+            },
+        });
+        crate::system_library::save_system(&roots.saves.join("systems"), &sys).unwrap();
+        write_doc(&roots.content.join("packs"), "p", pack);
+        let bp_dir = roots.content.join("blueprints");
+        std::fs::create_dir_all(&bp_dir).unwrap();
+        library::save_blueprint(&bp_dir, "bp", &blueprint()).unwrap();
+        let dir = roots.content.join("scenarios");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.ron");
+        std::fs::write(
+            &path,
+            r#"(format: 2, id: "s", name: "S", world: System("home"), packs: ["p"],
+                start: (blueprint: "bp", placement: Pad, bindings: { Engine: "e", Tank: "t" }))"#,
+        )
+        .unwrap();
+
+        let s = load_scenario(&path, &roots).unwrap();
+        // One view — the placed ocean body; the root has none.
+        assert_eq!(s.views.len(), 1);
+        assert!(s.view_for(s.root_frame).is_none());
+        let view = s.view_for(FrameId(1)).unwrap();
+        assert!(view.medium.atmosphere_temperature >= crate::biome::OCEAN_BOIL_THRESHOLD_K);
+        assert_eq!(view.medium.ocean_surface_density, 0.0);
+        // The seam switches: placed medium for the placed frame, intrinsic
+        // for the root.
+        let placed_asset = s.assets.iter().find(|a| a.id == "hotocean").unwrap();
+        assert_eq!(s.effective_medium(FrameId(1), placed_asset), view.medium);
+        assert_eq!(
+            s.effective_medium(s.root_frame, &s.root_asset),
+            s.root_asset.fluid_medium()
+        );
+        // Biome base: placed path reports the placed temperature and no sea
+        // level; the intrinsic path reports the intrinsic ones.
+        let placed_climate = crate::biome::BodyClimate::from_parts(placed_asset, &view.medium);
+        assert_eq!(placed_climate.sea_level, None);
+        assert_eq!(
+            placed_climate.base_temperature,
+            view.medium.atmosphere_temperature
+        );
+        let intrinsic_climate = crate::biome::BodyClimate::from_asset(placed_asset);
+        assert_eq!(intrinsic_climate.sea_level, Some(0.0));
+        // World-save per-body records still digest the INTRINSIC assets.
+        let spawn = crate::director::ScenarioSpawn::from_scenario(&s);
+        for record in &spawn.bodies {
+            if let crate::world_save::SavedBodyRecord::Digest { id, digest, .. } = record {
+                let asset = s.assets.iter().find(|a| &a.id == id).unwrap();
+                assert_eq!(
+                    digest,
+                    &digest_hex(asset),
+                    "record digests intrinsic `{id}`"
+                );
+            }
+        }
     }
 
     /// WI 891 edge cases at the system-world seam: a saved record naming a

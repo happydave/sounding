@@ -51,6 +51,45 @@ pub struct SystemBody {
     pub placement: Placement,
 }
 
+/// A star system's stellar primary (WI 944, universe-gen slice 2): a
+/// reference to a `Star`-kind content record (by record id) plus the
+/// multiplicity record — the system's stellar companions, each stored as an
+/// **entity** from day one (design review N1). Optional on [`System`]
+/// (serde-defaulted absent), so every pre-944 document loads unchanged and a
+/// primary-less system compiles exactly as before.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StellarPrimary {
+    /// The `Star` record id in the composed content catalog. Resolved (and
+    /// kind-checked, loudly) at placed compile ([`crate::placed`]).
+    pub star: String,
+    /// Stellar companions — **dormant data** this slice: validated, persisted,
+    /// round-tripped, but contributing no flux, no placement, and no
+    /// rendering. The local companion's absence from the sky is a deliberate
+    /// not-yet (N1), not an oversight.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companions: Vec<StellarCompanion>,
+}
+
+/// One stellar companion (WI 944, review N1): an **entity** — a star recipe
+/// reference plus orbital elements — never a bare count. Storing the orbit in
+/// the system's one conic spelling ([`Orbit`]) means a later promotion of a
+/// companion to a real placement is a *move*, not a schema migration.
+///
+/// The elements are dormant: nothing consumes them this slice. On a dormant
+/// companion record `Orbit.mu` means the gravitational parameter of the
+/// **pair's primary** (the body the companion orbits — here the system
+/// primary), carried so the elements are self-evaluating when promoted; and
+/// the conic is planar (2-D, the `Orbit` type's `DVec2` state plane), so a
+/// companion inherits that planarity until the engine grows 3-D conics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StellarCompanion {
+    /// The companion's `Star` record id (validated against the catalog at
+    /// placed compile — loud typed refusal for unknown/non-star references).
+    pub star: String,
+    /// The companion's conic about the primary, in authored elements.
+    pub orbit: Orbit,
+}
+
 /// A star system: a named set of body placements that compiles to a [`Universe`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct System {
@@ -60,6 +99,14 @@ pub struct System {
     pub name: String,
     /// The bodies and their placements. Exactly one must be a [`Placement::Root`].
     pub bodies: Vec<SystemBody>,
+    /// The stellar primary + multiplicity record (WI 944). `None` — absent
+    /// from the serialized document (`skip_serializing_if`, the persist.rs
+    /// Option-member precedent, so a legacy document loaded and re-saved
+    /// stays byte-identical) — means a star-less system: compiles exactly as
+    /// before, no placed-body views. Additive per the persist additive-member
+    /// rule: `persist::FORMAT_VERSION` unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<StellarPrimary>,
 }
 
 /// Why a [`System`] failed to compile. Typed and non-panicking, so foreign or
@@ -115,6 +162,7 @@ impl System {
                 asset_id: asset_id.into(),
                 placement: Placement::Root,
             }],
+            primary: None,
         }
     }
 
@@ -271,6 +319,7 @@ mod tests {
                     },
                 },
             ],
+            primary: None,
         }
     }
 
@@ -399,11 +448,86 @@ mod tests {
                     },
                 },
             ],
+            primary: None,
         };
         assert!(matches!(
             sys.compile(&sun_planet_moon_assets()),
             Err(CompileError::Unreachable(_))
         ));
+    }
+
+    /// §A (WI 944): a pre-944 document (no `primary` member) loads with the
+    /// primary absent, compiles exactly as today, and — because an absent
+    /// optional member serializes as *absent* — re-saves byte-identical.
+    #[test]
+    fn legacy_system_document_round_trips_byte_identical_with_primary_absent() {
+        let sys = sun_planet_moon_system();
+        let legacy_json = serde_json::to_string(&sys).unwrap();
+        // The serialized form carries no `primary` key at all — this string
+        // is byte-for-byte what a pre-944 build wrote (same declaration-order
+        // fields, the new member skipped).
+        assert!(
+            !legacy_json.contains("primary"),
+            "an absent primary must not be encoded"
+        );
+        let back: System = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(back.primary, None);
+        // Compiles as today (same structure as the serde round-trip test).
+        let a = back.compile(&sun_planet_moon_assets()).unwrap();
+        let b = sys.compile(&sun_planet_moon_assets()).unwrap();
+        for frame in [SUN, PLANET, MOON] {
+            assert_eq!(a.body(frame).unwrap().parent, b.body(frame).unwrap().parent);
+        }
+        // Load → re-save is byte-identical (the Objective's persistence pin).
+        assert_eq!(serde_json::to_string(&back).unwrap(), legacy_json);
+    }
+
+    /// §A (WI 944): a primary + companion survives the serde round trip
+    /// field-for-field (the companion is an entity: star ref + `Orbit`
+    /// elements — dormant data, consumed by nothing this slice).
+    #[test]
+    fn primary_and_companion_round_trip_field_for_field() {
+        let mut sys = sun_planet_moon_system();
+        sys.primary = Some(StellarPrimary {
+            star: "sol".to_string(),
+            companions: vec![StellarCompanion {
+                star: "m_dwarf".to_string(),
+                // Authored element literals (never `from_state` on any
+                // persisted/digested path).
+                orbit: Orbit {
+                    mu: 1000.0,
+                    semi_major_axis: 250.0,
+                    eccentricity: 0.125,
+                    arg_periapsis: 0.5,
+                    mean_anomaly_at_epoch: 1.0,
+                    epoch: 0.0,
+                    sense: 1.0,
+                },
+            }],
+        });
+        let json = serde_json::to_string(&sys).unwrap();
+        let back: System = serde_json::from_str(&json).unwrap();
+        let p = back.primary.as_ref().unwrap();
+        let q = sys.primary.as_ref().unwrap();
+        assert_eq!(p.star, q.star);
+        assert_eq!(p.companions.len(), 1);
+        let (co, cq) = (&p.companions[0], &q.companions[0]);
+        assert_eq!(co.star, cq.star);
+        // Float tolerance per the serde_json round-trip convention.
+        for (a, b) in [
+            (co.orbit.mu, cq.orbit.mu),
+            (co.orbit.semi_major_axis, cq.orbit.semi_major_axis),
+            (co.orbit.eccentricity, cq.orbit.eccentricity),
+            (co.orbit.arg_periapsis, cq.orbit.arg_periapsis),
+            (
+                co.orbit.mean_anomaly_at_epoch,
+                cq.orbit.mean_anomaly_at_epoch,
+            ),
+            (co.orbit.epoch, cq.orbit.epoch),
+            (co.orbit.sense, cq.orbit.sense),
+        ] {
+            assert!((a - b).abs() <= 1e-12 * a.abs().max(1.0), "{a} !~ {b}");
+        }
     }
 
     #[test]

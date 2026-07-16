@@ -136,16 +136,25 @@ impl BodyClimate {
     /// (normalized; a degenerate axis falls back to +Z), biome knobs from the
     /// first enabled `material` layer of the surface stack (WI 870/892).
     pub fn from_asset(asset: &BodyAsset) -> Self {
-        let m = &asset.fluid_medium;
+        Self::from_parts(asset, &asset.fluid_medium)
+    }
+
+    /// The WI 944 seam: climate inputs from the intrinsic asset *structure*
+    /// (rotation axis, surface stack / biome knobs) plus an **effective
+    /// medium** — the placed-body view's re-derived medium when the body is
+    /// placed under a star, the asset's own otherwise. `from_asset(a)` is
+    /// exactly `from_parts(a, &a.fluid_medium)`, so star-less classification
+    /// is bit-unchanged.
+    pub fn from_parts(asset: &BodyAsset, medium: &crate::fluid::FluidMedium) -> Self {
         let axis = asset.rotation.axis.normalize_or_zero();
         Self {
-            family: if m.atmosphere_surface_density > 0.0 {
+            family: if medium.atmosphere_surface_density > 0.0 {
                 BiomeFamily::Atmospheric
             } else {
                 BiomeFamily::Airless
             },
-            base_temperature: m.atmosphere_temperature,
-            sea_level: (m.ocean_surface_density > 0.0).then_some(0.0),
+            base_temperature: medium.atmosphere_temperature,
+            sea_level: (medium.ocean_surface_density > 0.0).then_some(0.0),
             axis: if axis == DVec3::ZERO { DVec3::Z } else { axis },
             params: BiomeParams::from_value(
                 asset
@@ -309,6 +318,25 @@ pub const OCEAN_FREEZE_THRESHOLD_K: f64 = 254.0;
 /// zero weight, so liquid water — hence any non-frozen surface class — is
 /// impossible and the surface is guaranteed to classify as ice.
 pub const OCEAN_FREEZE_RAMP_K: f64 = 6.0;
+
+/// Upper temperature edge of a liquid ocean, K (WI 944): an ocean whose
+/// governing surface temperature is at/above this bound is **coherently
+/// boiled** — `body_derive::gate_ocean` zeroes the ocean trio, the same
+/// presence decision the freeze bound drives at the cold end. A fixed,
+/// pressure-independent set-point (the same posture as `thermal.rs`'s
+/// documented submerged-part boiling clamp, which remains its own private
+/// constant — this one gates ocean *presence*, that one clamps part
+/// temperature).
+///
+/// Provably inert for all shipped/digested content: the hottest shipped
+/// band-corner intrinsic `T_surf` is ≈ 338.5 K (rocky, S=2000/A=0.1/ΔT=40) —
+/// below this bound — so no body/star golden moves (verified, WI 944 plan
+/// §B4). **Versioning (dual guard):** a future change to this threshold moves
+/// `PLACED_OUTPUT_VERSION` (it is in that constant's guard set, plan §D) and
+/// must **additionally** bump `BODY_OUTPUT_VERSION` if shipped intrinsic
+/// content can by then exceed the bound — the gate is the ONE shared relation,
+/// so the intrinsic path crosses it too.
+pub const OCEAN_BOIL_THRESHOLD_K: f64 = 373.0;
 
 /// The atmospheric-family table. Boxes overlap by at least a ramp width between
 /// climatic neighbours so (with the fallback floor) coverage has no holes.

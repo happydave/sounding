@@ -140,6 +140,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// §A (WI 944): a system with a stellar primary + one companion survives
+    /// the library save/load cycle field-for-field (the envelope path, on top
+    /// of the pure-serde round trip pinned in `system.rs`).
+    #[test]
+    fn primary_and_companion_survive_save_then_load() {
+        use crate::orbit::Orbit;
+        use crate::system::{StellarCompanion, StellarPrimary};
+        let dir = scratch_dir("primary");
+        let mut sys = named("Sunny", "earthlike");
+        sys.primary = Some(StellarPrimary {
+            star: "sol".to_string(),
+            companions: vec![StellarCompanion {
+                star: "m_dwarf".to_string(),
+                orbit: Orbit {
+                    mu: 2.5e20,
+                    semi_major_axis: 7.0e12,
+                    eccentricity: 0.3,
+                    arg_periapsis: 0.25,
+                    mean_anomaly_at_epoch: 0.0,
+                    epoch: 0.0,
+                    sense: 1.0,
+                },
+            }],
+        });
+        let path = save_system(&dir, &sys).unwrap();
+        let back = load_system(&path).unwrap();
+        let (p, q) = (
+            back.primary.as_ref().unwrap(),
+            sys.primary.as_ref().unwrap(),
+        );
+        assert_eq!(p.star, q.star);
+        assert_eq!(p.companions.len(), 1);
+        assert_eq!(p.companions[0].star, q.companions[0].star);
+        for (a, b) in [
+            (p.companions[0].orbit.mu, q.companions[0].orbit.mu),
+            (
+                p.companions[0].orbit.semi_major_axis,
+                q.companions[0].orbit.semi_major_axis,
+            ),
+            (
+                p.companions[0].orbit.eccentricity,
+                q.companions[0].orbit.eccentricity,
+            ),
+        ] {
+            assert!((a - b).abs() <= 1e-9 * a.abs().max(1.0), "{a} !~ {b}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn resave_updates_one_slot_and_list_is_sorted() {
         let dir = scratch_dir("slots");

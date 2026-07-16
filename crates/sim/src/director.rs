@@ -168,7 +168,13 @@ impl ScenarioSpawn {
             tank_capacity,
             mu: body.mu,
             surface_radius: body.radius,
-            medium: s.root_asset.fluid_medium(),
+            // The WI 944 §C seam: placed view when one exists, intrinsic
+            // otherwise. The flight body is the root — the primary's seat,
+            // which never has a view — so this is bit-equal to the historical
+            // `root_asset.fluid_medium()` for every shipping scenario (the
+            // star-less compatibility invariant; the switch becomes live when
+            // a scenario places the flight on a star-placed body).
+            medium: s.effective_medium(s.root_frame, &s.root_asset),
             placement: s.placement,
             settings: s.catalog.settings.clone(),
             missions: s.missions.clone(),

@@ -77,7 +77,6 @@
 use crate::body_asset::{BodyAsset, Rotation, SurfaceRecipe};
 use crate::body_derive;
 use crate::bodygen::{self, Archetype, ArchetypeBands};
-use crate::fluid::FluidMedium;
 use crate::star_derive;
 use crate::voxel::{Material, Thermal};
 use glam::DVec3;
@@ -1353,6 +1352,15 @@ pub struct BodyRecipeRecord {
     /// came from is otherwise dropped after validation, and `sounding check`
     /// needs them to recompute relations beside pins.
     pub derivation_inputs: BTreeMap<&'static str, f64>,
+    /// The fixed arm's complete derivation input set — independents, thermal/
+    /// gas inputs, and the derived-field **pin set** — retained for the
+    /// placed-body derivation (WI 944): `crate::placed` re-runs the same
+    /// shared cascade with `nominal_insolation` := true stellar flux, and
+    /// pins hold exactly under placement (WI 886 semantics). `None` for
+    /// sampled records (their placed re-derivation runs the sampler with the
+    /// flux pinned instead). In-memory only — never persisted or digested, so
+    /// invisible to every format surface.
+    pub(crate) fixed_inputs: Option<crate::body_derive::FixedBodyInputs>,
     /// The resolved suppress list (WI 880), sorted; empty when none.
     pub suppress: Vec<String>,
     /// Inert metadata tags.
@@ -2759,7 +2767,7 @@ fn validate(m: &RawRecord, merged: &HashMap<String, RawRecord>) -> Result<Record
                 }
             }
             apply_temperature_sugar(&mut surface_layers, b.surface_temperature_offset);
-            let (body, bands, derivation_inputs) = match b.shape {
+            let (body, bands, derivation_inputs, fixed_inputs) = match b.shape {
                 // Sampled (WI 883): an archetype. Draw the shape's bands at the
                 // seed via the shared sampler, reproducing `bodygen::generate`.
                 // The scalar fields are unused here; identity + classifier offset
@@ -2965,118 +2973,46 @@ fn validate(m: &RawRecord, merged: &HashMap<String, RawRecord>) -> Result<Record
                     // Retain the resolved bands (WI 884) so consumers can
                     // re-sample the family at other seeds; the suppress pins
                     // double as the record's retained explicit inputs (WI 896).
-                    (body, Some(bands), pins)
+                    (body, Some(bands), pins, None)
                 }
                 // Fixed (WI 881/886): independents are authored; each derived
                 // medium field is **pin-or-derive** — an authored value holds
                 // exactly (the design's `pin:`, keyed by the derived field's
                 // own name), an absent one is computed by its named relation
-                // (`body_derive`), and neither-pin-nor-inputs is loud.
+                // (`body_derive`), and neither-pin-nor-inputs is loud. Since
+                // WI 944 the chain lives in the ONE shared cascade
+                // (`body_derive::resolve_fixed_medium`) that the placed-body
+                // derivation also runs (with true stellar flux substituted) —
+                // same relations, same order, bit-identical intrinsic output
+                // (the body goldens gate the factoring).
                 None => {
-                    let unphysical = |field: &'static str| ContentError::UnphysicalValue {
-                        id: b.id.clone(),
-                        field,
+                    let inputs = body_derive::FixedBodyInputs {
+                        mu: b.mu,
+                        radius: b.radius,
+                        atmosphere_surface_pressure: b.atmosphere_surface_pressure,
+                        ocean_surface_density: b.ocean_surface_density,
+                        ocean_density_gradient: b.ocean_density_gradient,
+                        ocean_temperature: b.ocean_temperature,
+                        nominal_insolation: b.nominal_insolation,
+                        bond_albedo: b.bond_albedo,
+                        greenhouse_delta_t: b.greenhouse_delta_t,
+                        mean_molar_mass: b.mean_molar_mass,
+                        pin_gravity: b.gravity,
+                        pin_atmosphere_temperature: b.atmosphere_temperature,
+                        pin_atmosphere_surface_density: b.atmosphere_surface_density,
+                        pin_atmosphere_scale_height: b.atmosphere_scale_height,
+                        pin_ocean_surface_pressure: b.ocean_surface_pressure,
                     };
-                    // Independent set (required, as they always were).
-                    let mu = req(b.mu, "mu")?;
-                    let radius = req(b.radius, "radius")?;
-                    let p_atm = req(b.atmosphere_surface_pressure, "atmosphere_surface_pressure")?;
-                    let ocean_density = req(b.ocean_surface_density, "ocean_surface_density")?;
-                    let ocean_gradient = req(b.ocean_density_gradient, "ocean_density_gradient")?;
-                    let ocean_temperature = req(b.ocean_temperature, "ocean_temperature")?;
-
-                    // g = μ/R² (pin wins; relation needs a physical radius).
-                    let gravity = match b.gravity {
-                        Some(pin) => pin,
-                        None => {
-                            if !(radius.is_finite() && radius > 0.0) {
-                                return Err(unphysical("radius"));
+                    let (mu, radius, fluid_medium) = body_derive::resolve_fixed_medium(&inputs)
+                        .map_err(|e| match e {
+                            body_derive::CascadeError::Missing(field) => missing(&b.id, field),
+                            body_derive::CascadeError::Unphysical(field) => {
+                                ContentError::UnphysicalValue {
+                                    id: b.id.clone(),
+                                    field,
+                                }
                             }
-                            body_derive::surface_gravity(mu, radius)
-                        }
-                    };
-                    // T_surf = T_eq(S, A) + ΔT_greenhouse (C1). The relation
-                    // errors name the missing/unphysical *input* — strictly
-                    // more actionable than naming the derived field.
-                    let t_surf = match b.atmosphere_temperature {
-                        Some(pin) => pin,
-                        None => {
-                            let s = req(b.nominal_insolation, "nominal_insolation")?;
-                            let a = req(b.bond_albedo, "bond_albedo")?;
-                            let dt = req(b.greenhouse_delta_t, "greenhouse_delta_t")?;
-                            if !(s.is_finite() && s >= 0.0) {
-                                return Err(unphysical("nominal_insolation"));
-                            }
-                            // Same domain as the band validation: `[0, 1)` —
-                            // `1 − A` must stay positive for T_eq (WI 893).
-                            if !(0.0..1.0).contains(&a) {
-                                return Err(unphysical("bond_albedo"));
-                            }
-                            // Same domain as the bands and the suppressed
-                            // scalar: greenhouse is *warming*, ΔT ≥ 0 (WI 895).
-                            if !(dt.is_finite() && dt >= 0.0) {
-                                return Err(unphysical("greenhouse_delta_t"));
-                            }
-                            body_derive::surface_temperature(
-                                body_derive::equilibrium_temperature(s, a),
-                                dt,
-                            )
-                        }
-                    };
-                    // A positive molar mass, where a gas relation needs it.
-                    let molar_mass = |field: &'static str| {
-                        let m = req(b.mean_molar_mass, "mean_molar_mass")?;
-                        if !(m.is_finite() && m > 0.0) {
-                            return Err(unphysical("mean_molar_mass"));
-                        }
-                        if !(t_surf.is_finite() && t_surf > 0.0) {
-                            return Err(unphysical(field));
-                        }
-                        Ok(m)
-                    };
-                    // Airless skeleton (P₀ = 0): density 0, the positive
-                    // placeholder scale height `generate` has always used.
-                    let atmosphere_surface_density = match b.atmosphere_surface_density {
-                        Some(pin) => pin,
-                        None if p_atm == 0.0 => 0.0,
-                        None => body_derive::atmosphere_surface_density(
-                            p_atm,
-                            molar_mass("atmosphere_temperature")?,
-                            t_surf,
-                        ),
-                    };
-                    let atmosphere_scale_height = match b.atmosphere_scale_height {
-                        Some(pin) => pin,
-                        None if p_atm == 0.0 => 1.0,
-                        None => body_derive::scale_height(
-                            t_surf,
-                            molar_mass("atmosphere_temperature")?,
-                            gravity,
-                        ),
-                    };
-                    // Ocean surface pressure: continuous with the atmosphere
-                    // when an ocean is present (authored density > 0).
-                    let ocean_present = ocean_density > 0.0;
-                    let ocean_surface_pressure = match b.ocean_surface_pressure {
-                        Some(pin) => pin,
-                        None if ocean_present => p_atm,
-                        None => 0.0,
-                    };
-                    // Ocean gating — a *presence* decision, applied last, wins
-                    // over pins: frozen (medium T_surf at/below the classifier
-                    // freeze point; never the WI-875 presentation offset) or
-                    // airless ⇒ no liquid ocean (the trio zeroes; temperatures
-                    // stay, matching the airless `generate` skeleton). The
-                    // decision itself is `body_derive::gate_ocean` — the ONE
-                    // implementation both resolve arms share (WI 889).
-                    let (ocean_surface_density, ocean_surface_pressure, ocean_density_gradient) =
-                        body_derive::gate_ocean(
-                            t_surf,
-                            p_atm,
-                            ocean_density,
-                            ocean_surface_pressure,
-                            ocean_gradient,
-                        );
+                        })?;
 
                     let body = BodyAsset {
                         id: b.id.clone(),
@@ -3087,17 +3023,7 @@ fn validate(m: &RawRecord, merged: &HashMap<String, RawRecord>) -> Result<Record
                             axis: DVec3::Z,
                             sidereal_period: req(b.rotation_period, "rotation_period")?,
                         },
-                        fluid_medium: FluidMedium {
-                            atmosphere_surface_density,
-                            atmosphere_surface_pressure: p_atm,
-                            atmosphere_scale_height,
-                            ocean_surface_density,
-                            ocean_surface_pressure,
-                            ocean_density_gradient,
-                            gravity,
-                            atmosphere_temperature: t_surf,
-                            ocean_temperature,
-                        },
+                        fluid_medium,
                         surface: SurfaceRecipe {
                             layers: surface_layers,
                             ..SurfaceRecipe::from_seed(surface_seed()?)
@@ -3106,7 +3032,7 @@ fn validate(m: &RawRecord, merged: &HashMap<String, RawRecord>) -> Result<Record
                     };
                     // Retain the authored derivation inputs for reporting
                     // (WI 896) — the raw record is dropped after validation.
-                    let mut inputs: BTreeMap<&'static str, f64> = BTreeMap::new();
+                    let mut report_inputs: BTreeMap<&'static str, f64> = BTreeMap::new();
                     for (v, name) in [
                         (b.nominal_insolation, "nominal_insolation"),
                         (b.bond_albedo, "bond_albedo"),
@@ -3119,10 +3045,10 @@ fn validate(m: &RawRecord, merged: &HashMap<String, RawRecord>) -> Result<Record
                         (b.ocean_surface_pressure, "ocean_surface_pressure"),
                     ] {
                         if let Some(v) = v {
-                            inputs.insert(name, v);
+                            report_inputs.insert(name, v);
                         }
                     }
-                    (body, None, inputs)
+                    (body, None, report_inputs, Some(inputs))
                 }
             };
             Ok(Record::BodyRecipe(Box::new(BodyRecipeRecord {
@@ -3131,6 +3057,7 @@ fn validate(m: &RawRecord, merged: &HashMap<String, RawRecord>) -> Result<Record
                 shape: b.shape,
                 bands,
                 derivation_inputs,
+                fixed_inputs,
                 suppress: suppressed.iter().map(|s| s.to_string()).collect(),
                 tags: b.tags.clone().unwrap_or_default(),
             })))
@@ -3569,6 +3496,7 @@ pub(crate) fn canonical_bands(archetype: Archetype) -> ArchetypeBands {
 mod tests {
     use super::*;
     use crate::biome::OCEAN_FREEZE_THRESHOLD_K;
+    use crate::fluid::FluidMedium;
 
     /// A minimal valid pack around the given records list (RON snippet).
     fn pack(records: &str) -> String {

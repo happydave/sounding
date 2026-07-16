@@ -25,6 +25,19 @@
 //!   caches from over-invalidation, and no persistent cache exists yet —
 //!   revisit at the persistence slice.
 //!
+//! **Placement caveat (WI 944):** "same body digest ⇒ same surface" holds
+//! only **at fixed placement**. Under a stellar primary the effective
+//! climate — biome tint, sea level, base temperature — comes from the
+//! placed-body view (`crate::placed`), which re-derives with true stellar
+//! flux while this digest (intrinsic, by design U4) does not move. The
+//! future chunk-cache key therefore gains a **placement term**
+//! ([`crate::placed_digest::placement_digest`]):
+//! `(body_digest, BODY_OUTPUT_VERSION, placement term, chunk_id)` — where a
+//! star-less body contributes the defined absent term
+//! ([`crate::placed_digest::PLACEMENT_TERM_ABSENT`]), so today's
+//! `(body_digest, output_version, chunk_id)` reading is the strict
+//! special case of the placement-aware key.
+//!
 //! **Digest layout contract** (changing it is itself an output change —
 //! regenerate + bump): id, name, mu, radius, rotation axis (x, y, z), sidereal
 //! period, the nine `FluidMedium` fields in declaration order, surface seed,
