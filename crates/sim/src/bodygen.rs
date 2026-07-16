@@ -131,18 +131,20 @@ fn field_seed(parent_seed: u64, archetype: Archetype, field: &str) -> u64 {
 }
 
 /// A tiny deterministic value source (splitmix64). Integer-only, so its stream is
-/// identical on every platform for a given seed.
-struct Rng {
+/// identical on every platform for a given seed. `pub(crate)` since WI 945:
+/// the formation engine draws through the same primitive (single-purpose
+/// `child_seed` streams, first draw each — the shipped pin semantics).
+pub(crate) struct Rng {
     state: u64,
 }
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
     /// The next 64-bit value (splitmix64).
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -151,12 +153,12 @@ impl Rng {
     }
 
     /// A value in `[0, 1)` with 53 bits of resolution.
-    fn next_unit(&mut self) -> f64 {
+    pub(crate) fn next_unit(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
     }
 
     /// A value in `[lo, hi)`.
-    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+    pub(crate) fn range(&mut self, lo: f64, hi: f64) -> f64 {
         lo + self.next_unit() * (hi - lo)
     }
 }
