@@ -39,8 +39,14 @@ use crate::formation::{FormationDiagnostics, FormationOutput, ProtoPlanet};
 ///   gas-capture coefficient `B·√L` (bright-star inner giants closed; sol
 ///   rows bit-identical by the L = 1 weld); 3 = WI 949 mass-scaled disc dust
 ///   budget `A·min(M^1.5, 1)` (the giant-frequency gradient restored; sol
-///   and every M ≥ 1 row bit-identical by the capped-factor weld).
-pub const FORMATION_OUTPUT_VERSION: u32 = 3;
+///   and every M ≥ 1 row bit-identical by the capped-factor weld); 4 =
+///   WI 953a honest classification (`CompositionClass` judged from final
+///   mass at the Jovian breakpoint via `is_giant_final_mass`; `merge_class`
+///   re-judged the same way; the supercritical latch stays as capture
+///   dynamics only — latch-label lie populations dissolve and sub-90 M⊕
+///   bodies stop migrating, so rows move on lie-bearing fixtures; the sol
+///   weld is consciously retired per WI 953 plan I-5).
+pub const FORMATION_OUTPUT_VERSION: u32 = 4;
 
 /// The stable digest of a formation output — a pure function of the
 /// canonical byte layout (module docs). Exhaustive destructuring (no `..`)

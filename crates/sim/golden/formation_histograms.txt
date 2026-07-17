@@ -1,16 +1,16 @@
-output_version: 3
+output_version: 4
 edges count: max 16
 edges mass: [0.0001, 0.001, 0.01, 0.1, 1.0, 10.0, 100.0, 1000.0, 10000.0]
 edges a: [0.01, 0.03162277660168379, 0.1, 0.3162277660168379, 1.0, 3.162277660168379, 10.0, 31.62277660168379, 100.0]
 edges ecc: [0.05, 0.1, 0.15, 0.2, 0.25]
-hist sol count: 0 0 0 0 0 0 2 5 20 40 43 61 43 25 11 4 2
-hist sol mass: 0 0 7 282 1378 245 319 524 0 0
-hist sol a: 0 0 12 49 790 786 560 343 215 0
-hist sol ecc: 1110 1317 305 22 1 0
-hist m_dwarf count: 0 0 0 0 4 16 49 93 62 23 9 0 0 0 0 0 0
-hist m_dwarf mass: 0 0 1079 696 53 6 0 0 0 0
-hist m_dwarf a: 0 3 186 473 599 573 0 0 0 0
-hist m_dwarf ecc: 735 863 220 16 0 0
+hist sol count: 0 0 0 0 0 0 1 4 18 38 45 62 40 30 11 5 2
+hist sol mass: 0 0 7 286 1398 248 320 524 0 0
+hist sol a: 0 0 8 45 794 795 572 349 220 0
+hist sol ecc: 1112 1334 313 23 1 0
+hist m_dwarf count: 0 0 0 0 4 15 47 96 62 23 9 0 0 0 0 0 0
+hist m_dwarf mass: 0 0 1083 696 53 6 0 0 0 0
+hist m_dwarf a: 0 3 183 473 598 581 0 0 0 0
+hist m_dwarf ecc: 733 868 221 16 0 0
 hist f_star count: 0 0 0 0 1 2 10 45 63 57 45 21 9 1 2 0 0
 hist f_star mass: 0 0 1 60 794 569 3 807 2 0
 hist f_star a: 0 1 15 19 639 722 370 233 237 0

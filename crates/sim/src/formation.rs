@@ -145,16 +145,19 @@ const METALLICITY_MAX: f64 = 0.6;
 // Output contract types
 // ---------------------------------------------------------------------------
 
-/// Composition class, judged at formation location (plan §B.5/§B.8):
-/// gas-giant classification is permanent (survives migration); non-giants
-/// are rocky inside the snow line, icy at/beyond it.
+/// Composition class (plan §B.5/§B.8 as amended by WI 953a): gas-giant is
+/// judged from the body's **final mass** at the Jovian mass–radius
+/// breakpoint (`is_giant_final_mass` — honest classification, WI 952 audit
+/// site 7); non-giants are judged at formation (or merged) location — rocky
+/// inside the snow line, icy at/beyond it. Giant permanence under merges and
+/// migration is a theorem of mass monotonicity, not a stored rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompositionClass {
     /// Non-giant formed inside the snow line.
     Rocky,
     /// Non-giant formed at/beyond the snow line.
     Icy,
-    /// Exceeded `M_crit` during accretion (captures gas); permanent.
+    /// Final mass at/above the Jovian breakpoint (`JOVIAN_MIN_ME`, 90 M⊕).
     GasGiant,
 }
 
@@ -181,7 +184,8 @@ pub struct ProtoPlanet {
     pub mass: f64,
     /// Radius, Earth radii (mass–radius relation §D, recomputed on merges).
     pub radius: f64,
-    /// Composition class (formation-location judgment).
+    /// Composition class (final-mass giant judgment; non-giants by
+    /// formation location — see [`CompositionClass`]).
     pub class: CompositionClass,
     /// Tidally locked to the star (plan §C.2, final orbit).
     pub tidally_locked: bool,
@@ -390,6 +394,24 @@ pub(crate) fn mass_radius(mass_earth: f64) -> f64 {
             c_n * pow_19_32(JOVIAN_MIN_ME)
         }
     }
+}
+
+/// The honest classification judgment (WI 953a, plan L1): a body IS a gas
+/// giant iff its **final mass** reaches the Jovian mass–radius breakpoint
+/// ([`JOVIAN_MIN_ME`] = 90 M⊕ ≈ 0.28 M_Jup) — the same `≥` inequality that
+/// selects the flat Jovian radius branch in [`mass_radius`], so the class
+/// label and the radius branch agree at the same breakpoint by construction.
+/// The supercritical capture latch (`sweep`) remains untouched as gas-capture
+/// *dynamics* — it decides what mass a body reaches, no longer what the body
+/// is *called* (WI 952 audit site 7: the latch label carried 30–100 %
+/// "giants" below 90 M⊕ — sol 31 %, k_dwarf/m_dwarf 100 % — with zero
+/// planets ≥ 0.3 M_Jup at k/m). Mass-judged giants are a measured strict
+/// subset of latch giants (WI 953 planning probe P1: zero ≥ 90 M⊕ bodies
+/// outside the latch set on every fixture), so this judgment only removes
+/// lies, never invents giants; giant permanence is a theorem (mass only
+/// grows under merges), not a rule.
+pub(crate) fn is_giant_final_mass(mass_earth: f64) -> bool {
+    mass_earth >= JOVIAN_MIN_ME
 }
 
 /// Tidal-locking radius (plan §C.2): `a_lock = K_LOCK·(M★²·age)^(1/6)`, the
@@ -700,7 +722,10 @@ pub fn form_system(star: &StarDefinition, seed: u64) -> Result<FormationOutput, 
     // -----------------------------------------------------------------
     let a_snow = snow_line(sqrt_l);
 
-    // (1) sort by a ascending (stable), assign classes.
+    // (1) sort by a ascending (stable), assign classes — judged from the
+    // body's FINAL mass at the Jovian breakpoint (WI 953a, `is_giant_final_
+    // mass`); non-giants Rocky/Icy at formation location as before. The
+    // supercritical latch stays inside the sweep as capture dynamics only.
     bodies.sort_by(|x, y| x.a.partial_cmp(&y.a).expect("finite semi-major axes"));
     let mut planets: Vec<Proto> = bodies
         .iter()
@@ -708,7 +733,7 @@ pub fn form_system(star: &StarDefinition, seed: u64) -> Result<FormationOutput, 
             a: b.a,
             e: b.e,
             mass_solar: b.mass,
-            class: if b.supercritical {
+            class: if is_giant_final_mass(b.mass * M_SUN_IN_EARTH_MASSES) {
                 CompositionClass::GasGiant
             } else if b.a < a_snow {
                 CompositionClass::Rocky
@@ -832,14 +857,18 @@ struct Proto {
     migrated: bool,
 }
 
-/// Merged composition class (§B.6/§C.4): gas-giant if either constituent
-/// was (permanent); otherwise re-judged at the merged location against the
-/// snow line (the §B.8 rule applied to the merged body — see code.md).
+/// Merged composition class (§B.6/§C.4 as amended by WI 953a): the merged
+/// body is re-judged the same way as everything else — mass first (the
+/// final-mass giant judgment at the Jovian breakpoint), then Rocky/Icy at
+/// the merged location against the snow line. No permanence rule is needed:
+/// a merge only ever grows mass, so a constituent giant's merged body is a
+/// giant by monotonicity (`total ≥ constituent ≥ 90 M⊕`) — permanence is a
+/// theorem now, not a rule.
 fn merge_class(p: &Proto, q: &Proto, a_snow: f64) -> CompositionClass {
-    if p.class == CompositionClass::GasGiant || q.class == CompositionClass::GasGiant {
+    let total = p.mass_solar + q.mass_solar;
+    if is_giant_final_mass(total * M_SUN_IN_EARTH_MASSES) {
         CompositionClass::GasGiant
     } else {
-        let total = p.mass_solar + q.mass_solar;
         let a_m = (p.a * p.mass_solar + q.a * q.mass_solar) / total;
         if a_m < a_snow {
             CompositionClass::Rocky
@@ -1276,6 +1305,58 @@ mod tests {
         }
     }
 
+    /// WI 953a honesty anchors (plan I-1): the class judgment is the
+    /// final-mass rule at the shipped Jovian breakpoint — 92 M⊕ is a giant,
+    /// 88 M⊕ (however gas-captured its history) is not, and exactly 90 M⊕
+    /// is a giant (`≥`, matching the [`mass_radius`] branch inequality).
+    /// Over the full 512-seed × six-fixture corpus, zero planets lie in
+    /// either direction: no `GasGiant` label below 90 M⊕ and no non-giant
+    /// label at/above 90 M⊕.
+    ///
+    /// Red-then-green record (code.md, slice A): run against the WI 952
+    /// latch classification (`ed82862`), the corpus assertion failed with
+    /// lie-giant counts sol 519, m_dwarf 119, k_dwarf 1730, g_dwarf 536,
+    /// f_star 8, a_star 0 — and zero hidden giants everywhere (the P1
+    /// strict-subset measurement, reproduced).
+    #[test]
+    fn class_is_judged_from_final_mass_over_the_corpus() {
+        // Boundary anchors (Edge Cases: exactly 90 M⊕ is GasGiant).
+        assert!(is_giant_final_mass(92.0), "92 Me is a giant");
+        assert!(!is_giant_final_mass(88.0), "88 Me is not a giant");
+        assert!(is_giant_final_mass(90.0), "exactly 90 Me is a giant (>=)");
+        assert!(!is_giant_final_mass(90.0 - 90.0 * f64::EPSILON));
+        // Corpus-wide I-1: zero lies in both directions.
+        let mut lies: Vec<String> = Vec::new();
+        for (label, star) in fixture_stars() {
+            let (mut lie_giants, mut hidden_giants, mut giants) = (0usize, 0usize, 0usize);
+            for seed in property_corpus() {
+                let out = form_system(&star, seed).unwrap();
+                for p in &out.planets {
+                    let labeled_giant = p.class == CompositionClass::GasGiant;
+                    if labeled_giant {
+                        giants += 1;
+                        if !is_giant_final_mass(p.mass) {
+                            lie_giants += 1;
+                        }
+                    } else if is_giant_final_mass(p.mass) {
+                        hidden_giants += 1;
+                    }
+                }
+            }
+            if lie_giants > 0 || hidden_giants > 0 {
+                lies.push(format!(
+                    "{label}: {lie_giants}/{giants} class-giants below 90 Me, \
+                     {hidden_giants} non-giants at/above 90 Me"
+                ));
+            }
+        }
+        assert!(
+            lies.is_empty(),
+            "class labels lie about final mass (I-1):\n{}",
+            lies.join("\n")
+        );
+    }
+
     /// §G property invariants (G2–G9) over the ≥512-seed corpus × the
     /// fixture stars. The passing run itself is the §B.7 termination
     /// evidence (every input completes within the suite budget).
@@ -1397,18 +1478,28 @@ mod tests {
     /// extension of the sol-only §I envelope): plan-set bands over the
     /// 512-seed §G property corpus × the six shipped fixtures.
     ///
-    /// Band provenance (plan §B): targets set by the WI 949 planning probe
-    /// measured under exactly the shipped law
-    /// `A_eff = A·10^[Fe/H]·min(M★·√M★, 1)`; the corpus is deterministic, so
-    /// the measured points reproduce exactly and the bands leave headroom
-    /// only for future deliberate recalibration. m_dwarf's giant-bearing
-    /// band [5 %, 30 %] is deliberately wider than the work item's
-    /// "single-digit-to-~20 %" example because the @42 fixture is a
-    /// metal-rich draw (+0.264 dex ⇒ 1.84× dust) sitting above its class
-    /// average. The gradient assertion (m_dwarf giant-bearing at least 30
-    /// percentage points below the minimum of the other five fixtures) is
-    /// defense-in-depth: a future recalibration that widens or removes
-    /// per-fixture bands still cannot silently flatten the class gradient.
+    /// Band provenance (WI 953a interim retune, plan §Slice A): the
+    /// giant-bearing bands are the WI 953 planning-probe P1 measurements at
+    /// `ed82862` + the honest final-mass class judgment (`is_giant_final_mass`
+    /// — WI 952 audit site 7 resolved), under the unchanged WI 949 budget law
+    /// `A_eff = A·10^[Fe/H]·min(M★·√M★, 1)`. Honest labels dissolve the
+    /// latch-label lie populations: sol/g_dwarf/f_star/a_star stay ≥ 90 %
+    /// label-giant-bearing (their giants are real ≥ 90 M⊕ bodies), while
+    /// m_dwarf and k_dwarf drop to an honest **zero** (largest planets
+    /// ≈ 1 M⊕ and ≈ 66 M⊕ — the WI 952 candidate-3 giant-mass ceiling, NOT
+    /// calibrated restraint; the ≤ 2 % band is a tripwire, and slice B
+    /// (953b) retunes k_dwarf to its benchmark window band). Mean-count,
+    /// empty, and in-[1,20] bands are unchanged from WI 949 (measured
+    /// inside; class relabeling moves counts ≤ 0.3 via migration
+    /// eligibility). The gradient assertion (m_dwarf at least 30 points
+    /// below the minimum over {sol, g_dwarf, f_star, a_star}) is
+    /// defense-in-depth; k_dwarf is excluded from the reference set because
+    /// its honest zero is the candidate-3 phenomenon, not a bright-arm
+    /// reference (measured gap: 100 points).
+    ///
+    /// Red-then-green record (code.md, slice A): against the latch
+    /// classification at `ed82862` this contract failed on the m_dwarf
+    /// (23.2 % > 2 %) and k_dwarf (100 % > 2 %) rows.
     ///
     /// Any failure here under a changed law is a stop-and-consult
     /// escalation (945 §I rule, inherited via 947) — never a quiet constant
@@ -1419,8 +1510,8 @@ mod tests {
         // (≤ 2 %) and in-[1,20] floor (≥ 95 %) are uniform.
         let bands = [
             ("sol", (90.0, 100.0), (5.0, 15.0)),
-            ("m_dwarf", (5.0, 30.0), (3.0, 11.0)),
-            ("k_dwarf", (80.0, 100.0), (8.0, 17.0)),
+            ("m_dwarf", (0.0, 2.0), (3.0, 11.0)),
+            ("k_dwarf", (0.0, 2.0), (8.0, 17.0)),
             ("g_dwarf", (90.0, 100.0), (6.0, 14.0)),
             ("f_star", (90.0, 100.0), (5.0, 13.0)),
             ("a_star", (90.0, 100.0), (4.0, 12.0)),
@@ -1475,8 +1566,11 @@ mod tests {
                 violations.push(format!("{label}: in-[1,20] {in_band_pct:.1}% < 95%"));
             }
         }
-        // The gradient assertion (I-1 tripwire): m_dwarf at least 30 points
-        // below the minimum of the other five fixtures.
+        // The gradient assertion (I-1 tripwire, re-based WI 953a): m_dwarf
+        // at least 30 points below the minimum over the honest bright-arm
+        // reference set {sol, g_dwarf, f_star, a_star} — k_dwarf is excluded
+        // (its honest zero is the candidate-3 mass ceiling, not a bright-arm
+        // reference; measured gap 100 points).
         let m = giant_pct
             .iter()
             .find(|(l, _)| *l == "m_dwarf")
@@ -1484,13 +1578,13 @@ mod tests {
             .1;
         let others_min = giant_pct
             .iter()
-            .filter(|(l, _)| *l != "m_dwarf")
+            .filter(|(l, _)| *l != "m_dwarf" && *l != "k_dwarf")
             .map(|(_, g)| *g)
             .fold(f64::INFINITY, f64::min);
         if m > others_min - 30.0 {
             violations.push(format!(
                 "gradient: m_dwarf giant-bearing {m:.1}% is not ≥ 30 points below \
-                 the other fixtures' minimum {others_min:.1}%"
+                 the sol/g_dwarf/f_star/a_star minimum {others_min:.1}%"
             ));
         }
         assert!(

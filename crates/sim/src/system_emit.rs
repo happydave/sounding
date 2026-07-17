@@ -85,8 +85,12 @@ use std::fmt;
 /// (`g_dwarf:s7:42` bit-stable); no emitter logic change, sol rows
 /// bit-identical); 3 = WI 949 cascade (mass-scaled disc dust budget
 /// `A·min(M^1.5, 1)` in formation moved the M < 1 rows; no emitter logic
-/// change, sol and every M ≥ 1 row bit-identical by the capped-factor weld).
-pub const EMIT_OUTPUT_VERSION: u32 = 3;
+/// change, sol and every M ≥ 1 row bit-identical by the capped-factor weld);
+/// 4 = WI 953a cascade (honest final-mass classification in formation:
+/// sub-90 M⊕ latch bodies re-judged Rocky/Icy, so their emitted archetype
+/// flips from the fixed `gas-giant` child to a sampled `rocky` child and
+/// class tags/migration eligibility follow; no emitter logic change).
+pub const EMIT_OUTPUT_VERSION: u32 = 4;
 
 /// IAU 2012 astronomical unit, metres — exact by definition. The same value
 /// the `placed.rs` tests pin; the emitter owns the AU→m conversion (plan §A).
