@@ -89,8 +89,12 @@ use std::fmt;
 /// 4 = WI 953a cascade (honest final-mass classification in formation:
 /// sub-90 M⊕ latch bodies re-judged Rocky/Icy, so their emitted archetype
 /// flips from the fixed `gas-giant` child to a sampled `rocky` child and
-/// class tags/migration eligibility follow; no emitter logic change).
-pub const EMIT_OUTPUT_VERSION: u32 = 4;
+/// class tags/migration eligibility follow; no emitter logic change);
+/// 5 = WI 953b cascade (uncapped disc budget + per-system disc-mass
+/// scatter stream + recalibrated capture threshold in formation — every
+/// system's formation output moves, so every row moves; no emitter logic
+/// change).
+pub const EMIT_OUTPUT_VERSION: u32 = 5;
 
 /// IAU 2012 astronomical unit, metres — exact by definition. The same value
 /// the `placed.rs` tests pin; the emitter owns the AU→m conversion (plan §A).

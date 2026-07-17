@@ -10,16 +10,17 @@
 //!
 //! **Determinism (design I1, review C2):** every operation on the digested
 //! path is an IEEE-754 primitive — `+ − × ÷`, `sqrt`, comparisons, integer
-//! ops, literals. Fractional dyadic powers are nested-sqrt chains; the three
-//! transcendental capabilities (`det_exp`, `det_cbrt`, `pow_u`) and the
-//! Rayleigh quantile live in [`crate::formation_math`], all fixed-sequence.
+//! ops, literals. Fractional dyadic powers are nested-sqrt chains; the four
+//! transcendental capabilities (`det_exp`, `det_cbrt`, `pow_u`, `det_tanh`)
+//! and the Rayleigh quantile live in [`crate::formation_math`], all
+//! fixed-sequence.
 //! Randomness flows exclusively from `child_seed(system_seed, tag)` streams
 //! (single-purpose, first-draw — the shipped pin semantics); the tag family
-//! (`formation/nucleus/<i>/a|e`, `formation/post/ecc/<j>`,
-//! `formation/post/migrate-select|dist/<j>`) is an output contract pinned by
-//! literal-canary tests. Changing any tag, cap, constant, or the pipeline
-//! order is a deliberate `FORMATION_OUTPUT_VERSION` break
-//! (`crate::formation_digest`).
+//! (`formation/disc/scatter`, `formation/nucleus/<i>/a|e`,
+//! `formation/post/ecc/<j>`, `formation/post/migrate-select|dist/<j>`) is an
+//! output contract pinned by literal-canary tests. Changing any tag, cap,
+//! constant, or the pipeline order is a deliberate
+//! `FORMATION_OUTPUT_VERSION` break (`crate::formation_digest`).
 //!
 //! **Termination (plan I-D, provable):** every path decrements a bounded
 //! counter or is constant-bounded — (1) injections are capped by
@@ -46,7 +47,7 @@
 
 use crate::bodygen::{child_seed, Rng};
 use crate::content::StarDefinition;
-use crate::formation_math::{det_cbrt, det_exp, pow_u, rayleigh_ecc};
+use crate::formation_math::{det_cbrt, det_exp, det_tanh, pow_u, rayleigh_ecc};
 
 // ---------------------------------------------------------------------------
 // Output-contract constants (plan §B/§C defaults + calibration, bounded by
@@ -68,16 +69,50 @@ const DUST_ALPHA: f64 = 1.0;
 /// Dust-profile base coefficient `A` (M☉ per AU of the linear dust density).
 /// Calibrated against the §I envelope (see code.md).
 const DUST_COEFF: f64 = 1.0e-5;
-/// Disc dust-budget mass-scaling exponent `k` (WI 949): the dust coefficient
-/// is composed as `A_eff = A·10^[Fe/H]·min(M★^k, 1)` — see
-/// [`disc_mass_factor`] for the law, its sqrt-chain spelling, and the cap
-/// rationale. `k = 1.5` is the midpoint of the observational disc-mass
-/// scaling `M_disc ∝ M★^1.3–1.9`, and the measured exponent that lands the
-/// m_dwarf@42 fixture in the §B giant-bearing band (23.2 %; k = 1.0 measured
-/// 99.4 %, k = 1.75 measured 0 % — WI 949 planning probe). Authored constant,
-/// future editor-knob material — deliberately NOT exposed as a recipe/editor
-/// knob this slice.
+/// Disc dust-budget mass-scaling exponent `k` (WI 949, uncapped by
+/// WI 953b): the dust coefficient is composed as
+/// `A_eff = A·10^[Fe/H]·M★^k·10^(D·t(u))` — see [`disc_mass_factor`] for
+/// the bare relation and [`disc_scatter_factor`] for the per-system scatter
+/// term. `k = 1.5` is the midpoint of the observational disc-mass scaling
+/// `M_disc ∝ M★^1.3–1.9` (the Class-II survey lineage), and the measured
+/// exponent that lands the m_dwarf@42 fixture's dim-end suppression
+/// (WI 949 planning probe). The WI 949 `min(·, 1)` sol cap is retired: its
+/// sole job was protecting the bright arm's G7 margin under a deterministic
+/// budget, and that protection is now carried by the recalibrated capture
+/// threshold ([`CRITICAL_MASS_B`], ×4) plus the bounded scatter envelope
+/// (±[`DISC_SCATTER_DEX`] dex exactly) — measured clean over the full
+/// corpus (WI 953 P2 + shipped-spelling re-measure, code.md). Authored
+/// constant — deliberately NOT exposed as a recipe/editor knob.
 pub const DISC_MASS_EXPONENT: f64 = 1.5;
+/// Disc-mass scatter half-width `D`, dex (WI 953b, plan L3): the per-system
+/// dust budget carries a factor `10^(D·t(u))` with `t ∈ [−1, 1]` — see
+/// [`disc_scatter_factor`]. Physical motivation: measured Class-II
+/// protoplanetary disc masses at fixed stellar mass scatter by ~0.5–0.9 dex
+/// (the ALMA Class-II disc surveys behind the `M_disc ∝ M★^1.3–1.9`
+/// relation — Lupus: Ansdell et al. 2016, ApJ 828, 46; Chamaeleon I:
+/// Pascucci et al. 2016, ApJ 831, 125): identical stars grow different
+/// discs, and observed giant occurrence is the tail statistic of that
+/// dispersion. `D = 0.8` is an **authored envelope chosen inside that
+/// observed dispersion** (recalled-literature citation, not a ratified
+/// discover.md benchmark — plan-review Uncertain-2 disposition). Measured
+/// sensitivity (WI 953 P2/P3): wider scatter lowers the k-host metallicity
+/// response β (D 0.8/c 2.0 → β 2.36 in-band; D 0.6/c 3.5 → 3.33 above
+/// band) and widens the G7-safe region (D 0.4–0.6 at B ×3–4 reopened 1–2
+/// a_star inner-giant violations; D 0.8 at B ×4 measured zero across all
+/// 3 072 corpus systems). **Domain guard: D ≤ 0.86** keeps the dex map's
+/// `det_exp` argument `|D·ln 10| ≤ 1.98 < 2` inside its `[−20, +2]`
+/// accuracy domain. Changing D (or the shape/threshold below) is a
+/// stop-and-consult re-plan — G7 margin and β were measured at exactly
+/// this calibration point.
+const DISC_SCATTER_DEX: f64 = 0.8;
+/// Disc-mass scatter shape `c` (WI 953b, plan L3): `t = tanh(c·(2u−1)) /
+/// tanh(c)` — a smooth, odd, bounded map of the unit draw onto [−1, 1]
+/// with the saturating tanh form approaching the ±D bound smoothly (the
+/// retired cap's job done by a functional form, not a clamp). `c = 2.0`
+/// measured jointly with D and the threshold (see [`DISC_SCATTER_DEX`]);
+/// the `det_tanh` argument `c·(2u−1) ∈ [−2, 2]` sits inside its [−10, 10]
+/// domain.
+const DISC_SCATTER_SHAPE: f64 = 2.0;
 /// Disc extent, luminosity-normalized: `[0.3, 50]·√L` AU (Dole defaults).
 const DISC_INNER: f64 = 0.3;
 /// Outer disc edge multiplier (AU per √L☉).
@@ -93,7 +128,21 @@ const GAS_DUST_RATIO: f64 = 50.0;
 /// solar nebula's mass scale; the disc normalization scales zone masses ∝ √L
 /// at fixed normalized radius, so the threshold carries the same `√L` factor
 /// — the capture boundary then tracks the snow line for every luminosity.
-const CRITICAL_MASS_B: f64 = 1.2e-5;
+///
+/// **WI 953b recalibration (plan L4, loud and owner-ratified):** 1.2e-5 →
+/// **4.8e-5** (×4). With the per-system disc-mass scatter in place
+/// ([`disc_scatter_factor`]) giant formation becomes a high-budget-tail
+/// event; `B` places the windowed occurrence level and restores the
+/// bright-arm inner-capture margin the disc-budget uncap spends
+/// ([`disc_mass_factor`]). Measured at exactly this point (WI 953 P2,
+/// 512-seed corpus × six fixtures, benchmark = WI 952 discover §1): sol
+/// window occurrence 9.4 % (G band 8–12), sol 2–8 AU rate 16.4/100
+/// (CLS 14 ± 2), f_star 11.1 % (F 10–15), k-host metallicity β 2.36
+/// (∈ [1.2, 3.0]), G7 inner-giant violations **zero** across all 3 072
+/// corpus systems — while B ×3–4 with narrower scatter (D 0.4–0.6)
+/// reopened 1–2 a_star violations, so this point is clean-but-near-margin:
+/// any recalibration of B, D, or c is a stop-and-consult re-plan.
+const CRITICAL_MASS_B: f64 = 4.8e-5;
 /// Snow line at solar luminosity, AU: `a_snow = 2.7·√L` (plan §B.8).
 const SNOW_LINE_AU: f64 = 2.7;
 /// Migration selection probability per gas giant (plan §C.1).
@@ -250,6 +299,13 @@ impl std::error::Error for FormationError {}
 // Stream draws (single-purpose, first-draw; tags are the §B.3 contract)
 // ---------------------------------------------------------------------------
 
+/// The system's disc-mass scatter unit draw (WI 953b): first draw of
+/// `formation/disc/scatter`, opened unconditionally for every system before
+/// the disc is built — feeds [`disc_scatter_factor`].
+pub(crate) fn disc_scatter_draw(system_seed: u64) -> f64 {
+    Rng::new(child_seed(system_seed, "formation/disc/scatter")).next_unit()
+}
+
 /// Injection `i`'s semi-major axis: first draw of `formation/nucleus/<i>/a`,
 /// uniform in `[lo, hi)`.
 pub(crate) fn nucleus_a_draw(system_seed: u64, i: u32, lo: f64, hi: f64) -> f64 {
@@ -320,34 +376,58 @@ pub(crate) fn critical_mass(a: f64, e: f64, sqrt_l: f64) -> f64 {
     CRITICAL_MASS_B * sqrt_l / (q_n.sqrt() * q_n.sqrt().sqrt())
 }
 
-/// The stellar-mass disc dust-budget factor (WI 949):
-/// `f(M★) = min(M★^k, 1)` with `k =` [`DISC_MASS_EXPONENT`] `= 1.5`, spelled
-/// as the IEEE-primitive chain `min(M·√M, 1)` — one hardware sqrt, one
-/// multiply, one `min` (the §C.3 crossing-clamp precedent); no libm.
+/// The stellar-mass disc dust-budget factor (WI 949, uncapped by WI 953b):
+/// the **bare observational relation** `f(M★) = M★^k` with `k =`
+/// [`DISC_MASS_EXPONENT`] `= 1.5`, spelled as the IEEE-primitive chain
+/// `M·√M` — one hardware sqrt, one multiply; no libm.
 ///
 /// **The law:** protoplanetary disc mass scales with stellar mass
-/// (observationally `M_disc ∝ M★^1.3–1.9`), while the engine's dust
-/// coefficient `A` was L/M-independent — so after WI 947's `B·√L` capture
-/// weld, giant frequency was class-invariant (every m_dwarf system formed
-/// giants). This factor makes the dim-end giant-frequency gradient emergent
-/// again.
+/// (observationally `M_disc ∝ M★^1.3–1.9` — the Class-II survey lineage,
+/// see [`DISC_SCATTER_DEX`]), while the engine's dust coefficient `A` was
+/// L/M-independent — this factor makes the class giant-frequency gradient
+/// emergent. **The WI 949 sol cap `min(·, 1)` is retired (WI 953b, plan
+/// L2):** it existed solely to protect the bright arm's G7 margin under a
+/// deterministic budget (uncapped `M^1.5` at the WI 949 calibration
+/// reopened 13 a_star inner-giant violations); that protection is now
+/// carried by the ×4 capture threshold ([`CRITICAL_MASS_B`], plan L4) plus
+/// the bounded per-system scatter envelope ([`disc_scatter_factor`], plan
+/// L3), measured zero-violation over the full corpus at the shipped
+/// calibration. Above 1 M☉ the disc-mass relation now keeps rising as
+/// observed (f_star@42 factor ≈ 1.18, a_star@42 ≈ 1.898).
 ///
-/// **The sol cap `min(·, 1)` is measured-necessary, not stylistic:** an
-/// uncapped `M^1.5` puts the a_star@42 fixture's factor at 1.898, which
-/// reopened 13 unflagged inner-giant violations (WI 947's G7/U5 invariant) —
-/// the disc-mass boost outruns the shipped calibration's bright-arm margin
-/// (clean at factor 1.533, 13 violations at 1.898; 945's onset bracket
-/// [1.2, 1.6]×). Above 1 M☉ the real disc-mass relation keeps rising, but
-/// the bright arm's giant abundance is already delivered by the `√L` disc
-/// geometry — this is an authored dim-end-suppression law.
-///
-/// **Identities (bit-exact):** `√1 = 1` and `1·1 = 1` are exact, and `M·√M`
-/// is monotone with `M·√M ≥ 1` for `M ≥ 1`, so the factor is **exactly** 1.0
-/// at and above one solar mass — `a_eff × 1.0` is a bit-exact identity. Sol
-/// (mass exactly 1.0) and every M ≥ 1 star (all f_star/a_star draws) produce
-/// bit-identical formation output; the change is provably confined to M < 1.
+/// **Identities (bit-exact):** `√1 = 1` and `1·1 = 1` are exact, so
+/// `f(1) = 1.0` exactly; dyadic masses stay exact (`f(0.25) = 0.125`
+/// bit-exact — a power-of-two scale commutes with IEEE rounding).
 pub(crate) fn disc_mass_factor(star_mass: f64) -> f64 {
-    (star_mass * star_mass.sqrt()).min(1.0)
+    star_mass * star_mass.sqrt()
+}
+
+/// The per-system disc dust-budget scatter factor (WI 953b, plan L3 — the
+/// smoothness carrier): `10^(D·t(u))` with `t = tanh(c·(2u−1)) / tanh(c)`,
+/// `u` the system's [`disc_scatter_draw`], `D =` [`DISC_SCATTER_DEX`],
+/// `c =` [`DISC_SCATTER_SHAPE`].
+///
+/// Identical stars grow different discs — the observed Class-II disc-mass
+/// dispersion at fixed stellar mass (~0.5–0.9 dex; citations at
+/// [`DISC_SCATTER_DEX`]) — and observed giant occurrence is the tail
+/// statistic of that dispersion. This is the inherent mechanism that makes
+/// occurrence smooth in *every* input (metallicity, stellar mass) without a
+/// piecewise device: the WI 952 facet-2 metallicity cliff becomes a
+/// convolution ramp spanning the benchmark's validity window. The
+/// **bounded** support (±D dex exactly, approached smoothly by the
+/// saturating tanh) is the authored envelope that keeps the bright-arm
+/// budget deterministically inside the G7-clean region — the retired cap's
+/// job ([`disc_mass_factor`]), done by a functional form.
+///
+/// IEEE spelling: `det_tanh` (spelled from `det_exp` on the non-positive
+/// half-domain, argument `c·(2u−1) ∈ [−2, 2]`), one divide (`tanh(c·1)/
+/// tanh(c) = 1` exactly at `u = 1`, so the ±D bound is hit exactly at the
+/// draw extremes), and the dex-to-linear map `det_exp(D·t·ln 10)` with
+/// argument `|D·t·ln 10| ≤ 1.842 ⊂ [−20, +2]` (domain guard D ≤ 0.86,
+/// documented at the constant).
+pub(crate) fn disc_scatter_factor(u: f64) -> f64 {
+    let t = det_tanh(DISC_SCATTER_SHAPE * (2.0 * u - 1.0)) / det_tanh(DISC_SCATTER_SHAPE);
+    det_exp(DISC_SCATTER_DEX * t * LN_10)
 }
 
 /// Gravitational reach of an accreting nucleus (plan §B.4): reduced mass
@@ -638,12 +718,16 @@ fn validate(star: &StarDefinition) -> Result<(), FormationError> {
 pub fn form_system(star: &StarDefinition, seed: u64) -> Result<FormationOutput, FormationError> {
     validate(star)?;
     let sqrt_l = star.luminosity.sqrt();
-    // §B.1 (as amended by WI 949): metallicity scales the dust coefficient
-    // — the dex-to-linear map through the deterministic exp (the
-    // star_derive.rs promise closed) — and stellar mass scales the disc
-    // dust budget through the capped factor (`A_eff = A·10^[Fe/H]·
-    // min(M★·√M★, 1)` — see `disc_mass_factor`).
-    let a_eff = DUST_COEFF * det_exp(star.metallicity * LN_10) * disc_mass_factor(star.mass);
+    // §B.1 (as amended by WI 949 + WI 953b): metallicity scales the dust
+    // coefficient (the dex-to-linear map through the deterministic exp),
+    // stellar mass scales the disc budget through the bare `M★^1.5`
+    // relation, and the system's scatter draw applies the bounded
+    // per-system disc-mass dispersion — `A_eff = A·10^[Fe/H]·M★·√M★·
+    // 10^(D·t(u))` (see `disc_mass_factor` / `disc_scatter_factor`).
+    let a_eff = DUST_COEFF
+        * det_exp(star.metallicity * LN_10)
+        * disc_mass_factor(star.mass)
+        * disc_scatter_factor(disc_scatter_draw(seed));
     let r_inner = DISC_INNER * sqrt_l;
     let r_outer = DISC_OUTER * sqrt_l;
     let mut disc = Disc::new(r_inner, r_outer, a_eff, sqrt_l);
@@ -1017,6 +1101,11 @@ mod tests {
     #[test]
     fn formation_stream_tags_are_pinned() {
         for parent in [0u64, 42, u64::MAX] {
+            // WI 953b: the disc-scatter stream (one per system, first draw).
+            assert_eq!(
+                disc_scatter_draw(parent),
+                Rng::new(child_seed(parent, "formation/disc/scatter")).next_unit()
+            );
             for i in [0u32, 7, 999] {
                 let a_tag = format!("formation/nucleus/{i}/a");
                 let e_tag = format!("formation/nucleus/{i}/e");
@@ -1053,6 +1142,20 @@ mod tests {
             }
         }
         // Cross-release stability canaries (the child_seed_literals pattern).
+        // WI 953b: the disc-scatter stream tag is a deliberate FORMATION
+        // version-5 break — these literals pin it across releases.
+        assert_eq!(
+            child_seed(0, "formation/disc/scatter"),
+            0xE20C_5109_EA76_8762
+        );
+        assert_eq!(
+            child_seed(42, "formation/disc/scatter"),
+            0x857E_70EB_75AA_94E8
+        );
+        assert_eq!(
+            child_seed(u64::MAX, "formation/disc/scatter"),
+            0x1B70_D7B4_4123_A99A
+        );
         assert_eq!(
             child_seed(0, "formation/nucleus/0/a"),
             0x175D_AE0E_9727_A0AA
@@ -1131,17 +1234,75 @@ mod tests {
             let expected = K_LOCK * (m * m * age).powf(1.0 / 6.0);
             assert!(rel(lock_radius(m, age), expected) <= 1e-9);
         }
-        // WI 949: the capped disc dust-budget factor's sqrt-chain spelling
-        // agrees with `min(M^k, 1)` across the shipped mass band
-        // [0.08, 2.1] M☉ (and the min is exact where it saturates).
+        // WI 949/953b: the uncapped disc dust-budget factor's sqrt-chain
+        // spelling agrees with the bare `M^k` across the shipped mass band
+        // [0.08, 2.1] M☉ — no cap, rising above 1 M☉.
         for i in 0..=101 {
             let m = 0.08 + (2.1 - 0.08) * (i as f64 / 101.0);
-            let expected = m.powf(DISC_MASS_EXPONENT).min(1.0);
+            let expected = m.powf(DISC_MASS_EXPONENT);
             let got = disc_mass_factor(m);
             assert!(
                 rel(got, expected) <= 1e-9,
                 "disc mass factor at {m}: {got} vs {expected}"
             );
+        }
+    }
+
+    /// WI 953b scatter-law cross-checks (plan §Slice B): the det-spelled
+    /// factor agrees with the libm spelling `10^(D·tanh(c(2u−1))/tanh(c))`
+    /// within 1e-9 relative over a pinned u sweep, and the boundary anchors
+    /// hold — u = 0.5 within 1e-9 of exactly 1.0 (bit-exactness NOT
+    /// required), the dex offset within [−D, D] always, and the u = 0/1
+    /// extremes hit the ±D bound exactly (`tanh(c)/tanh(c) = 1` is an exact
+    /// division identity).
+    #[test]
+    fn disc_scatter_factor_matches_libm_and_its_bounds() {
+        let libm_factor = |u: f64| -> f64 {
+            let t = (2.0 * (2.0 * u - 1.0)).tanh() / 2.0f64.tanh();
+            10.0f64.powf(0.8 * t)
+        };
+        // Pinned sweep (avoids the |x| < 1e-6 relative-error caveat at
+        // exactly u = 0.5, asserted separately below).
+        for u in [
+            0.0, 0.001, 0.05, 0.1, 0.2, 0.3, 0.4, 0.45, 0.499, 0.501, 0.55, 0.6, 0.7, 0.8, 0.9,
+            0.95, 0.999, 1.0,
+        ] {
+            let got = disc_scatter_factor(u);
+            assert!(
+                rel(got, libm_factor(u)) <= 1e-9,
+                "scatter factor at u = {u}: {got} vs {}",
+                libm_factor(u)
+            );
+            // Bounded support: the dex offset stays within ±D always — up
+            // to the 1e-9 spelling tolerance of the det_exp/log10
+            // round-trip (the map's t itself is within [−1, 1] exactly;
+            // the exact ±D endpoints are asserted bit-level below).
+            let dex = got.log10();
+            assert!(
+                (-0.8 - 1e-9..=0.8 + 1e-9).contains(&dex),
+                "scatter dex {dex} outside ±0.8 at u = {u}"
+            );
+        }
+        // u = 0.5 ⇒ factor within 1e-9 of 1.0 (t = det_tanh(0) = 0 exactly,
+        // det_exp(0) = 1 exactly — measured exact, asserted tolerantly).
+        assert!((disc_scatter_factor(0.5) - 1.0).abs() <= 1e-9);
+        // u = 1 ⇒ exactly the +D bound; u = 0 ⇒ exactly the −D bound
+        // (t = ±tanh(c)/tanh(c) = ±1 exactly by x/x = 1 and odd symmetry).
+        assert_eq!(
+            disc_scatter_factor(1.0).to_bits(),
+            det_exp(0.8 * LN_10).to_bits()
+        );
+        assert_eq!(
+            disc_scatter_factor(0.0).to_bits(),
+            det_exp(-0.8 * LN_10).to_bits()
+        );
+        // Monotone in u (the map is strictly increasing).
+        let mut prev = 0.0;
+        for i in 0..=1000 {
+            let u = i as f64 / 1000.0;
+            let f = disc_scatter_factor(u);
+            assert!(f > prev, "scatter factor not monotone at u = {u}");
+            prev = f;
         }
     }
 
@@ -1162,34 +1323,45 @@ mod tests {
         }
     }
 
-    /// WI 949 §A anchors for the capped disc dust-budget factor
-    /// `min(M·√M, 1)`, exactness graded honestly — three arms.
+    /// WI 949 §A anchors for the disc dust-budget factor, as renegotiated by
+    /// WI 953b (the cap retired — plan §Slice B): sol-identity and dyadic
+    /// arms survive bit-exact; the capped bright-arm-identity arm is
+    /// replaced by uncapped-value checks.
     #[test]
     fn disc_mass_factor_anchors() {
         // Arm 1 — sol identity (bit-exact): f(1) = 1.0 exactly (√1 = 1 and
-        // 1·1 = 1 are exact IEEE operations), so the composed coefficient
-        // equals the pre-949 spelling bit-for-bit.
+        // 1·1 = 1 are exact IEEE operations), so the mass factor composes as
+        // a bit-exact identity at one solar mass. (The historical sol
+        // *output* weld is retired — plan I-5: the scatter stream
+        // re-randomizes every system deliberately.)
         assert_eq!(disc_mass_factor(1.0).to_bits(), 1.0f64.to_bits());
         let sol = embedded_star("sol").star;
         assert_eq!(sol.mass.to_bits(), 1.0f64.to_bits(), "sol mass is 1.0");
-        let pre_949 = DUST_COEFF * det_exp(sol.metallicity * LN_10);
-        let composed = pre_949 * disc_mass_factor(sol.mass);
-        assert_eq!(composed.to_bits(), pre_949.to_bits(), "the sol weld");
-        // Arm 2 — bright-arm identity (bit-exact): every mass ≥ 1 saturates
-        // the cap at exactly 1.0 (M·√M is monotone and ≥ 1 there), so all
-        // f_star/a_star draws (band bounds 1.05/1.4) are bit-identical.
+        let pre = DUST_COEFF * det_exp(sol.metallicity * LN_10);
+        let composed = pre * disc_mass_factor(sol.mass);
+        assert_eq!(composed.to_bits(), pre.to_bits(), "f(1) composes as ×1");
+        // Arm 2 — the uncapped bright arm (WI 953b, plan L2): above 1 M☉
+        // the factor keeps rising as the bare `M^1.5` (vs test-side powf,
+        // ≤ 1e-9 relative) — the fixture values the plan names: f_star@42
+        // ≈ 1.18, a_star@42 ≈ 1.898.
         let f_star = embedded_star("f_star").resample(42).expect("sampled");
-        assert!(f_star.mass > 1.0);
-        assert_eq!(disc_mass_factor(f_star.mass).to_bits(), 1.0f64.to_bits());
-        let pre = DUST_COEFF * det_exp(f_star.metallicity * LN_10);
-        let welded = pre * disc_mass_factor(f_star.mass);
-        assert_eq!(welded.to_bits(), pre.to_bits(), "the bright-arm weld");
-        for m in [1.0, 1.05, 1.4, 2.1, 20.0] {
-            assert_eq!(disc_mass_factor(m).to_bits(), 1.0f64.to_bits());
+        let a_star = embedded_star("a_star").resample(42).expect("sampled");
+        assert!(f_star.mass > 1.0 && a_star.mass > f_star.mass);
+        for star in [&f_star, &a_star] {
+            let expected = star.mass.powf(1.5);
+            assert!(
+                rel(disc_mass_factor(star.mass), expected) <= 1e-9,
+                "uncapped factor at {}: {} vs {expected}",
+                star.mass,
+                disc_mass_factor(star.mass)
+            );
+            assert!(disc_mass_factor(star.mass) > 1.0, "rising above 1 M☉");
         }
-        // The min binds exactly at the boundary: just below 1 the factor is
-        // strictly below 1 (the cap is a true minimum, not a clamp artifact).
+        assert!((disc_mass_factor(f_star.mass) - 1.18).abs() < 0.01);
+        assert!((disc_mass_factor(a_star.mass) - 1.898).abs() < 0.01);
+        // Monotone through 1 M☉ — no kink artifact remains.
         assert!(disc_mass_factor(1.0 - f64::EPSILON) < 1.0);
+        assert!(disc_mass_factor(1.0 + f64::EPSILON) > 1.0);
         // Arm 3 — dyadic scaling (bit-exact): 0.25·√0.25 = 0.125 = 2⁻³
         // exactly, and a power-of-two scale commutes with IEEE rounding
         // through the per-cell products and the fixed-order sum, so two
@@ -1478,50 +1650,67 @@ mod tests {
     /// extension of the sol-only §I envelope): plan-set bands over the
     /// 512-seed §G property corpus × the six shipped fixtures.
     ///
-    /// Band provenance (WI 953a interim retune, plan §Slice A): the
-    /// giant-bearing bands are the WI 953 planning-probe P1 measurements at
-    /// `ed82862` + the honest final-mass class judgment (`is_giant_final_mass`
-    /// — WI 952 audit site 7 resolved), under the unchanged WI 949 budget law
-    /// `A_eff = A·10^[Fe/H]·min(M★·√M★, 1)`. Honest labels dissolve the
-    /// latch-label lie populations: sol/g_dwarf/f_star/a_star stay ≥ 90 %
-    /// label-giant-bearing (their giants are real ≥ 90 M⊕ bodies), while
-    /// m_dwarf and k_dwarf drop to an honest **zero** (largest planets
-    /// ≈ 1 M⊕ and ≈ 66 M⊕ — the WI 952 candidate-3 giant-mass ceiling, NOT
-    /// calibrated restraint; the ≤ 2 % band is a tripwire, and slice B
-    /// (953b) retunes k_dwarf to its benchmark window band). Mean-count,
-    /// empty, and in-[1,20] bands are unchanged from WI 949 (measured
-    /// inside; class relabeling moves counts ≤ 0.3 via migration
-    /// eligibility). The gradient assertion (m_dwarf at least 30 points
-    /// below the minimum over {sol, g_dwarf, f_star, a_star}) is
-    /// defense-in-depth; k_dwarf is excluded from the reference set because
-    /// its honest zero is the candidate-3 phenomenon, not a bright-arm
-    /// reference (measured gap: 100 points).
+    /// Band provenance (WI 953b benchmark retune, plan I-3 — the first
+    /// benchmark-window contract): the giant-occurrence assertion is the
+    /// **benchmark-window spelling** — a system "bears a giant" iff it holds
+    /// a planet ≥ 0.3 M_Jup (95.34 M⊕) within 3 AU — with bands derived from
+    /// WI 952 discover.md §1's Benchmark line ("giants (≳0.3 M_Jup,
+    /// a ≲ 3 AU): M dwarfs ~1–6 % (mid/late M < 2 %), K ~5–8 %, G ~8–12 %
+    /// (2–8 AU integrated: 14 ± 2 %), F ~10–15 %, A/1.5–2 M☉ ~10–15 %
+    /// peaking near 1.7 M☉") × the WI 953 planning-probe P2 landings at the
+    /// shipped calibration (B ×4, D 0.8, c 2.0). Per-band provenance:
+    /// - sol [6, 13] (G 8–12; measured 9.4; det-spelling headroom).
+    /// - m_dwarf [0, 2] (mid/late-M < 2; measured 0.0 — no m-host giants
+    ///   exist at all under honest classing).
+    /// - k_dwarf [5, 18] (K 5–8; top widened for the metal-rich @42 draw,
+    ///   +0.264 dex ≈ 1.84× dust; measured 14.1).
+    /// - g_dwarf [8, 19] (G 8–12; +0.269 dex draw; measured 15.2).
+    /// - f_star [8, 17] (F 10–15; measured 11.1).
+    /// - a_star [5, 15] (A ~10–15; measured 8.2 — BELOW the observed band:
+    ///   the 1.53 M☉ fixture sits under the ~1.7 M☉ occurrence peak, the
+    ///   WI 952 audit's coverage note — an owner-visible residual).
+    /// - sol 2–8 AU rate [10, 22] planets/100 stars (CLS 14 ± 2, discover §1
+    ///   Fulton et al. 2021; measured 16.4 — marginally above the observed
+    ///   band top 16, named alongside the a_star residual).
     ///
-    /// Red-then-green record (code.md, slice A): against the latch
-    /// classification at `ed82862` this contract failed on the m_dwarf
-    /// (23.2 % > 2 %) and k_dwarf (100 % > 2 %) rows.
+    /// Mean-count bands are unchanged from WI 949 (all P2-measured inside).
+    /// The empty ceiling is per-fixture: m_dwarf ≤ 4 % (its scatter-starved
+    /// low-budget tail measured 2.3 % — raw multiplicity is not
+    /// benchmark-constrained, discover §3, so this is an engine-plausibility
+    /// band, honestly relaxed), all others ≤ 2 % (measured 0 % — the sharper
+    /// tripwire kept per the plan-review observation). in-[1,20] ≥ 95 %
+    /// uniform. The strengthened gradient (plan I-3): m_dwarf **any-a**
+    /// label-giant-bearing ≤ 2 % AND at least 30 points below the minimum
+    /// over {sol, g_dwarf, f_star, a_star} (P2 measured 0 vs min 56.1;
+    /// k_dwarf excluded — its window band above carries its contract).
+    ///
+    /// Red-then-green record (code.md, slice B): against the pre-953b law
+    /// (18e241e — capped budget, B = 1.2e-5, no scatter) this contract
+    /// failed on the k_dwarf window row (0 % < 5 %) plus the f_star/a_star
+    /// window rows (25.8 % > 17 %, 19.1 % > 15 %).
     ///
     /// Any failure here under a changed law is a stop-and-consult
-    /// escalation (945 §I rule, inherited via 947) — never a quiet constant
-    /// tweak or band relaxation.
+    /// escalation (945 §I rule, inherited via 947) — a miss is escalation,
+    /// **never** band relaxation.
     #[test]
     fn per_class_calibration_contract_holds_over_the_corpus() {
-        // label → (giant-bearing % band, mean-count band); empty ceiling
-        // (≤ 2 %) and in-[1,20] floor (≥ 95 %) are uniform.
+        // label → (window-occurrence % band, mean-count band, empty ceiling %).
         let bands = [
-            ("sol", (90.0, 100.0), (5.0, 15.0)),
-            ("m_dwarf", (0.0, 2.0), (3.0, 11.0)),
-            ("k_dwarf", (0.0, 2.0), (8.0, 17.0)),
-            ("g_dwarf", (90.0, 100.0), (6.0, 14.0)),
-            ("f_star", (90.0, 100.0), (5.0, 13.0)),
-            ("a_star", (90.0, 100.0), (4.0, 12.0)),
+            ("sol", (6.0, 13.0), (5.0, 15.0), 2.0),
+            ("m_dwarf", (0.0, 2.0), (3.0, 11.0), 4.0),
+            ("k_dwarf", (5.0, 18.0), (8.0, 17.0), 2.0),
+            ("g_dwarf", (8.0, 19.0), (6.0, 14.0), 2.0),
+            ("f_star", (8.0, 17.0), (5.0, 13.0), 2.0),
+            ("a_star", (5.0, 15.0), (4.0, 12.0), 2.0),
         ];
         let seeds = property_corpus();
         let n = seeds.len() as f64;
-        let mut giant_pct: Vec<(&str, f64)> = Vec::new();
+        let mut label_pct: Vec<(&str, f64)> = Vec::new();
         let mut violations: Vec<String> = Vec::new();
         for (label, star) in fixture_stars() {
-            let (mut giants, mut empty, mut in_1_20, mut total) = (0usize, 0usize, 0usize, 0usize);
+            let (mut window_sys, mut label_sys) = (0usize, 0usize);
+            let (mut empty, mut in_1_20, mut total) = (0usize, 0usize, 0usize);
+            let mut cls_planets = 0usize; // >= 0.3 MJup at 2-8 AU (sol row)
             for &seed in &seeds {
                 let out = form_system(&star, seed).unwrap();
                 let c = out.planets.len();
@@ -1535,52 +1724,77 @@ mod tests {
                 if out
                     .planets
                     .iter()
+                    .any(|p| p.mass >= GIANT_MIN_ME && p.semi_major_axis <= 3.0)
+                {
+                    window_sys += 1;
+                }
+                if out
+                    .planets
+                    .iter()
                     .any(|p| p.class == CompositionClass::GasGiant)
                 {
-                    giants += 1;
+                    label_sys += 1;
                 }
+                cls_planets += out
+                    .planets
+                    .iter()
+                    .filter(|p| p.mass >= GIANT_MIN_ME && (2.0..=8.0).contains(&p.semi_major_axis))
+                    .count();
             }
-            let g_pct = 100.0 * giants as f64 / n;
+            let w_pct = 100.0 * window_sys as f64 / n;
+            let l_pct = 100.0 * label_sys as f64 / n;
             let mean_count = total as f64 / n;
             let empty_pct = 100.0 * empty as f64 / n;
             let in_band_pct = 100.0 * in_1_20 as f64 / n;
-            giant_pct.push((label, g_pct));
-            let (_, (g_lo, g_hi), (c_lo, c_hi)) = bands
+            label_pct.push((label, l_pct));
+            let (_, (w_lo, w_hi), (c_lo, c_hi), empty_ceiling) = bands
                 .iter()
-                .find(|(b, _, _)| *b == label)
+                .find(|(b, _, _, _)| *b == label)
                 .expect("fixture label has a band");
-            if !(*g_lo..=*g_hi).contains(&g_pct) {
+            if !(*w_lo..=*w_hi).contains(&w_pct) {
                 violations.push(format!(
-                    "{label}: giant-bearing {g_pct:.1}% outside [{g_lo}, {g_hi}]%"
+                    "{label}: window occurrence (>=0.3 MJup, a<=3AU) {w_pct:.1}% \
+                     outside [{w_lo}, {w_hi}]%"
                 ));
+            }
+            if label == "sol" {
+                let cls_rate = 100.0 * cls_planets as f64 / n;
+                if !(10.0..=22.0).contains(&cls_rate) {
+                    violations.push(format!(
+                        "sol: 2-8 AU giant rate {cls_rate:.1}/100 stars outside [10, 22]"
+                    ));
+                }
             }
             if !(*c_lo..=*c_hi).contains(&mean_count) {
                 violations.push(format!(
                     "{label}: mean count {mean_count:.2} outside [{c_lo}, {c_hi}]"
                 ));
             }
-            if empty_pct > 2.0 {
-                violations.push(format!("{label}: empty {empty_pct:.1}% > 2%"));
+            if empty_pct > *empty_ceiling {
+                violations.push(format!("{label}: empty {empty_pct:.1}% > {empty_ceiling}%"));
             }
             if in_band_pct < 95.0 {
                 violations.push(format!("{label}: in-[1,20] {in_band_pct:.1}% < 95%"));
             }
         }
-        // The gradient assertion (I-1 tripwire, re-based WI 953a): m_dwarf
-        // at least 30 points below the minimum over the honest bright-arm
-        // reference set {sol, g_dwarf, f_star, a_star} — k_dwarf is excluded
-        // (its honest zero is the candidate-3 mass ceiling, not a bright-arm
-        // reference; measured gap 100 points).
-        let m = giant_pct
+        // The strengthened gradient (plan I-3): m_dwarf any-a
+        // label-giant-bearing ≤ 2 % AND ≥ 30 points below the
+        // {sol, g_dwarf, f_star, a_star} minimum.
+        let m = label_pct
             .iter()
             .find(|(l, _)| *l == "m_dwarf")
             .expect("m_dwarf measured")
             .1;
-        let others_min = giant_pct
+        let others_min = label_pct
             .iter()
             .filter(|(l, _)| *l != "m_dwarf" && *l != "k_dwarf")
             .map(|(_, g)| *g)
             .fold(f64::INFINITY, f64::min);
+        if m > 2.0 {
+            violations.push(format!(
+                "gradient: m_dwarf any-a giant-bearing {m:.1}% > 2%"
+            ));
+        }
         if m > others_min - 30.0 {
             violations.push(format!(
                 "gradient: m_dwarf giant-bearing {m:.1}% is not ≥ 30 points below \
@@ -1593,6 +1807,108 @@ mod tests {
              — never retune silently):\n{}",
             violations.join("\n")
         );
+    }
+
+    /// I-4 metallicity-response contract (WI 953b; discover.md §2 Benchmark:
+    /// `P(giant | [Fe/H]) ∝ 10^(β·[Fe/H])`, β canonical 2.0 with the
+    /// inter-survey tolerance band **[1.2, 3.0]** — Fischer & Valenti 2005
+    /// β = 2.0 / Johnson et al. 2010 β = 1.2 ± 0.2 / Reffert-lineage
+    /// β = 3.0 ± 0.5 — valid over −0.5 ≲ [Fe/H] ≲ +0.5 for FGK hosts),
+    /// asserted over pinned reduced grids in the benchmark-window spelling
+    /// (≥ 0.3 M_Jup, a ≤ 3 AU) × the 512-seed corpus:
+    ///
+    /// - **k_dwarf@42 host** (the honest β instrument — its window contains
+    ///   its whole giant zone, a_snow 0.72 AU, so the window response tracks
+    ///   formation): 8-point grid [−0.1, +0.6] in 0.1-dex steps;
+    ///   least-squares β of log₁₀(occurrence) over grid points with
+    ///   occurrence in (0.5 %, 85 %) must land in [1.2, 3.0]. Full-grid
+    ///   probe measurement 2.36; reduced-grid value re-measured at the
+    ///   shipped spelling before pinning (code.md, slice B).
+    /// - **sol host**: 11-point grid [−0.5, +0.5] in 0.1-dex steps —
+    ///   occurrence > 0 at every grid point (no zero floor anywhere in the
+    ///   benchmark validity window; the old cliff's hard floor is the
+    ///   refuted shape) and max adjacent-step ≤ 10 percentage points
+    ///   (smoothness; the old cliff's signature 0.05-dex steps were ~17).
+    ///   The sol-host fitted β ≈ 0.5 is deliberately NOT asserted — the
+    ///   ≤ 3 AU window samples only the inner tail of a 3–30 AU giant
+    ///   population (candidate-5-entangled, plan Remaining Unknowns); the
+    ///   k-host carries the in-band β contract.
+    ///
+    /// Grid literals are pinned; the 0.05-dex full sweeps live report-side
+    /// in `reality_audit_report`. Failure is stop-and-consult (plan I-4).
+    #[test]
+    fn metallicity_response_is_smooth_and_in_band_over_the_window_grids() {
+        const K_GRID: [f64; 8] = [-0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        const SOL_GRID: [f64; 11] = [-0.5, -0.4, -0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5];
+        let seeds = property_corpus();
+        let n = seeds.len() as f64;
+        let window_occ = |host: &StarDefinition, feh: f64| -> f64 {
+            let mut star = host.clone();
+            star.metallicity = feh;
+            let mut sys = 0usize;
+            for &seed in &seeds {
+                let out = form_system(&star, seed).unwrap();
+                if out
+                    .planets
+                    .iter()
+                    .any(|p| p.mass >= GIANT_MIN_ME && p.semi_major_axis <= 3.0)
+                {
+                    sys += 1;
+                }
+            }
+            100.0 * sys as f64 / n
+        };
+        // k-host β fit over the unsaturated window (0.5 %, 85 %).
+        let k_host = embedded_star("k_dwarf").resample(42).expect("sampled");
+        let pts: Vec<(f64, f64)> = K_GRID
+            .iter()
+            .map(|&f| (f, window_occ(&k_host, f)))
+            .collect();
+        let usable: Vec<(f64, f64)> = pts
+            .iter()
+            .filter(|&&(_, pct)| pct > 0.5 && pct < 85.0)
+            .map(|&(feh, pct)| (feh, (pct / 100.0).log10()))
+            .collect();
+        assert!(
+            usable.len() >= 3,
+            "k-host window response unmeasurable: {} usable grid points of {pts:?}",
+            usable.len()
+        );
+        let nn = usable.len() as f64;
+        let sx: f64 = usable.iter().map(|&(x, _)| x).sum();
+        let sy: f64 = usable.iter().map(|&(_, y)| y).sum();
+        let sxx: f64 = usable.iter().map(|&(x, _)| x * x).sum();
+        let sxy: f64 = usable.iter().map(|&(x, y)| x * y).sum();
+        let beta = (nn * sxy - sx * sy) / (nn * sxx - sx * sx);
+        println!(
+            "k-host reduced-grid window beta = {beta:.3} over {} usable points; grid {pts:?}",
+            usable.len()
+        );
+        assert!(
+            (1.2..=3.0).contains(&beta),
+            "k-host window β {beta:.2} outside the discover §2 band [1.2, 3.0] \
+             (points {pts:?}) — stop-and-consult, never retune silently"
+        );
+        // sol-host: no zero floor + smoothness over the validity window.
+        let sol = embedded_star("sol").star;
+        let sol_pts: Vec<(f64, f64)> = SOL_GRID.iter().map(|&f| (f, window_occ(&sol, f))).collect();
+        for &(feh, pct) in &sol_pts {
+            assert!(
+                pct > 0.0,
+                "sol-host window occurrence has a zero floor at [Fe/H] = {feh:+.1} \
+                 (sub-solar giants are rare but present — discover §2)"
+            );
+        }
+        for w in sol_pts.windows(2) {
+            let step = (w[1].1 - w[0].1).abs();
+            assert!(
+                step <= 10.0,
+                "sol-host adjacent-step {step:.1} points from {:+.1} to {:+.1} \
+                 exceeds the 10-point smoothness bound",
+                w[0].0,
+                w[1].0
+            );
+        }
     }
 
     /// §D habitability probe (WI 949, owner-requested; dev tool, run
@@ -1900,6 +2216,10 @@ mod tests {
         let (mut pairs_all, mut pairs_win) = (0usize, 0usize);
         let mut giant_masses_mjup: Vec<f64> = Vec::new();
         let mut giants_in_p2000 = 0usize;
+        // WI 953b side-effect instrumentation (candidate-3/5 mirror — plan
+        // §Slice B evidence pack): largest single planet + super-Jovian tail.
+        let mut max_planet_me = 0.0f64;
+        let mut super_jovian = 0usize; // > 13 MJup = 4131.4 Me
         let (mut e_g_sum, mut e_g_n) = (0.0f64, 0usize);
         let (mut e_s_sum, mut e_s_n) = (0.0f64, 0usize);
         let (mut e_w_sum, mut e_w_n) = (0.0f64, 0usize);
@@ -1921,6 +2241,10 @@ mod tests {
             for p in &out.planets {
                 let a = p.semi_major_axis;
                 let in_p200 = a < a200;
+                max_planet_me = max_planet_me.max(p.mass);
+                if p.mass > 13.0 * M_JUP_EARTH {
+                    super_jovian += 1;
+                }
                 // F1 spellings.
                 if p.class == CompositionClass::GasGiant {
                     has_class_giant = true;
@@ -2102,6 +2426,11 @@ mod tests {
             );
         }
         println!(
+            "F8+ {label}: largest planet {max_planet_me:.0} Me ({:.1} MJup); \
+             super-Jovian (>13 MJup) n={super_jovian} (candidate-3/5 side-effect record)",
+            max_planet_me / M_JUP_EARTH,
+        );
+        println!(
             "F9 {label}: mean e non-giant {:.4} (n={e_s_n}), giant {:.4} (n={e_g_n}); \
              hist non-giant [{}], giant [{}]; in-window (1-4Re, P<200d) mean e {:.4} (n={e_w_n})",
             e_s_sum / (e_s_n.max(1)) as f64,
@@ -2141,29 +2470,43 @@ mod tests {
     /// pinned fixture clones (only `metallicity` replaced — the
     /// `disc_mass_factor_anchors` clone pattern; mass/L fixed, so the
     /// response is isolated). Grid literals stay inside the `validate`
-    /// domain [−2.0, +0.6]; steps are 0.05 dex inside each host's
-    /// unsaturated window, 0.1 outside; the k-host window is deliberately
-    /// truncated at −0.5 dex — the benchmark's own validity edge
-    /// (discover §2).
+    /// domain [−2.0, +0.6]. WI 953b: the fine (0.05-dex) sweeps run on the
+    /// two honest instruments — the sol host (benchmark validity window
+    /// ±0.5, discover §2) and the k host (whose ≤ 3 AU window contains its
+    /// whole giant zone, making it the honest β instrument) — while the
+    /// m host is recorded honestly as unmeasurable-in-window (no m-host
+    /// giants exist under honest classification). Report-side only; the
+    /// asserting layer is `metallicity_response_is_smooth_and_in_band_
+    /// over_the_window_grids` (0.1-dex contract grids).
     fn audit_metallicity_sweep(seeds: &[u64]) {
-        // 0.1-dex steps below the m-host window, 0.05 inside [+0.05, +0.50],
-        // then the +0.6 domain edge.
-        const M_GRID: [f64; 17] = [
-            -0.5, -0.4, -0.3, -0.2, -0.1, 0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40,
-            0.45, 0.50, 0.60,
+        // m-host (WI 953b): giants are gone entirely under honest classing —
+        // recorded honestly as unmeasurable-in-window; 0.1-dex coverage of
+        // the domain suffices for the record.
+        const M_GRID: [f64; 12] = [
+            -0.5, -0.4, -0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6,
         ];
-        // 0.05-dex steps across the k-host window [−0.5, 0.0], 0.1 above.
-        const K_GRID: [f64; 14] = [
-            -0.50, -0.45, -0.40, -0.35, -0.30, -0.25, -0.20, -0.15, -0.10, -0.05, 0.0, 0.1, 0.2,
-            0.3,
+        // 0.05-dex steps across the k-host unsaturated window under the
+        // WI 953b law [−0.10, +0.60] (the contract's 0.1-dex grid is the
+        // asserting layer; this is the corroborating fine sweep).
+        const K_GRID: [f64; 15] = [
+            -0.10, -0.05, 0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55,
+            0.60,
+        ];
+        // 0.05-dex steps across the sol-host benchmark validity window
+        // (discover §2: −0.5 ≲ [Fe/H] ≲ +0.5) plus the +0.6 domain edge.
+        const SOL_GRID: [f64; 23] = [
+            -0.50, -0.45, -0.40, -0.35, -0.30, -0.25, -0.20, -0.15, -0.10, -0.05, 0.0, 0.05, 0.10,
+            0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60,
         ];
         println!(
             "\n--- F2 metallicity sweep (512-seed corpus per grid point; class = engine \
              GasGiant-bearing %, window = >=0.3MJup & a<=3AU %)"
         );
+        let sol_host = embedded_star("sol").star;
         let m_host = embedded_star("m_dwarf").resample(42).expect("sampled");
         let k_host = embedded_star("k_dwarf").resample(42).expect("sampled");
-        let hosts: [(&str, &StarDefinition, &[f64]); 2] = [
+        let hosts: [(&str, &StarDefinition, &[f64]); 3] = [
+            ("sol-host", &sol_host, &SOL_GRID),
             ("m_dwarf@42-host", &m_host, &M_GRID),
             ("k_dwarf@42-host", &k_host, &K_GRID),
         ];

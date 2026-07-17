@@ -45,8 +45,13 @@ use crate::formation::{FormationDiagnostics, FormationOutput, ProtoPlanet};
 ///   re-judged the same way; the supercritical latch stays as capture
 ///   dynamics only — latch-label lie populations dissolve and sub-90 M⊕
 ///   bodies stop migrating, so rows move on lie-bearing fixtures; the sol
-///   weld is consciously retired per WI 953 plan I-5).
-pub const FORMATION_OUTPUT_VERSION: u32 = 4;
+///   weld is consciously retired per WI 953 plan I-5); 5 = WI 953b inherent
+///   giant-frequency law (disc budget uncapped to the bare `M★^1.5`, new
+///   per-system bounded disc-mass scatter `10^(0.8·tanh(2(2u−1))/tanh 2)`
+///   dex on the new pinned stream `formation/disc/scatter`,
+///   `CRITICAL_MASS_B` ×4 → 4.8e-5 — every row moves: the scatter stream
+///   re-randomizes every system's dust budget).
+pub const FORMATION_OUTPUT_VERSION: u32 = 5;
 
 /// The stable digest of a formation output — a pure function of the
 /// canonical byte layout (module docs). Exhaustive destructuring (no `..`)

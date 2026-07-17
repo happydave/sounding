@@ -4,15 +4,17 @@
 //! comparisons, integer/bit ops, literals), so formation output is
 //! cross-platform bit-stable (design review C2).
 //!
-//! Exactly three transcendental **capabilities** live here — [`det_exp`],
-//! [`det_cbrt`], and the dyadic-truncated power [`pow_u`] — plus the §C.3
-//! [`rayleigh_ecc`] quantile (a fixed polynomial approximation, not a
-//! capability). Fixed dyadic exponents (`x^(5/64)`, fourth roots, `q^¾`, the
-//! mass–radius slopes) are **spellings**, not capabilities: nested-sqrt
-//! chains at their call sites in `formation.rs` (the `star_derive`
-//! technique). No `ln` spelling exists anywhere in the engine: the two draw
-//! laws that would classically use one are spelled by the polynomial inverse
-//! CDF here and by [`pow_u`] (plan review cycle 1, Co-1).
+//! Exactly four transcendental **capabilities** live here — [`det_exp`],
+//! [`det_cbrt`], the dyadic-truncated power [`pow_u`], and [`det_tanh`]
+//! (WI 953b, spelled *from* `det_exp` on the non-positive half-domain) —
+//! plus the §C.3 [`rayleigh_ecc`] quantile (a fixed polynomial
+//! approximation, not a capability). Fixed dyadic exponents (`x^(5/64)`,
+//! fourth roots, `q^¾`, the mass–radius slopes) are **spellings**, not
+//! capabilities: nested-sqrt chains at their call sites in `formation.rs`
+//! (the `star_derive` technique). No `ln` spelling exists anywhere in the
+//! engine: the two draw laws that would classically use one are spelled by
+//! the polynomial inverse CDF here and by [`pow_u`] (plan review cycle 1,
+//! Co-1).
 //!
 //! Every function is a **fixed operation sequence for a given input** —
 //! no data-dependent iteration counts, no libm. Accuracy contracts (pinned
@@ -21,6 +23,9 @@
 //! - [`det_cbrt`]: relative error ≤ 1e-12 on positive reals in `~1e-12..~1e3`.
 //! - [`pow_u`]: exponent quantized to `u`'s leading 20 dyadic bits (error
 //!   2⁻²⁰ in the exponent — quantile-ample for the sampling law it serves).
+//! - [`det_tanh`]: relative error ≤ 1e-9 on `[−10, +10]` for `|x| ≥ 1e-6`,
+//!   exact 0 at `x = 0`, odd by construction (the engine's arguments are
+//!   `c·(2u−1) ∈ [−2, 2]` — the WI 953b disc-scatter shape).
 //! - [`rayleigh_ecc`]: quantile absolute error ≤ 1e-3 (measured ~1e-10).
 
 /// Deterministic `exp(x)` on the contract domain `[−20, +2]` (plan §E).
@@ -103,6 +108,30 @@ pub(crate) fn pow_u(x: f64, u: f64) -> f64 {
         acc *= if bit == 1 { root } else { 1.0 };
     }
     acc
+}
+
+/// Deterministic `tanh(x)` on `[−10, +10]` (WI 953b, the disc-scatter
+/// shape's capability — plan L3): spelled **from [`det_exp`] on the
+/// non-positive half-domain** with an odd-symmetry select, IEEE primitives
+/// otherwise. `tanh(|x|) = (1 − e^{−2|x|}) / (1 + e^{−2|x|})` — the
+/// `det_exp` argument `−2|x| ∈ [−20, 0]` stays inside its `[−20, +2]`
+/// accuracy domain by construction (domain guard: callers keep `|x| ≤ 10`;
+/// the engine's real arguments are `c·(2u−1) ∈ [−2, 2]` for the scatter
+/// shape `c = 2`). No cancellation trap: for `x = 0` the spelling returns
+/// exactly 0 (`det_exp(0) = 1` exactly), and away from 0 the subtraction
+/// `1 − e^{−2|x|}` loses at most ~`ulp/2|x|` relative — ≤ 1e-9 for
+/// `|x| ≥ 1e-6` (test-pinned against libm). Odd and bounded in `(−1, 1)` by
+/// construction; `x/x = 1` exactness at equal arguments makes normalized
+/// forms like `tanh(c·1)/tanh(c)` exactly 1 (the scatter law's u = 1
+/// bound).
+pub(crate) fn det_tanh(x: f64) -> f64 {
+    let e2 = det_exp(-2.0 * x.abs()); // ∈ (0, 1]; argument ∈ [−20, 0]
+    let mag = (1.0 - e2) / (1.0 + e2); // tanh(|x|) ∈ [0, 1)
+    if x < 0.0 {
+        -mag
+    } else {
+        mag
+    }
 }
 
 /// The Rayleigh-ish eccentricity re-sample quantile (plan §C.3): mode
@@ -231,6 +260,42 @@ mod tests {
         }
         assert_eq!(pow_u(7.5, 0.0), 1.0);
         assert_eq!(pow_u(7.5, 1.0), 7.5);
+    }
+
+    /// WI 953b accuracy contract: det_tanh within 1e-9 relative of libm
+    /// across the [−10, 10] domain (dense sweep, |x| ≥ 1e-6), exact 0 at 0,
+    /// odd bit-exactly, bounded in (−1, 1), monotone over the engine's real
+    /// argument band [−2, 2].
+    #[test]
+    fn det_tanh_matches_libm_within_1e_9_on_the_domain() {
+        for i in 0..=200_000 {
+            let x = -10.0 + 20.0 * (i as f64 / 200_000.0);
+            if x.abs() < 1e-6 {
+                continue;
+            }
+            assert!(
+                rel(det_tanh(x), x.tanh()) <= 1e-9,
+                "det_tanh({x}) = {} vs {}",
+                det_tanh(x),
+                x.tanh()
+            );
+        }
+        // Exact zero, odd symmetry (bit-exact by the select), bounds.
+        assert_eq!(det_tanh(0.0), 0.0);
+        for x in [1e-9, 1e-6, 0.1, 0.5, 1.0, 2.0, 4.0, 10.0] {
+            assert_eq!(det_tanh(-x).to_bits(), (-det_tanh(x)).to_bits());
+            assert!(det_tanh(x) > 0.0 && det_tanh(x) < 1.0);
+        }
+        // Normalized-form exactness: tanh(c)/tanh(c) = 1 exactly (x/x = 1).
+        assert_eq!(det_tanh(2.0) / det_tanh(2.0), 1.0);
+        // Monotone over the engine band [−2, 2].
+        let mut prev = f64::NEG_INFINITY;
+        for i in 0..=4000 {
+            let x = -2.0 + 4.0 * (i as f64 / 4000.0);
+            let t = det_tanh(x);
+            assert!(t >= prev, "det_tanh not monotone at {x}");
+            prev = t;
+        }
     }
 
     /// §C.3 accuracy contract: the polynomial quantile within 1e-3 absolute
