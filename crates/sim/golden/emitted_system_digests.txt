@@ -1,4 +1,4 @@
-output_version: 1
+output_version: 2
 emit:sol:0 11176ba021766323
 emit:sol:1 fca3a729d8070809
 emit:sol:42 3052758ea077ec42
@@ -7,9 +7,9 @@ emit:sol:123456789 7ec9bb48b2537648
 emit:sol:987654321 7e5bffb9e1d995d5
 emit:sol:4503599627370496 c5fa9c0846f4564e
 emit:sol:18446744073709551615 92caccef5726ccc7
-emit:m_dwarf:42 c93bda091d553ebc
-emit:k_dwarf:42 9c032f09e8c889f8
-emit:g_dwarf:42 459eb237e7e32444
-emit:f_star:42 161d7ffd0b475ed1
-emit:a_star:42 3974adeb824e2a77
+emit:m_dwarf:42 1b9fd81e1a3b01b3
+emit:k_dwarf:42 ed904c8bdd2cbee9
+emit:g_dwarf:42 3e349de0cad9abfe
+emit:f_star:42 e1d417d14a3c5385
+emit:a_star:42 90c15eb96406a68b
 emit:g_dwarf:s7:42 98d101db9ea049aa

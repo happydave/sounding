@@ -35,8 +35,10 @@ use crate::formation::{FormationDiagnostics, FormationOutput, ProtoPlanet};
 /// The bit-level formation output version. Bump **deliberately** when
 /// formation output is meant to change, and regenerate both golden files in
 /// the same commit. History: 1 = WI 945 baseline (Dole core + post-process
-/// + `formation/…` streams + this layout).
-pub const FORMATION_OUTPUT_VERSION: u32 = 1;
+/// + `formation/…` streams + this layout); 2 = WI 947 luminosity-dependent
+///   gas-capture coefficient `B·√L` (bright-star inner giants closed; sol
+///   rows bit-identical by the L = 1 weld).
+pub const FORMATION_OUTPUT_VERSION: u32 = 2;
 
 /// The stable digest of a formation output — a pure function of the
 /// canonical byte layout (module docs). Exhaustive destructuring (no `..`)

@@ -78,7 +78,11 @@ const EPS_DUST_FRACTION: f64 = 1e-4;
 /// Dole's dust/gas ratio `K`: each cell carries `K×` its dust in gas,
 /// available only to supercritical sweepers (plan §B.5).
 const GAS_DUST_RATIO: f64 = 50.0;
-/// Dole's critical-mass coefficient `B` (M☉): `M_crit = B·q_n^(−¾)`.
+/// Dole's critical-mass coefficient `B` (M☉): `M_crit = B·√L·q_n^(−¾)`
+/// (WI 947). `B` is a solar calibration of the capture threshold against the
+/// solar nebula's mass scale; the disc normalization scales zone masses ∝ √L
+/// at fixed normalized radius, so the threshold carries the same `√L` factor
+/// — the capture boundary then tracks the snow line for every luminosity.
 const CRITICAL_MASS_B: f64 = 1.2e-5;
 /// Snow line at solar luminosity, AU: `a_snow = 2.7·√L` (plan §B.8).
 const SNOW_LINE_AU: f64 = 2.7;
@@ -287,11 +291,19 @@ pub(crate) fn dole_ecc(u: f64) -> f64 {
     1.0 - x16 * x64
 }
 
-/// Dole's critical mass (plan §B.5): `M_crit = B·q_n^(−¾)` with `q_n` the
-/// luminosity-normalized perihelion; `q^¾ = √q·√√q`.
+/// Dole's critical mass, luminosity-scaled (945 §B.5 as amended by WI 947):
+/// `M_crit = B·√L·q_n^(−¾)` with `q_n` the luminosity-normalized perihelion;
+/// `q^¾ = √q·√√q`. The `√L` factor carries the disc normalization — dust/gas
+/// mass at fixed normalized radius scales ∝ √L (`Disc::new`), so scaling the
+/// capture threshold by the same factor restores scale invariance of the
+/// accretion problem in the normalized frame and the capture boundary tracks
+/// the `2.7·√L` snow line for every in-domain luminosity (bright stars no
+/// longer open a gas-capture window inside their snow line). At `√L = 1`
+/// (sol, L exactly 1) the factor is a bit-exact identity. One extra IEEE
+/// multiply — determinism posture (C2) unchanged.
 pub(crate) fn critical_mass(a: f64, e: f64, sqrt_l: f64) -> f64 {
     let q_n = a * (1.0 - e) / sqrt_l;
-    CRITICAL_MASS_B / (q_n.sqrt() * q_n.sqrt().sqrt())
+    CRITICAL_MASS_B * sqrt_l / (q_n.sqrt() * q_n.sqrt().sqrt())
 }
 
 /// Gravitational reach of an accreting nucleus (plan §B.4): reduced mass
@@ -823,20 +835,16 @@ mod tests {
         }
     }
 
-    /// The §G/§H fixture stars: fixed `sol` plus the class extremes
-    /// resampled at pinned seed 42.
+    /// The §G property fixtures (WI 947 graduation): fixed `sol` plus **all
+    /// five** shipped stellar archetypes resampled at pinned seed 42 — the
+    /// full shipped stellar band, including the bright `a_star` end where the
+    /// pre-947 L-invariant capture threshold opened inner-giant violations.
     fn fixture_stars() -> Vec<(&'static str, StarDefinition)> {
-        vec![
-            ("sol", embedded_star("sol").star),
-            (
-                "m_dwarf",
-                embedded_star("m_dwarf").resample(42).expect("sampled"),
-            ),
-            (
-                "f_star",
-                embedded_star("f_star").resample(42).expect("sampled"),
-            ),
-        ]
+        let mut stars = vec![("sol", embedded_star("sol").star)];
+        for id in ["m_dwarf", "k_dwarf", "g_dwarf", "f_star", "a_star"] {
+            stars.push((id, embedded_star(id).resample(42).expect("sampled")));
+        }
+        stars
     }
 
     /// The §G property corpus: seed extremes + 510 splitmix64-derived seeds
@@ -1001,7 +1009,7 @@ mod tests {
             (30.0, 0.5, 4.0),
         ] {
             let q = a * (1.0 - e) / l.sqrt();
-            let expected = CRITICAL_MASS_B * q.powf(-0.75);
+            let expected = CRITICAL_MASS_B * l.sqrt() * q.powf(-0.75);
             assert!(rel(critical_mass(a, e, l.sqrt()), expected) <= 1e-9);
         }
         for m in [1e-15_f64, 1e-9, 1e-5, 1e-3] {
@@ -1014,6 +1022,23 @@ mod tests {
         for (m, age) in [(1.0_f64, 4.5_f64), (0.25, 8.0), (2.0, 0.5)] {
             let expected = K_LOCK * (m * m * age).powf(1.0 / 6.0);
             assert!(rel(lock_radius(m, age), expected) <= 1e-9);
+        }
+    }
+
+    /// WI 947 §A anchors: at `√L = 1` the luminosity-scaled law equals the
+    /// pre-947 `B·q^(−¾)` **bit-exactly** (`x·1.0 = x` — the sol weld), and
+    /// at `√L = 4` the threshold is **exactly** 4× the `√L = 1` value at
+    /// equal `q_n` (a power-of-two scale commutes with rounding).
+    #[test]
+    fn critical_mass_luminosity_scaling_anchors() {
+        for (a, e) in [(0.3_f64, 0.0_f64), (1.0, 0.07), (5.0, 0.2), (30.0, 0.5)] {
+            // Bit-exact sol identity: the old law's spelling, verbatim.
+            let q = a * (1.0 - e);
+            let old_law = CRITICAL_MASS_B / (q.sqrt() * q.sqrt().sqrt());
+            assert_eq!(critical_mass(a, e, 1.0).to_bits(), old_law.to_bits());
+            // Exact 4x at sqrt_l = 4 for equal q_n: feed a·4 so q_n matches.
+            let scaled = critical_mass(a * 4.0, e, 4.0);
+            assert_eq!(scaled.to_bits(), (4.0 * old_law).to_bits());
         }
     }
 
@@ -1235,11 +1260,7 @@ mod tests {
     #[test]
     #[ignore = "calibration probe; run explicitly with --nocapture"]
     fn calibration_report() {
-        for (label, star) in [
-            ("sol", embedded_star("sol").star),
-            ("m_dwarf", embedded_star("m_dwarf").resample(42).unwrap()),
-            ("f_star", embedded_star("f_star").resample(42).unwrap()),
-        ] {
+        for (label, star) in fixture_stars() {
             let mut rng = Rng::new(0xD01E_ACC2_0000_0945);
             let mut seeds: Vec<u64> = vec![0, u64::MAX];
             seeds.extend((0..510).map(|_| rng.next_u64()));

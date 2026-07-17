@@ -80,8 +80,11 @@ use std::fmt;
 /// **deliberately** when emitted output is meant to change, and regenerate
 /// `crates/sim/golden/emitted_system_digests.txt` in the same commit (a
 /// formation-version bump implies regenerating these goldens too). History:
-/// 1 = WI 946 baseline.
-pub const EMIT_OUTPUT_VERSION: u32 = 1;
+/// 1 = WI 946 baseline; 2 = WI 947 cascade (luminosity-dependent gas-capture
+/// coefficient `B·√L` in formation moved five of the six L ≠ 1 rows
+/// (`g_dwarf:s7:42` bit-stable); no emitter logic change, sol rows
+/// bit-identical).
+pub const EMIT_OUTPUT_VERSION: u32 = 2;
 
 /// IAU 2012 astronomical unit, metres — exact by definition. The same value
 /// the `placed.rs` tests pin; the emitter owns the AU→m conversion (plan §A).
