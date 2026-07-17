@@ -1653,4 +1653,492 @@ mod tests {
             );
         }
     }
+
+    // =======================================================================
+    // WI 952 reality audit — report-only probe machinery.
+    //
+    // Everything below measures engine demographics against the discover.md
+    // observational benchmarks (docs/pending/952-…/discover.md). Report-only
+    // (plan I-3): nothing here asserts a band; the probe prints, the durable
+    // judgment lives in docs/projects/sounding/worldbuilding/reality-audit.md.
+    // Deterministic (plan I-2): pinned corpora only — the §G 512-seed
+    // property corpus × `fixture_stars()`, plus pinned [Fe/H] grids on pinned
+    // fixture clones. Test-side libm (`powf`/`ln`/`cbrt`) is fine per the
+    // source-scan exemption.
+    // =======================================================================
+
+    /// Earth masses per Jupiter mass (the `mass_radius` Jupiter-anchor
+    /// literal) — benchmark mass windows are stated in M_Jup.
+    const M_JUP_EARTH: f64 = 317.8;
+    /// Benchmark giant floor: 0.3 M_Jup = 95.34 M⊕.
+    const GIANT_MIN_ME: f64 = 0.3 * M_JUP_EARTH;
+    /// Benchmark giant ceiling for the mass-function fit: 10 M_Jup.
+    const GIANT_MAX_ME: f64 = 10.0 * M_JUP_EARTH;
+
+    /// Kepler's third law in solar units (spelled once, printed with the
+    /// report so the windows are auditable): `a = (M★ · P_yr²)^(1/3)` AU.
+    fn period_window_au(m_star: f64, p_days: f64) -> f64 {
+        let p_yr = p_days / 365.25;
+        (m_star * p_yr * p_yr).cbrt()
+    }
+
+    /// Histogram bin index for ascending `edges`: bin 0 is `< edges[0]`,
+    /// bin `edges.len()` is `≥ edges[last]`.
+    fn bin_index(edges: &[f64], x: f64) -> usize {
+        edges.iter().position(|&e| x < e).unwrap_or(edges.len())
+    }
+
+    /// Render a histogram with its bin labels (deterministic formatting).
+    fn hist_line(edges: &[f64], counts: &[usize]) -> String {
+        let mut parts = Vec::with_capacity(counts.len());
+        for (i, &c) in counts.iter().enumerate() {
+            let label = if i == 0 {
+                format!("<{}", edges[0])
+            } else if i == edges.len() {
+                format!(">={}", edges[edges.len() - 1])
+            } else {
+                format!("{}-{}", edges[i - 1], edges[i])
+            };
+            parts.push(format!("{label}:{c}"));
+        }
+        parts.join(" ")
+    }
+
+    /// Facet-8 MLE: the exponent `α` of the truncated power law
+    /// `dN/dlnM ∝ M^α` on `[lo, hi]` (M_Jup units — α is scale-invariant),
+    /// by golden-section maximization of the exact log-likelihood
+    /// `ℓ(α) = α·Σln m − n·ln Z(α)`, `Z(α) = (hi^α − lo^α)/α` (`ln(hi/lo)`
+    /// at α = 0). Fixed 200 iterations on α ∈ [−6, 6] — deterministic.
+    fn giant_mass_mle(masses_mjup: &[f64], lo: f64, hi: f64) -> f64 {
+        let sum_ln: f64 = masses_mjup.iter().map(|m| m.ln()).sum();
+        let n = masses_mjup.len() as f64;
+        let ll = |alpha: f64| -> f64 {
+            let z = if alpha.abs() < 1e-9 {
+                (hi / lo).ln()
+            } else {
+                (hi.powf(alpha) - lo.powf(alpha)) / alpha
+            };
+            alpha * sum_ln - n * z.ln()
+        };
+        let phi = 0.5 * (5.0f64.sqrt() - 1.0);
+        let (mut a, mut b) = (-6.0f64, 6.0f64);
+        for _ in 0..200 {
+            let c = b - phi * (b - a);
+            let d = a + phi * (b - a);
+            if ll(c) > ll(d) {
+                b = d;
+            } else {
+                a = c;
+            }
+        }
+        0.5 * (a + b)
+    }
+
+    /// Facet-2 effective β: least-squares slope of `log10(occurrence)` vs
+    /// [Fe/H] over the unsaturated grid points only (0 % < occ < 100 % —
+    /// the plan's fit-validity gate). Returns `(β, n_points, feh_lo,
+    /// feh_hi)`, or `None` when fewer than two unsaturated points exist.
+    fn effective_beta(points: &[(f64, f64)]) -> Option<(f64, usize, f64, f64)> {
+        let usable: Vec<(f64, f64)> = points
+            .iter()
+            .filter(|&&(_, pct)| pct > 0.0 && pct < 100.0)
+            .map(|&(feh, pct)| (feh, (pct / 100.0).log10()))
+            .collect();
+        if usable.len() < 2 {
+            return None;
+        }
+        let n = usable.len() as f64;
+        let sx: f64 = usable.iter().map(|&(x, _)| x).sum();
+        let sy: f64 = usable.iter().map(|&(_, y)| y).sum();
+        let sxx: f64 = usable.iter().map(|&(x, _)| x * x).sum();
+        let sxy: f64 = usable.iter().map(|&(x, y)| x * y).sum();
+        let beta = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+        let lo = usable.iter().map(|&(x, _)| x).fold(f64::INFINITY, f64::min);
+        let hi = usable
+            .iter()
+            .map(|&(x, _)| x)
+            .fold(f64::NEG_INFINITY, f64::max);
+        Some((beta, usable.len(), lo, hi))
+    }
+
+    /// One fixture's full facet sweep over the pinned corpus (facets 1 and
+    /// 3–11; facet 2 is the swept-corpus probe below; facet 12 is untestable
+    /// — recorded in the report, nothing to measure).
+    #[allow(clippy::too_many_lines)]
+    fn audit_fixture(label: &str, star: &StarDefinition, seeds: &[u64]) {
+        let n_sys = seeds.len() as f64;
+        let sqrt_l = star.luminosity.sqrt();
+        let a_snow = snow_line(sqrt_l);
+        let a10 = period_window_au(star.mass, 10.0);
+        let a200 = period_window_au(star.mass, 200.0);
+        let a400 = period_window_au(star.mass, 400.0);
+        let a2000 = period_window_au(star.mass, 2000.0);
+        println!(
+            "\n--- {label}: M*={:.3} Msun, L={:.4} Lsun, a_snow={a_snow:.2} AU, \
+             HZ=[{:.3}, {:.3}] AU",
+            star.mass, star.luminosity, star.habitable_zone_inner, star.habitable_zone_outer,
+        );
+        println!(
+            "    period windows (a = (M*.P_yr^2)^(1/3)): P<10d => a<{a10:.4} AU, \
+             P<200d => a<{a200:.3}, P<400d => a<{a400:.3}, P<2000d => a<{a2000:.3}"
+        );
+
+        // Pinned bin edges (report-only literals).
+        let a_edges = [0.3, 1.0, 3.0, 10.0, 30.0];
+        let delta_edges = [8.0, 10.0, 15.0, 20.0, 30.0, 40.0];
+        let pr_edges = [1.3, 1.5, 2.3, 3.0, 4.0];
+        let e_edges = [0.05, 0.10, 0.15, 0.20, 0.25];
+        let s_edges = [0.1, 1.0, 10.0, 100.0];
+
+        // Accumulators.
+        let (mut class_giant_sys, mut window_giant_sys) = (0usize, 0usize);
+        let mut cls_window_planets = 0usize; // >=0.3 MJup at 2-8 AU
+        let mut mult_hist = [0usize; 17]; // raw multiplicity 0..=15, 16+
+        let mut total_planets = 0usize;
+        let (mut n_r1_p400, mut n_small_p200) = (0usize, 0usize);
+        let (mut n_small_lo, mut n_small_hi) = (0usize, 0usize); // 1-2.8 / 2.8-4 Re
+        let mut giant_a_hist = [[0usize; 6]; 2]; // [unmigrated, migrated] x a bins
+        let mut giant_al_hist = [[0usize; 6]; 2]; // same, a/sqrt(L)
+        let mut hj_sys = 0usize;
+        let (mut giants_total, mut giants_migrated) = (0usize, 0usize);
+        let (mut delta_all, mut delta_win) = ([0usize; 7], [0usize; 7]);
+        let (mut pr_all, mut pr_win) = ([0usize; 6], [0usize; 6]);
+        let (mut pairs_all, mut pairs_win) = (0usize, 0usize);
+        let mut giant_masses_mjup: Vec<f64> = Vec::new();
+        let mut giants_in_p2000 = 0usize;
+        let (mut e_g_sum, mut e_g_n) = (0.0f64, 0usize);
+        let (mut e_s_sum, mut e_s_n) = (0.0f64, 0usize);
+        let (mut e_w_sum, mut e_w_n) = (0.0f64, 0usize);
+        let (mut e_hist_g, mut e_hist_s) = ([0usize; 6], [0usize; 6]);
+        let mut strip_bins = [(0usize, 0usize); 5]; // (stripped, total) per S bin
+        let (mut hz_ng, mut hz_ng_stripped) = (0usize, 0usize);
+        let mut eta_planets = 0usize;
+        let mut habitable = 0usize;
+
+        for &seed in seeds {
+            let out = form_system(star, seed).unwrap();
+            let c = out.planets.len();
+            total_planets += c;
+            mult_hist[c.min(16)] += 1;
+            if is_habitable(star, &out) {
+                habitable += 1;
+            }
+            let (mut has_class_giant, mut has_window_giant, mut has_hj) = (false, false, false);
+            for p in &out.planets {
+                let a = p.semi_major_axis;
+                let in_p200 = a < a200;
+                // F1 spellings.
+                if p.class == CompositionClass::GasGiant {
+                    has_class_giant = true;
+                    giants_total += 1;
+                    if p.migrated {
+                        giants_migrated += 1;
+                    }
+                    let row = usize::from(p.migrated);
+                    giant_a_hist[row][bin_index(&a_edges, a)] += 1;
+                    giant_al_hist[row][bin_index(&a_edges, a / sqrt_l)] += 1;
+                }
+                if p.mass >= GIANT_MIN_ME {
+                    if a <= 3.0 {
+                        has_window_giant = true;
+                    }
+                    if (2.0..=8.0).contains(&a) {
+                        cls_window_planets += 1;
+                    }
+                    if a < a10 {
+                        has_hj = true;
+                    }
+                    if p.mass <= GIANT_MAX_ME {
+                        giant_masses_mjup.push(p.mass / M_JUP_EARTH);
+                        if a < a2000 {
+                            giants_in_p2000 += 1;
+                        }
+                    }
+                }
+                // F3/F4 small-planet windows.
+                if p.radius >= 1.0 && a < a400 {
+                    n_r1_p400 += 1;
+                }
+                if (1.0..=4.0).contains(&p.radius) && in_p200 {
+                    n_small_p200 += 1;
+                    if p.radius < 2.8 {
+                        n_small_lo += 1;
+                    } else {
+                        n_small_hi += 1;
+                    }
+                }
+                // F9 eccentricities.
+                if p.class == CompositionClass::GasGiant {
+                    e_g_sum += p.eccentricity;
+                    e_g_n += 1;
+                    e_hist_g[bin_index(&e_edges, p.eccentricity)] += 1;
+                } else {
+                    e_s_sum += p.eccentricity;
+                    e_s_n += 1;
+                    e_hist_s[bin_index(&e_edges, p.eccentricity)] += 1;
+                }
+                if (1.0..=4.0).contains(&p.radius) && in_p200 {
+                    e_w_sum += p.eccentricity;
+                    e_w_n += 1;
+                }
+                // F10 stripping vs insolation (non-giants).
+                if p.class != CompositionClass::GasGiant {
+                    let s = star.luminosity / (a * a);
+                    let bin = bin_index(&s_edges, s);
+                    strip_bins[bin].1 += 1;
+                    if p.atmosphere_stripped {
+                        strip_bins[bin].0 += 1;
+                    }
+                    if a >= star.habitable_zone_inner && a <= star.habitable_zone_outer {
+                        hz_ng += 1;
+                        if p.atmosphere_stripped {
+                            hz_ng_stripped += 1;
+                        }
+                    }
+                }
+                // F11 eta-Earth window (occurrence — stripping ignored).
+                if (0.5..=1.5).contains(&p.radius)
+                    && a >= star.habitable_zone_inner
+                    && a <= star.habitable_zone_outer
+                {
+                    eta_planets += 1;
+                }
+            }
+            if has_class_giant {
+                class_giant_sys += 1;
+            }
+            if has_window_giant {
+                window_giant_sys += 1;
+            }
+            if has_hj {
+                hj_sys += 1;
+            }
+            // F7 adjacent pairs (list is a-sorted).
+            for w in out.planets.windows(2) {
+                let (p1, p2) = (&w[0], &w[1]);
+                let (a1, a2) = (p1.semi_major_axis, p2.semi_major_axis);
+                let m1 = p1.mass / M_SUN_IN_EARTH_MASSES;
+                let m2 = p2.mass / M_SUN_IN_EARTH_MASSES;
+                let r_h = ((m1 + m2) / (3.0 * star.mass)).cbrt() * 0.5 * (a1 + a2);
+                let delta = (a2 - a1) / r_h;
+                let pr = (a2 / a1).powf(1.5);
+                pairs_all += 1;
+                delta_all[bin_index(&delta_edges, delta)] += 1;
+                pr_all[bin_index(&pr_edges, pr)] += 1;
+                let in_window =
+                    |p: &ProtoPlanet| p.semi_major_axis < a200 && (1.0..=4.0).contains(&p.radius);
+                if in_window(p1) && in_window(p2) {
+                    pairs_win += 1;
+                    delta_win[bin_index(&delta_edges, delta)] += 1;
+                    pr_win[bin_index(&pr_edges, pr)] += 1;
+                }
+            }
+        }
+
+        println!(
+            "F1 {label}: class-giant-bearing {:.1}%, window-giant-bearing (>=0.3MJup, a<=3AU) \
+             {:.1}%, CLS-window (>=0.3MJup, 2-8AU) {:.1} planets/100 stars",
+            100.0 * class_giant_sys as f64 / n_sys,
+            100.0 * window_giant_sys as f64 / n_sys,
+            100.0 * cls_window_planets as f64 / n_sys,
+        );
+        let mult = mult_hist
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                if i == 16 {
+                    format!("16+:{c}")
+                } else {
+                    format!("{i}:{c}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "F3 {label}: mean multiplicity {:.2}; hist {mult}; per-star R>=1Re&P<400d {:.3}; \
+             per-star 1-4Re&P<200d {:.3}",
+            total_planets as f64 / n_sys,
+            n_r1_p400 as f64 / n_sys,
+            n_small_p200 as f64 / n_sys,
+        );
+        println!(
+            "F4 {label}: 1-4Re&P<200d {:.3}/star (1-2.8Re {:.3}, 2.8-4Re {:.3})",
+            n_small_p200 as f64 / n_sys,
+            n_small_lo as f64 / n_sys,
+            n_small_hi as f64 / n_sys,
+        );
+        println!(
+            "F5 {label}: giant a hist (AU) unmigrated [{}] migrated [{}]",
+            hist_line(&a_edges, &giant_a_hist[0]),
+            hist_line(&a_edges, &giant_a_hist[1]),
+        );
+        println!(
+            "F5 {label}: giant a/sqrtL hist unmigrated [{}] migrated [{}]",
+            hist_line(&a_edges, &giant_al_hist[0]),
+            hist_line(&a_edges, &giant_al_hist[1]),
+        );
+        println!(
+            "F6 {label}: hot-Jupiter systems (>=0.3MJup, P<10d) {:.2}%; migrated giants \
+             {giants_migrated}/{giants_total} ({:.1}%)",
+            100.0 * hj_sys as f64 / n_sys,
+            100.0 * giants_migrated as f64 / (giants_total.max(1)) as f64,
+        );
+        println!(
+            "F7 {label}: all pairs n={pairs_all}: Delta [{}]; PR [{}]",
+            hist_line(&delta_edges, &delta_all),
+            hist_line(&pr_edges, &pr_all),
+        );
+        println!(
+            "F7 {label}: in-window pairs (both P<200d & 1-4Re) n={pairs_win}: Delta [{}]; \
+             PR [{}]",
+            hist_line(&delta_edges, &delta_win),
+            hist_line(&pr_edges, &pr_win),
+        );
+        let n_gm = giant_masses_mjup.len();
+        if n_gm >= 100 {
+            let alpha = giant_mass_mle(&giant_masses_mjup, 0.3, 10.0);
+            println!(
+                "F8 {label}: giants 0.3-10MJup n={n_gm}, MLE alpha={alpha:.2} \
+                 (dN/dlnM ~ M^alpha); in-window (P<2000d) n={giants_in_p2000}"
+            );
+        } else {
+            println!(
+                "F8 {label}: giants 0.3-10MJup n={n_gm} < 100 — unmeasurable (fit gate); \
+                 in-window (P<2000d) n={giants_in_p2000}"
+            );
+        }
+        println!(
+            "F9 {label}: mean e non-giant {:.4} (n={e_s_n}), giant {:.4} (n={e_g_n}); \
+             hist non-giant [{}], giant [{}]; in-window (1-4Re, P<200d) mean e {:.4} (n={e_w_n})",
+            e_s_sum / (e_s_n.max(1)) as f64,
+            e_g_sum / (e_g_n.max(1)) as f64,
+            hist_line(&e_edges, &e_hist_s),
+            hist_line(&e_edges, &e_hist_g),
+            e_w_sum / (e_w_n.max(1)) as f64,
+        );
+        let strip = strip_bins
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, t))| {
+                let lab = match i {
+                    0 => "S<0.1",
+                    1 => "0.1-1",
+                    2 => "1-10",
+                    3 => "10-100",
+                    _ => "S>=100",
+                };
+                format!("{lab}: {s}/{t}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "F10 {label}: non-giant stripped/total by insolation (solar constants): {strip}; \
+             HZ non-giants stripped {hz_ng_stripped}/{hz_ng}"
+        );
+        println!(
+            "F11 {label}: eta-Earth window (0.5-1.5Re in HZ, stripping ignored) {:.4}/star; \
+             habitable (stripped-excluded) {:.1}%",
+            eta_planets as f64 / n_sys,
+            100.0 * habitable as f64 / n_sys,
+        );
+    }
+
+    /// Facet 2: giant occurrence vs metallicity over pinned [Fe/H] grids on
+    /// pinned fixture clones (only `metallicity` replaced — the
+    /// `disc_mass_factor_anchors` clone pattern; mass/L fixed, so the
+    /// response is isolated). Grid literals stay inside the `validate`
+    /// domain [−2.0, +0.6]; steps are 0.05 dex inside each host's
+    /// unsaturated window, 0.1 outside; the k-host window is deliberately
+    /// truncated at −0.5 dex — the benchmark's own validity edge
+    /// (discover §2).
+    fn audit_metallicity_sweep(seeds: &[u64]) {
+        // 0.1-dex steps below the m-host window, 0.05 inside [+0.05, +0.50],
+        // then the +0.6 domain edge.
+        const M_GRID: [f64; 17] = [
+            -0.5, -0.4, -0.3, -0.2, -0.1, 0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40,
+            0.45, 0.50, 0.60,
+        ];
+        // 0.05-dex steps across the k-host window [−0.5, 0.0], 0.1 above.
+        const K_GRID: [f64; 14] = [
+            -0.50, -0.45, -0.40, -0.35, -0.30, -0.25, -0.20, -0.15, -0.10, -0.05, 0.0, 0.1, 0.2,
+            0.3,
+        ];
+        println!(
+            "\n--- F2 metallicity sweep (512-seed corpus per grid point; class = engine \
+             GasGiant-bearing %, window = >=0.3MJup & a<=3AU %)"
+        );
+        let m_host = embedded_star("m_dwarf").resample(42).expect("sampled");
+        let k_host = embedded_star("k_dwarf").resample(42).expect("sampled");
+        let hosts: [(&str, &StarDefinition, &[f64]); 2] = [
+            ("m_dwarf@42-host", &m_host, &M_GRID),
+            ("k_dwarf@42-host", &k_host, &K_GRID),
+        ];
+        for (label, host, grid) in hosts {
+            println!(
+                "F2 {label}: mass {:.3} Msun, L {:.4} Lsun, native [Fe/H] {:+.3}",
+                host.mass, host.luminosity, host.metallicity
+            );
+            let mut class_pts: Vec<(f64, f64)> = Vec::new();
+            let mut window_pts: Vec<(f64, f64)> = Vec::new();
+            for &feh in grid {
+                let mut star = host.clone();
+                star.metallicity = feh;
+                let (mut class_sys, mut window_sys) = (0usize, 0usize);
+                for &seed in seeds {
+                    let out = form_system(&star, seed).unwrap();
+                    if out
+                        .planets
+                        .iter()
+                        .any(|p| p.class == CompositionClass::GasGiant)
+                    {
+                        class_sys += 1;
+                    }
+                    if out
+                        .planets
+                        .iter()
+                        .any(|p| p.mass >= GIANT_MIN_ME && p.semi_major_axis <= 3.0)
+                    {
+                        window_sys += 1;
+                    }
+                }
+                let cp = 100.0 * class_sys as f64 / seeds.len() as f64;
+                let wp = 100.0 * window_sys as f64 / seeds.len() as f64;
+                println!("F2 {label} [Fe/H]={feh:+.2}: class {cp:.1}%, window {wp:.1}%");
+                class_pts.push((feh, cp));
+                window_pts.push((feh, wp));
+            }
+            for (kind, pts) in [("class", &class_pts), ("window", &window_pts)] {
+                match effective_beta(pts) {
+                    Some((beta, n, lo, hi)) => println!(
+                        "F2 {label} effective beta ({kind}) = {beta:.2} over unsaturated \
+                         [{lo:+.2}, {hi:+.2}] dex (n={n} grid points)"
+                    ),
+                    None => println!(
+                        "F2 {label} effective beta ({kind}): unmeasurable — fewer than two \
+                         unsaturated grid points"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// WI 952 reality-audit probe (dev tool, run explicitly with
+    /// --nocapture): prints every §B facet statistic per fixture over the
+    /// 512-seed §G property corpus, plus the facet-2 metallicity-swept
+    /// corpora. Report-only — the durable, severity-ranked judgment lives in
+    /// docs/projects/sounding/worldbuilding/reality-audit.md.
+    #[test]
+    #[ignore = "WI 952 reality-audit probe; run explicitly with --nocapture"]
+    fn reality_audit_report() {
+        println!(
+            "=== WI 952 reality audit: 512-seed property corpus x fixture_stars() ===\n\
+             mass windows: 0.3 MJup = {GIANT_MIN_ME} Me, 10 MJup = {GIANT_MAX_ME} Me \
+             (317.8 Me/MJup); period windows per fixture below"
+        );
+        let seeds = property_corpus();
+        for (label, star) in fixture_stars() {
+            audit_fixture(label, &star, &seeds);
+        }
+        audit_metallicity_sweep(&seeds);
+    }
 }
