@@ -910,13 +910,14 @@ mod tests {
 
     // --- WI 946: the system section (`check --system`) ---
 
-    /// A generated system + the catalog it composes under (sol @ 11 — the
-    /// full-mapping seed: giants, icy, stripped, locked, migrated).
+    /// A generated system + the catalog it composes under (sol @ 366 — the
+    /// full-mapping seed: giants, icy, stripped, locked, migrated;
+    /// re-pinned by WI 964, was sol @ 11).
     fn generated_fixture() -> (crate::system_emit::GeneratedSystem, Catalog) {
         let gen = crate::system_emit::generate_system(
             &[content::embedded_pack_source()],
             "sol",
-            11,
+            366,
             None,
             None,
         )
@@ -944,7 +945,7 @@ mod tests {
         );
         assert!(output.text.contains("flux "), "{}", output.text);
         assert!(output.text.contains(" AU) · e "), "{}", output.text);
-        // Seed 11 carries flagged planets — the inert tags render.
+        // Seed 366 carries flagged planets — the inert tags render.
         assert!(output.text.contains("tags "), "{}", output.text);
         assert!(
             output.text.contains("0 system warning(s)"),

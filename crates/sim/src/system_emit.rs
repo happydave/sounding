@@ -93,8 +93,12 @@ use std::fmt;
 /// 5 = WI 953b cascade (uncapped disc budget + per-system disc-mass
 /// scatter stream + recalibrated capture threshold in formation — every
 /// system's formation output moves, so every row moves; no emitter logic
-/// change).
-pub const EMIT_OUTPUT_VERSION: u32 = 5;
+/// change); 6 = WI 964 cascade (extent-renormalized disc budget +
+/// luminosity-free critical mass + dust-only pebble-drift enrichment +
+/// loud recalibrations B ×1.15 / D 0.5 dex in formation — every disc
+/// changes, so every row moves; movement confirmed by the pre-bump
+/// refusal `emit:sol:0`; no emitter logic change).
+pub const EMIT_OUTPUT_VERSION: u32 = 6;
 
 /// IAU 2012 astronomical unit, metres — exact by definition. The same value
 /// the `placed.rs` tests pin; the emitter owns the AU→m conversion (plan §A).
@@ -983,17 +987,23 @@ mod tests {
         assert_eq!(a.system, b.system);
     }
 
-    /// The full-mapping fixture (sol @ seed 11 carries giants + icy +
+    /// The full-mapping fixture (sol @ seed 366 carries giants + icy +
     /// stripped + locked + migrated planets — probed and pinned): every
     /// emitted spelling lands in the pack text as specified (§§B.2–B.5),
     /// including the C3 stripping rule and its NB-1 greenhouse sibling.
+    ///
+    /// Re-pinned by WI 964 (was sol @ 11): the WI 964 formation laws
+    /// re-shaped every sol system (seed 11 lost its stripped planet);
+    /// seeds 0..4000 were searched under the shipped law and 366 is the
+    /// first seed carrying all five flags (search recorded in WI 964
+    /// code.md; the rare flag is `tidally_locked`, ~2 % of sol seeds).
     #[test]
-    fn sol_seed_11_covers_the_full_mapping() {
+    fn sol_seed_366_covers_the_full_mapping() {
         let star = match &content::embedded_catalog().get("sol").unwrap().record {
             Record::Star(s) => s.star.clone(),
             other => panic!("{other:?}"),
         };
-        let out = formation::form_system(&star, 11).unwrap();
+        let out = formation::form_system(&star, 366).unwrap();
         assert!(out
             .planets
             .iter()
@@ -1003,7 +1013,7 @@ mod tests {
         assert!(out.planets.iter().any(|p| p.tidally_locked));
         assert!(out.planets.iter().any(|p| p.migrated));
 
-        let gen = generate_system(&embedded(), "sol", 11, None, None).unwrap();
+        let gen = generate_system(&embedded(), "sol", 366, None, None).unwrap();
         assert_eq!(gen.planet_count, out.planets.len());
         assert_eq!(gen.star_ref, "sol");
         assert!(gen.pack.contains("tags: [\"generated\", \"star-seat\"]"));
@@ -1172,11 +1182,13 @@ mod tests {
     #[test]
     fn zero_planet_output_emits_a_valid_seat_only_system() {
         // The starved-disc star (the formation fixture's spelling, authored
-        // as a fixed catalog record with pinned luminosity/radius).
+        // as a fixed catalog record with pinned luminosity/radius —
+        // re-pinned by WI 964 alongside `starved_star()`: the drift term
+        // lifted the old 0.08 M☉ / 1e-4 L☉ disc above the discard floor).
         let starved = r#"#![enable(implicit_some)]
             (format: 2, id: "t-starved", version: "1", records: [
-                Star(( id: "starved", name: "Starved", mass: 0.08, age: 1.0,
-                    metallicity: -2.0, luminosity: 0.0001, radius: 0.1 )),
+                Star(( id: "starved", name: "Starved", mass: 0.005, age: 1.0,
+                    metallicity: -2.0, luminosity: 0.000001, radius: 0.05 )),
             ])"#;
         let texts = vec![content::embedded_pack_source(), starved];
         let gen = generate_system(&texts, "starved", 42, None, None).unwrap();
@@ -1446,8 +1458,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("snd-emit-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // sol @ 11: the full-mapping seed (giants/icy/stripped/locked/migrated).
-        let gen = generate_system(&embedded(), "sol", 11, None, None).unwrap();
+        // sol @ 366: the full-mapping seed (giants/icy/stripped/locked/
+        // migrated — re-pinned by WI 964, was 11).
+        let gen = generate_system(&embedded(), "sol", 366, None, None).unwrap();
         assert!(gen.planet_count > 0);
 
         // Keep: the system document through the real library; the pack as text.

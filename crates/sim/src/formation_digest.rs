@@ -50,8 +50,17 @@ use crate::formation::{FormationDiagnostics, FormationOutput, ProtoPlanet};
 ///   per-system bounded disc-mass scatter `10^(0.8·tanh(2(2u−1))/tanh 2)`
 ///   dex on the new pinned stream `formation/disc/scatter`,
 ///   `CRITICAL_MASS_B` ×4 → 4.8e-5 — every row moves: the scatter stream
-///   re-randomizes every system's dust budget).
-pub const FORMATION_OUTPUT_VERSION: u32 = 5;
+///   re-randomizes every system's dust budget); 6 = WI 964 short-period
+///   small-planet laws (L1 extent-renormalized disc budget
+///   `ρ_p = (A_eff/√L)·exp(−α·x^⅓)` — total solids ∝ M★^1.5, the √L
+///   extent leak removed; L2 luminosity-free critical core mass
+///   `M_crit = B·q_n^(−¾)`; L3 additive dust-only pebble-drift inner
+///   enrichment `ρ_d = (A_eff/√L)·A_d(M★)·(1/x)·e^(−x/1.4)` with
+///   `A_d = 21.09·e^(−3·M★)`, gas tracking the primordial component only;
+///   L4 recalibrations `CRITICAL_MASS_B` ×1.15 → 5.52e-5 and
+///   `DISC_SCATTER_DEX` 0.8 → 0.5 — every row moves: every disc's budget,
+///   threshold, scatter width, and inner solids change).
+pub const FORMATION_OUTPUT_VERSION: u32 = 6;
 
 /// The stable digest of a formation output — a pure function of the
 /// canonical byte layout (module docs). Exhaustive destructuring (no `..`)
