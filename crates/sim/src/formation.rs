@@ -68,6 +68,16 @@ const DUST_ALPHA: f64 = 1.0;
 /// Dust-profile base coefficient `A` (M☉ per AU of the linear dust density).
 /// Calibrated against the §I envelope (see code.md).
 const DUST_COEFF: f64 = 1.0e-5;
+/// Disc dust-budget mass-scaling exponent `k` (WI 949): the dust coefficient
+/// is composed as `A_eff = A·10^[Fe/H]·min(M★^k, 1)` — see
+/// [`disc_mass_factor`] for the law, its sqrt-chain spelling, and the cap
+/// rationale. `k = 1.5` is the midpoint of the observational disc-mass
+/// scaling `M_disc ∝ M★^1.3–1.9`, and the measured exponent that lands the
+/// m_dwarf@42 fixture in the §B giant-bearing band (23.2 %; k = 1.0 measured
+/// 99.4 %, k = 1.75 measured 0 % — WI 949 planning probe). Authored constant,
+/// future editor-knob material — deliberately NOT exposed as a recipe/editor
+/// knob this slice.
+pub const DISC_MASS_EXPONENT: f64 = 1.5;
 /// Disc extent, luminosity-normalized: `[0.3, 50]·√L` AU (Dole defaults).
 const DISC_INNER: f64 = 0.3;
 /// Outer disc edge multiplier (AU per √L☉).
@@ -304,6 +314,36 @@ pub(crate) fn dole_ecc(u: f64) -> f64 {
 pub(crate) fn critical_mass(a: f64, e: f64, sqrt_l: f64) -> f64 {
     let q_n = a * (1.0 - e) / sqrt_l;
     CRITICAL_MASS_B * sqrt_l / (q_n.sqrt() * q_n.sqrt().sqrt())
+}
+
+/// The stellar-mass disc dust-budget factor (WI 949):
+/// `f(M★) = min(M★^k, 1)` with `k =` [`DISC_MASS_EXPONENT`] `= 1.5`, spelled
+/// as the IEEE-primitive chain `min(M·√M, 1)` — one hardware sqrt, one
+/// multiply, one `min` (the §C.3 crossing-clamp precedent); no libm.
+///
+/// **The law:** protoplanetary disc mass scales with stellar mass
+/// (observationally `M_disc ∝ M★^1.3–1.9`), while the engine's dust
+/// coefficient `A` was L/M-independent — so after WI 947's `B·√L` capture
+/// weld, giant frequency was class-invariant (every m_dwarf system formed
+/// giants). This factor makes the dim-end giant-frequency gradient emergent
+/// again.
+///
+/// **The sol cap `min(·, 1)` is measured-necessary, not stylistic:** an
+/// uncapped `M^1.5` puts the a_star@42 fixture's factor at 1.898, which
+/// reopened 13 unflagged inner-giant violations (WI 947's G7/U5 invariant) —
+/// the disc-mass boost outruns the shipped calibration's bright-arm margin
+/// (clean at factor 1.533, 13 violations at 1.898; 945's onset bracket
+/// [1.2, 1.6]×). Above 1 M☉ the real disc-mass relation keeps rising, but
+/// the bright arm's giant abundance is already delivered by the `√L` disc
+/// geometry — this is an authored dim-end-suppression law.
+///
+/// **Identities (bit-exact):** `√1 = 1` and `1·1 = 1` are exact, and `M·√M`
+/// is monotone with `M·√M ≥ 1` for `M ≥ 1`, so the factor is **exactly** 1.0
+/// at and above one solar mass — `a_eff × 1.0` is a bit-exact identity. Sol
+/// (mass exactly 1.0) and every M ≥ 1 star (all f_star/a_star draws) produce
+/// bit-identical formation output; the change is provably confined to M < 1.
+pub(crate) fn disc_mass_factor(star_mass: f64) -> f64 {
+    (star_mass * star_mass.sqrt()).min(1.0)
 }
 
 /// Gravitational reach of an accreting nucleus (plan §B.4): reduced mass
@@ -576,9 +616,12 @@ fn validate(star: &StarDefinition) -> Result<(), FormationError> {
 pub fn form_system(star: &StarDefinition, seed: u64) -> Result<FormationOutput, FormationError> {
     validate(star)?;
     let sqrt_l = star.luminosity.sqrt();
-    // §B.1: metallicity scales the dust coefficient — the dex-to-linear map
-    // through the deterministic exp (the star_derive.rs promise closed).
-    let a_eff = DUST_COEFF * det_exp(star.metallicity * LN_10);
+    // §B.1 (as amended by WI 949): metallicity scales the dust coefficient
+    // — the dex-to-linear map through the deterministic exp (the
+    // star_derive.rs promise closed) — and stellar mass scales the disc
+    // dust budget through the capped factor (`A_eff = A·10^[Fe/H]·
+    // min(M★·√M★, 1)` — see `disc_mass_factor`).
+    let a_eff = DUST_COEFF * det_exp(star.metallicity * LN_10) * disc_mass_factor(star.mass);
     let r_inner = DISC_INNER * sqrt_l;
     let r_outer = DISC_OUTER * sqrt_l;
     let mut disc = Disc::new(r_inner, r_outer, a_eff, sqrt_l);
@@ -882,6 +925,42 @@ mod tests {
         (a - b).abs() / a.abs().max(b.abs())
     }
 
+    /// The §D habitability metric (WI 949, owner-requested): a system is
+    /// **habitable** iff it contains at least one planet with composition
+    /// class `Rocky`, `atmosphere_stripped == false`, and semi-major axis
+    /// within the star's habitable zone (`HZ_inner ≤ a ≤ HZ_outer`, the
+    /// `StarDefinition` AU bounds `√(L/1.1)` / `√(L/0.53)`).
+    ///
+    /// Rocky-only is not a judgment call: `HZ_outer ≈ 1.374·√L` lies strictly
+    /// inside `a_snow = 2.7·√L` for every star, and any non-giant inside the
+    /// snow line is Rocky by construction (formation-location classing; Hill
+    /// merges re-judge at the merged location; only giants migrate) — an Icy
+    /// planet in the HZ is impossible. Gas giants are deliberately not
+    /// counted (no surface). Stripped excludes — load-bearing, not cosmetic:
+    /// a shoreline-stripped bare rock in the HZ is not habitable, and most
+    /// dim-star HZ rockies are stripped. Tidal lock deliberately does NOT
+    /// exclude (an eyeball world is arguably habitable) — an owner-visible
+    /// modeling choice.
+    fn is_habitable(star: &StarDefinition, out: &FormationOutput) -> bool {
+        out.planets.iter().any(|p| {
+            p.class == CompositionClass::Rocky
+                && !p.atmosphere_stripped
+                && p.semi_major_axis >= star.habitable_zone_inner
+                && p.semi_major_axis <= star.habitable_zone_outer
+        })
+    }
+
+    /// Secondary stripping diagnostic (plan §D.3): any non-giant in the HZ,
+    /// ignoring stripping — separates "nothing forms there" from "it forms
+    /// but is stripped".
+    fn has_hz_non_giant(star: &StarDefinition, out: &FormationOutput) -> bool {
+        out.planets.iter().any(|p| {
+            p.class != CompositionClass::GasGiant
+                && p.semi_major_axis >= star.habitable_zone_inner
+                && p.semi_major_axis <= star.habitable_zone_outer
+        })
+    }
+
     /// §A determinism scenario: two independent calls yield bit-equal
     /// outputs (field-for-field f64 bit equality via the digest, plus
     /// structural equality), for seeds including 0 and `u64::MAX` across
@@ -1023,6 +1102,18 @@ mod tests {
             let expected = K_LOCK * (m * m * age).powf(1.0 / 6.0);
             assert!(rel(lock_radius(m, age), expected) <= 1e-9);
         }
+        // WI 949: the capped disc dust-budget factor's sqrt-chain spelling
+        // agrees with `min(M^k, 1)` across the shipped mass band
+        // [0.08, 2.1] M☉ (and the min is exact where it saturates).
+        for i in 0..=101 {
+            let m = 0.08 + (2.1 - 0.08) * (i as f64 / 101.0);
+            let expected = m.powf(DISC_MASS_EXPONENT).min(1.0);
+            let got = disc_mass_factor(m);
+            assert!(
+                rel(got, expected) <= 1e-9,
+                "disc mass factor at {m}: {got} vs {expected}"
+            );
+        }
     }
 
     /// WI 947 §A anchors: at `√L = 1` the luminosity-scaled law equals the
@@ -1039,6 +1130,53 @@ mod tests {
             // Exact 4x at sqrt_l = 4 for equal q_n: feed a·4 so q_n matches.
             let scaled = critical_mass(a * 4.0, e, 4.0);
             assert_eq!(scaled.to_bits(), (4.0 * old_law).to_bits());
+        }
+    }
+
+    /// WI 949 §A anchors for the capped disc dust-budget factor
+    /// `min(M·√M, 1)`, exactness graded honestly — three arms.
+    #[test]
+    fn disc_mass_factor_anchors() {
+        // Arm 1 — sol identity (bit-exact): f(1) = 1.0 exactly (√1 = 1 and
+        // 1·1 = 1 are exact IEEE operations), so the composed coefficient
+        // equals the pre-949 spelling bit-for-bit.
+        assert_eq!(disc_mass_factor(1.0).to_bits(), 1.0f64.to_bits());
+        let sol = embedded_star("sol").star;
+        assert_eq!(sol.mass.to_bits(), 1.0f64.to_bits(), "sol mass is 1.0");
+        let pre_949 = DUST_COEFF * det_exp(sol.metallicity * LN_10);
+        let composed = pre_949 * disc_mass_factor(sol.mass);
+        assert_eq!(composed.to_bits(), pre_949.to_bits(), "the sol weld");
+        // Arm 2 — bright-arm identity (bit-exact): every mass ≥ 1 saturates
+        // the cap at exactly 1.0 (M·√M is monotone and ≥ 1 there), so all
+        // f_star/a_star draws (band bounds 1.05/1.4) are bit-identical.
+        let f_star = embedded_star("f_star").resample(42).expect("sampled");
+        assert!(f_star.mass > 1.0);
+        assert_eq!(disc_mass_factor(f_star.mass).to_bits(), 1.0f64.to_bits());
+        let pre = DUST_COEFF * det_exp(f_star.metallicity * LN_10);
+        let welded = pre * disc_mass_factor(f_star.mass);
+        assert_eq!(welded.to_bits(), pre.to_bits(), "the bright-arm weld");
+        for m in [1.0, 1.05, 1.4, 2.1, 20.0] {
+            assert_eq!(disc_mass_factor(m).to_bits(), 1.0f64.to_bits());
+        }
+        // The min binds exactly at the boundary: just below 1 the factor is
+        // strictly below 1 (the cap is a true minimum, not a clamp artifact).
+        assert!(disc_mass_factor(1.0 - f64::EPSILON) < 1.0);
+        // Arm 3 — dyadic scaling (bit-exact): 0.25·√0.25 = 0.125 = 2⁻³
+        // exactly, and a power-of-two scale commutes with IEEE rounding
+        // through the per-cell products and the fixed-order sum, so two
+        // otherwise-identical stars differing only in mass 1.0 vs 0.25
+        // differ in `initial_dust_mass` by exactly ×2⁻³ at the bit level.
+        assert_eq!(disc_mass_factor(0.25).to_bits(), 0.125f64.to_bits());
+        let mut quarter = sol.clone();
+        quarter.mass = 0.25;
+        for seed in [0u64, 42, u64::MAX] {
+            let full = form_system(&sol, seed).unwrap();
+            let q = form_system(&quarter, seed).unwrap();
+            assert_eq!(
+                q.diagnostics.initial_dust_mass.to_bits(),
+                (full.diagnostics.initial_dust_mass * 0.125).to_bits(),
+                "seed {seed}: dyadic ×2⁻³ dust scaling"
+            );
         }
     }
 
@@ -1255,6 +1393,162 @@ mod tests {
         }
     }
 
+    /// §B per-class calibration contract (WI 949 — the 947-reflect
+    /// extension of the sol-only §I envelope): plan-set bands over the
+    /// 512-seed §G property corpus × the six shipped fixtures.
+    ///
+    /// Band provenance (plan §B): targets set by the WI 949 planning probe
+    /// measured under exactly the shipped law
+    /// `A_eff = A·10^[Fe/H]·min(M★·√M★, 1)`; the corpus is deterministic, so
+    /// the measured points reproduce exactly and the bands leave headroom
+    /// only for future deliberate recalibration. m_dwarf's giant-bearing
+    /// band [5 %, 30 %] is deliberately wider than the work item's
+    /// "single-digit-to-~20 %" example because the @42 fixture is a
+    /// metal-rich draw (+0.264 dex ⇒ 1.84× dust) sitting above its class
+    /// average. The gradient assertion (m_dwarf giant-bearing at least 30
+    /// percentage points below the minimum of the other five fixtures) is
+    /// defense-in-depth: a future recalibration that widens or removes
+    /// per-fixture bands still cannot silently flatten the class gradient.
+    ///
+    /// Any failure here under a changed law is a stop-and-consult
+    /// escalation (945 §I rule, inherited via 947) — never a quiet constant
+    /// tweak or band relaxation.
+    #[test]
+    fn per_class_calibration_contract_holds_over_the_corpus() {
+        // label → (giant-bearing % band, mean-count band); empty ceiling
+        // (≤ 2 %) and in-[1,20] floor (≥ 95 %) are uniform.
+        let bands = [
+            ("sol", (90.0, 100.0), (5.0, 15.0)),
+            ("m_dwarf", (5.0, 30.0), (3.0, 11.0)),
+            ("k_dwarf", (80.0, 100.0), (8.0, 17.0)),
+            ("g_dwarf", (90.0, 100.0), (6.0, 14.0)),
+            ("f_star", (90.0, 100.0), (5.0, 13.0)),
+            ("a_star", (90.0, 100.0), (4.0, 12.0)),
+        ];
+        let seeds = property_corpus();
+        let n = seeds.len() as f64;
+        let mut giant_pct: Vec<(&str, f64)> = Vec::new();
+        let mut violations: Vec<String> = Vec::new();
+        for (label, star) in fixture_stars() {
+            let (mut giants, mut empty, mut in_1_20, mut total) = (0usize, 0usize, 0usize, 0usize);
+            for &seed in &seeds {
+                let out = form_system(&star, seed).unwrap();
+                let c = out.planets.len();
+                total += c;
+                if c == 0 {
+                    empty += 1;
+                }
+                if (1..=20).contains(&c) {
+                    in_1_20 += 1;
+                }
+                if out
+                    .planets
+                    .iter()
+                    .any(|p| p.class == CompositionClass::GasGiant)
+                {
+                    giants += 1;
+                }
+            }
+            let g_pct = 100.0 * giants as f64 / n;
+            let mean_count = total as f64 / n;
+            let empty_pct = 100.0 * empty as f64 / n;
+            let in_band_pct = 100.0 * in_1_20 as f64 / n;
+            giant_pct.push((label, g_pct));
+            let (_, (g_lo, g_hi), (c_lo, c_hi)) = bands
+                .iter()
+                .find(|(b, _, _)| *b == label)
+                .expect("fixture label has a band");
+            if !(*g_lo..=*g_hi).contains(&g_pct) {
+                violations.push(format!(
+                    "{label}: giant-bearing {g_pct:.1}% outside [{g_lo}, {g_hi}]%"
+                ));
+            }
+            if !(*c_lo..=*c_hi).contains(&mean_count) {
+                violations.push(format!(
+                    "{label}: mean count {mean_count:.2} outside [{c_lo}, {c_hi}]"
+                ));
+            }
+            if empty_pct > 2.0 {
+                violations.push(format!("{label}: empty {empty_pct:.1}% > 2%"));
+            }
+            if in_band_pct < 95.0 {
+                violations.push(format!("{label}: in-[1,20] {in_band_pct:.1}% < 95%"));
+            }
+        }
+        // The gradient assertion (I-1 tripwire): m_dwarf at least 30 points
+        // below the minimum of the other five fixtures.
+        let m = giant_pct
+            .iter()
+            .find(|(l, _)| *l == "m_dwarf")
+            .expect("m_dwarf measured")
+            .1;
+        let others_min = giant_pct
+            .iter()
+            .filter(|(l, _)| *l != "m_dwarf")
+            .map(|(_, g)| *g)
+            .fold(f64::INFINITY, f64::min);
+        if m > others_min - 30.0 {
+            violations.push(format!(
+                "gradient: m_dwarf giant-bearing {m:.1}% is not ≥ 30 points below \
+                 the other fixtures' minimum {others_min:.1}%"
+            ));
+        }
+        assert!(
+            violations.is_empty(),
+            "per-class calibration contract violated (stop-and-consult, plan I-7 \
+             — never retune silently):\n{}",
+            violations.join("\n")
+        );
+    }
+
+    /// §D habitability probe (WI 949, owner-requested; dev tool, run
+    /// explicitly with --nocapture): per fixture, the habitable-system
+    /// fraction ([`is_habitable`]) over the pinned 16-seed spot-check list —
+    /// **the first 16 seeds of the §G property corpus** (0, `u64::MAX`, then
+    /// the first 14 splitmix64 outputs from base `0xD01E_ACC2_0000_0945`) —
+    /// and over the full 512-seed corpus, plus the stripping diagnostic
+    /// (non-giant in HZ ignoring stripping). Statistical honesty: at n = 16
+    /// a 50 % fraction carries ≈ ±12.5-percentage-point binomial noise
+    /// (σ = √(p(1−p)/16)); the 512-seed numbers (≈ ±2.2 points) are the
+    /// statistically meaningful ones — the 16-seed table is the owner's
+    /// requested spot-check.
+    #[test]
+    #[ignore = "habitability probe; run explicitly with --nocapture"]
+    fn habitability_report() {
+        let seeds = property_corpus();
+        let n = seeds.len() as f64;
+        let (mut all16, mut all512) = (0usize, 0usize);
+        for (label, star) in fixture_stars() {
+            let (mut hab16, mut hab512, mut hz512) = (0usize, 0usize, 0usize);
+            for (i, &seed) in seeds.iter().enumerate() {
+                let out = form_system(&star, seed).unwrap();
+                if is_habitable(&star, &out) {
+                    hab512 += 1;
+                    if i < 16 {
+                        hab16 += 1;
+                    }
+                }
+                if has_hz_non_giant(&star, &out) {
+                    hz512 += 1;
+                }
+            }
+            all16 += hab16;
+            all512 += hab512;
+            println!(
+                "{label}: habitable 16-seed {hab16}/16 ({:.1}%), 512-seed {:.1}%, \
+                 hz-non-giant-any 512-seed {:.1}%",
+                100.0 * hab16 as f64 / 16.0,
+                100.0 * hab512 as f64 / n,
+                100.0 * hz512 as f64 / n,
+            );
+        }
+        println!(
+            "overall: habitable 16-seed {all16}/96 ({:.1}%), 512-seed {:.1}%",
+            100.0 * all16 as f64 / 96.0,
+            100.0 * all512 as f64 / (6.0 * n),
+        );
+    }
+
     /// Calibration probe (dev tool, run explicitly with --nocapture):
     /// prints the §I envelope statistics for the current constants.
     #[test]
@@ -1269,9 +1563,18 @@ mod tests {
             let (mut inner_giant, mut max_mass, mut counts) = (0usize, 0.0f64, Vec::new());
             let (mut ratio_sum, mut ratio_n) = (0.0f64, 0usize);
             let (mut giant_a, mut rocky_a) = ((0.0, 0usize), (0.0, 0usize));
+            // WI 949 §D.3: the habitability metric reports permanently, so
+            // every future law change surfaces it automatically.
+            let (mut habitable, mut hz_any) = (0usize, 0usize);
             let a_snow = snow_line(star.luminosity.sqrt());
             for &seed in &seeds {
                 let out = form_system(&star, seed).unwrap();
+                if is_habitable(&star, &out) {
+                    habitable += 1;
+                }
+                if has_hz_non_giant(&star, &out) {
+                    hz_any += 1;
+                }
                 let c = out.planets.len();
                 total += c;
                 counts.push(c);
@@ -1322,7 +1625,8 @@ mod tests {
             println!(
                 "{label}: mean count {:.2} (min {} med {} max {}), in[1,20] {:.1}%, \
                  giants {:.1}%, empty {:.1}%, inner-giant violations {}, max mass {:.5} M☉, \
-                 mean spacing ratio {:.2}, mean giant a {:.2}, mean rocky a {:.2}, a_snow {:.2}",
+                 mean spacing ratio {:.2}, mean giant a {:.2}, mean rocky a {:.2}, a_snow {:.2}, \
+                 habitable {:.1}%, hz-non-giant-any {:.1}%",
                 total as f64 / n,
                 counts[0],
                 counts[counts.len() / 2],
@@ -1344,6 +1648,8 @@ mod tests {
                     -1.0
                 },
                 a_snow,
+                100.0 * habitable as f64 / n,
+                100.0 * hz_any as f64 / n,
             );
         }
     }

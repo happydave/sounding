@@ -83,8 +83,10 @@ use std::fmt;
 /// 1 = WI 946 baseline; 2 = WI 947 cascade (luminosity-dependent gas-capture
 /// coefficient `B·√L` in formation moved five of the six L ≠ 1 rows
 /// (`g_dwarf:s7:42` bit-stable); no emitter logic change, sol rows
-/// bit-identical).
-pub const EMIT_OUTPUT_VERSION: u32 = 2;
+/// bit-identical); 3 = WI 949 cascade (mass-scaled disc dust budget
+/// `A·min(M^1.5, 1)` in formation moved the M < 1 rows; no emitter logic
+/// change, sol and every M ≥ 1 row bit-identical by the capped-factor weld).
+pub const EMIT_OUTPUT_VERSION: u32 = 3;
 
 /// IAU 2012 astronomical unit, metres — exact by definition. The same value
 /// the `placed.rs` tests pin; the emitter owns the AU→m conversion (plan §A).

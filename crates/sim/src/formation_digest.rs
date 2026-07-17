@@ -37,8 +37,10 @@ use crate::formation::{FormationDiagnostics, FormationOutput, ProtoPlanet};
 /// the same commit. History: 1 = WI 945 baseline (Dole core + post-process
 /// + `formation/…` streams + this layout); 2 = WI 947 luminosity-dependent
 ///   gas-capture coefficient `B·√L` (bright-star inner giants closed; sol
-///   rows bit-identical by the L = 1 weld).
-pub const FORMATION_OUTPUT_VERSION: u32 = 2;
+///   rows bit-identical by the L = 1 weld); 3 = WI 949 mass-scaled disc dust
+///   budget `A·min(M^1.5, 1)` (the giant-frequency gradient restored; sol
+///   and every M ≥ 1 row bit-identical by the capped-factor weld).
+pub const FORMATION_OUTPUT_VERSION: u32 = 3;
 
 /// The stable digest of a formation output — a pure function of the
 /// canonical byte layout (module docs). Exhaustive destructuring (no `..`)
