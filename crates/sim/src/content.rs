@@ -113,6 +113,189 @@ const STRUCTURAL_FIELDS: [&str; 6] = ["id", "parent", "abstract", "class", "shap
 pub(crate) const MAX_AUTHORED_SEED: f64 = 9_007_199_254_740_992.0;
 
 // ---------------------------------------------------------------------------
+// The recipe field vocabulary (WI 948): the independent/derived partition,
+// named once per record kind so every consumer that enumerates these names
+// (the mode walls, the override vocabulary, `FixedBodyInputs` retention, the
+// `check` report tables, the system_emit U1 scan) welds to one source. A
+// name added here without extending a welded consumer fails a test naming
+// it (`vocabulary_tests` at the end of this file, plus the consumers' own).
+// ---------------------------------------------------------------------------
+
+/// The fixed-mode **independents** a `BodyRecipe` must author: the six the
+/// medium cascade (`body_derive::resolve_fixed_medium`) requires, plus
+/// `rotation_period` (consumed directly into `Rotation`, not by the
+/// cascade). Mode-relative: in sampled mode five of these are drawn (see
+/// [`BODY_SAMPLED_DRAWN`]) and `mu` / `ocean_density_gradient` are determined.
+pub const BODY_FIXED_INDEPENDENTS: [&str; 7] = [
+    "mu",
+    "radius",
+    "rotation_period",
+    "atmosphere_surface_pressure",
+    "ocean_surface_density",
+    "ocean_density_gradient",
+    "ocean_temperature",
+];
+
+/// The thermal/gas **derivation inputs** (WI 886) a fixed recipe may author
+/// instead of pinning the derived medium — required only where an unpinned
+/// derived field consumes them. In sampled mode all four are drawn.
+pub const BODY_DERIVATION_INPUTS: [&str; 4] = [
+    "nominal_insolation",
+    "bond_albedo",
+    "greenhouse_delta_t",
+    "mean_molar_mass",
+];
+
+/// The fixed-mode **derived** set — pin-or-derive (WI 886): an authored
+/// value holds exactly, an absent one is computed by its named relation.
+/// Mode-relative: `gravity` is derived here but *drawn* in sampled mode.
+pub const BODY_FIXED_DERIVED: [&str; 5] = [
+    "gravity",
+    "atmosphere_temperature",
+    "atmosphere_surface_density",
+    "atmosphere_scale_height",
+    "ocean_surface_pressure",
+];
+
+/// The sampled-mode **drawn** set, recipe vocabulary — the archetype *union*
+/// (Moon draws the first five, RockyPlanet eight, OceanWorld all ten:
+/// `bodygen::suppressible_fields`); these are the names `suppress` may veto.
+/// Named from the draw side, never copied — the draw-side list is welded to
+/// `bodygen::sample` by its own test.
+pub const BODY_SAMPLED_DRAWN: &[&str] = &bodygen::SUPPRESSIBLE_FIELDS;
+
+/// The sampled-mode **determined** set — never drawn, never authorable on a
+/// shaped record: `mu` (= g·r²), the four medium relations, and
+/// `ocean_density_gradient` (archetype-fixed / `gate_ocean`). Exactly the
+/// complement of [`BODY_SAMPLED_DRAWN`] within the sixteen fixed scalars
+/// (pinned by test).
+pub const BODY_SAMPLED_DERIVED: [&str; 6] = [
+    "mu",
+    "atmosphere_temperature",
+    "atmosphere_surface_density",
+    "atmosphere_scale_height",
+    "ocean_surface_pressure",
+    "ocean_density_gradient",
+];
+
+/// The band-bound suffixes: every drawn name `f` has bands `f_min` / `f_max`.
+pub const BAND_SUFFIXES: [&str; 2] = ["_min", "_max"];
+
+/// The `BodyRecipe` override-vocabulary names that are neither physical
+/// scalars nor bands: identity, seed, the classifier sugar, the layer
+/// stack, the suppress marks, tags.
+pub const BODY_NON_PHYSICAL_FIELDS: [&str; 6] = [
+    "name",
+    "surface_seed",
+    "surface_temperature_offset",
+    "surface_stack",
+    "suppress",
+    "tags",
+];
+
+/// The stellar **independents** (mass, age, metallicity) — named from the
+/// draw side (`bodygen::STAR_DRAWN_FIELDS`; draw order = report order).
+pub const STAR_INDEPENDENTS: &[&str] = &bodygen::STAR_DRAWN_FIELDS;
+
+/// The stellar **derived** set — pin-or-derive on fixed stars, never
+/// authorable on sampled ones.
+pub const STAR_DERIVED: [&str; 6] = [
+    "luminosity",
+    "effective_temperature",
+    "radius",
+    "main_sequence_lifetime",
+    "habitable_zone_inner",
+    "habitable_zone_outer",
+];
+
+/// The `Star` override-vocabulary names that are neither physical scalars
+/// nor bands.
+pub const STAR_NON_PHYSICAL_FIELDS: [&str; 3] = ["name", "seed", "tags"];
+
+/// The band-bound names of a drawn set: `f_min`, `f_max` per name, in
+/// drawn order.
+pub fn band_names(drawn: &[&str]) -> Vec<String> {
+    drawn
+        .iter()
+        .flat_map(|f| BAND_SUFFIXES.iter().map(move |s| format!("{f}{s}")))
+        .collect()
+}
+
+/// The body mode wall's fixed-mode scalars (WI 884), in the order an
+/// authoring error names them. Its *set* is pinned to
+/// `BODY_FIXED_INDEPENDENTS ∪ BODY_DERIVATION_INPUTS ∪ BODY_FIXED_DERIVED`
+/// by test (WI 948) — the order is the wall's own.
+const BODY_WALL_FIXED_SCALARS: [&str; 16] = [
+    "mu",
+    "radius",
+    "rotation_period",
+    "atmosphere_surface_density",
+    "atmosphere_surface_pressure",
+    "atmosphere_scale_height",
+    "ocean_surface_density",
+    "ocean_surface_pressure",
+    "ocean_density_gradient",
+    "gravity",
+    "atmosphere_temperature",
+    "ocean_temperature",
+    "nominal_insolation",
+    "bond_albedo",
+    "greenhouse_delta_t",
+    "mean_molar_mass",
+];
+
+/// The body mode wall's band bounds, in table order; set pinned to
+/// `band_names(BODY_SAMPLED_DRAWN)` by test.
+const BODY_WALL_BAND_FIELDS: [&str; 20] = [
+    "radius_min",
+    "radius_max",
+    "gravity_min",
+    "gravity_max",
+    "rotation_period_min",
+    "rotation_period_max",
+    "atmosphere_surface_pressure_min",
+    "atmosphere_surface_pressure_max",
+    "nominal_insolation_min",
+    "nominal_insolation_max",
+    "bond_albedo_min",
+    "bond_albedo_max",
+    "greenhouse_delta_t_min",
+    "greenhouse_delta_t_max",
+    "mean_molar_mass_min",
+    "mean_molar_mass_max",
+    "ocean_surface_density_min",
+    "ocean_surface_density_max",
+    "ocean_temperature_min",
+    "ocean_temperature_max",
+];
+
+/// The star mode wall's fixed-mode scalars (independents, then the derived
+/// pins), in the order an authoring error names them; set pinned to
+/// `STAR_INDEPENDENTS ∪ STAR_DERIVED` by test.
+const STAR_WALL_FIXED_SCALARS: [&str; 9] = [
+    "mass",
+    "age",
+    "metallicity",
+    "luminosity",
+    "effective_temperature",
+    "radius",
+    "main_sequence_lifetime",
+    "habitable_zone_inner",
+    "habitable_zone_outer",
+];
+
+/// The star mode wall's band bounds; set pinned to
+/// `band_names(STAR_INDEPENDENTS)` by test.
+const STAR_WALL_BAND_FIELDS: [&str; 6] = [
+    "mass_min",
+    "mass_max",
+    "age_min",
+    "age_max",
+    "metallicity_min",
+    "metallicity_max",
+];
+
+// ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
@@ -1846,6 +2029,22 @@ fn peek(rec: &RawRecord, field: &str) -> Option<Option<ProvValue>> {
     slot(&mut clone, field).map(|s| s.value())
 }
 
+/// Whether `field` is authored (present) on a raw record — the mode walls'
+/// presence probe (WI 948), by name through the same `slot` table the
+/// ladder uses. Takes the caller's one clone so a wall scan clones once.
+fn authored(rec: &mut RawRecord, field: &str) -> bool {
+    slot(rec, field).is_some_and(|s| s.value().is_some())
+}
+
+/// An authored numeric field's value, by name (`None` = absent, or not a
+/// numeric slot).
+fn authored_number(rec: &mut RawRecord, field: &str) -> Option<f64> {
+    match slot(rec, field) {
+        Some(Slot::Num(v)) => *v,
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The merge ladder (WI 548).
 // ---------------------------------------------------------------------------
@@ -2649,82 +2848,21 @@ fn validate(m: &RawRecord, merged: &HashMap<String, RawRecord>) -> Result<Record
             if b.shape.is_none() && !suppressed.is_empty() {
                 return Err(inapplicable("suppress"));
             }
-            let fixed_scalars = [
-                (b.mu.is_some(), "mu"),
-                (b.radius.is_some(), "radius"),
-                (b.rotation_period.is_some(), "rotation_period"),
-                (
-                    b.atmosphere_surface_density.is_some(),
-                    "atmosphere_surface_density",
-                ),
-                (
-                    b.atmosphere_surface_pressure.is_some(),
-                    "atmosphere_surface_pressure",
-                ),
-                (
-                    b.atmosphere_scale_height.is_some(),
-                    "atmosphere_scale_height",
-                ),
-                (b.ocean_surface_density.is_some(), "ocean_surface_density"),
-                (b.ocean_surface_pressure.is_some(), "ocean_surface_pressure"),
-                (b.ocean_density_gradient.is_some(), "ocean_density_gradient"),
-                (b.gravity.is_some(), "gravity"),
-                (b.atmosphere_temperature.is_some(), "atmosphere_temperature"),
-                (b.ocean_temperature.is_some(), "ocean_temperature"),
-                // The scalar derivation inputs (WI 886) are fixed-mode-only
-                // too: a shaped recipe authors the same independents as
-                // `_min`/`_max` BANDS (WI 889) and both modes feed the same
-                // `body_derive` relations.
-                (b.nominal_insolation.is_some(), "nominal_insolation"),
-                (b.bond_albedo.is_some(), "bond_albedo"),
-                (b.greenhouse_delta_t.is_some(), "greenhouse_delta_t"),
-                (b.mean_molar_mass.is_some(), "mean_molar_mass"),
-            ];
-            let band_fields = [
-                (b.radius_min.is_some(), "radius_min"),
-                (b.radius_max.is_some(), "radius_max"),
-                (b.gravity_min.is_some(), "gravity_min"),
-                (b.gravity_max.is_some(), "gravity_max"),
-                (b.rotation_period_min.is_some(), "rotation_period_min"),
-                (b.rotation_period_max.is_some(), "rotation_period_max"),
-                (
-                    b.atmosphere_surface_pressure_min.is_some(),
-                    "atmosphere_surface_pressure_min",
-                ),
-                (
-                    b.atmosphere_surface_pressure_max.is_some(),
-                    "atmosphere_surface_pressure_max",
-                ),
-                (b.nominal_insolation_min.is_some(), "nominal_insolation_min"),
-                (b.nominal_insolation_max.is_some(), "nominal_insolation_max"),
-                (b.bond_albedo_min.is_some(), "bond_albedo_min"),
-                (b.bond_albedo_max.is_some(), "bond_albedo_max"),
-                (b.greenhouse_delta_t_min.is_some(), "greenhouse_delta_t_min"),
-                (b.greenhouse_delta_t_max.is_some(), "greenhouse_delta_t_max"),
-                (b.mean_molar_mass_min.is_some(), "mean_molar_mass_min"),
-                (b.mean_molar_mass_max.is_some(), "mean_molar_mass_max"),
-                (
-                    b.ocean_surface_density_min.is_some(),
-                    "ocean_surface_density_min",
-                ),
-                (
-                    b.ocean_surface_density_max.is_some(),
-                    "ocean_surface_density_max",
-                ),
-                (b.ocean_temperature_min.is_some(), "ocean_temperature_min"),
-                (b.ocean_temperature_max.is_some(), "ocean_temperature_max"),
-            ];
-            let off_mode = if b.shape.is_some() {
-                &fixed_scalars[..]
+            // The wall's tables are the vocabulary-welded name arrays (WI 948);
+            // presence is read by name through the ladder's own `slot` table
+            // on one cloned record. A suppressed field's same-name scalar is
+            // the sanctioned explicit source (WI 880) — the mode wall admits
+            // exactly those names; every other off-mode field stays as loud
+            // as it was (WI 884).
+            let mut probe = m.clone();
+            let off_mode: &[&'static str] = if b.shape.is_some() {
+                &BODY_WALL_FIXED_SCALARS
             } else {
-                &band_fields[..]
+                &BODY_WALL_BAND_FIELDS
             };
-            // A suppressed field's same-name scalar is the sanctioned explicit
-            // source (WI 880) — the mode wall admits exactly those names; every
-            // other off-mode field stays as loud as it was (WI 884).
-            if let Some((_, field)) = off_mode
+            if let Some(&field) = off_mode
                 .iter()
-                .find(|(present, name)| *present && !suppressed.contains(name))
+                .find(|&&name| authored(&mut probe, name) && !suppressed.contains(name))
             {
                 return Err(inapplicable(field));
             }
@@ -3033,14 +3171,17 @@ fn validate(m: &RawRecord, merged: &HashMap<String, RawRecord>) -> Result<Record
                     // Retain the authored derivation inputs for reporting
                     // (WI 896) — the raw record is dropped after validation.
                     let mut report_inputs: BTreeMap<&'static str, f64> = BTreeMap::new();
+                    // The derivation inputs, by vocabulary (WI 948): a new
+                    // input is retained here without touching this site.
+                    for name in BODY_DERIVATION_INPUTS {
+                        if let Some(v) = authored_number(&mut probe, name) {
+                            report_inputs.insert(name, v);
+                        }
+                    }
+                    // Ocean intent (WI 896 report 3): gating zeroes the
+                    // body's trio last — even over pins — so the authored
+                    // values survive only here.
                     for (v, name) in [
-                        (b.nominal_insolation, "nominal_insolation"),
-                        (b.bond_albedo, "bond_albedo"),
-                        (b.greenhouse_delta_t, "greenhouse_delta_t"),
-                        (b.mean_molar_mass, "mean_molar_mass"),
-                        // Ocean intent (WI 896 report 3): gating zeroes the
-                        // body's trio last — even over pins — so the authored
-                        // values survive only here.
                         (b.ocean_surface_density, "ocean_surface_density"),
                         (b.ocean_surface_pressure, "ocean_surface_pressure"),
                     ] {
@@ -3170,35 +3311,21 @@ fn validate_star(s: &RawStar) -> Result<Record, ContentError> {
     };
     let req = |v: Option<f64>, field: &'static str| v.ok_or_else(|| missing(field));
 
-    let band_fields = [
-        (s.mass_min.is_some(), "mass_min"),
-        (s.mass_max.is_some(), "mass_max"),
-        (s.age_min.is_some(), "age_min"),
-        (s.age_max.is_some(), "age_max"),
-        (s.metallicity_min.is_some(), "metallicity_min"),
-        (s.metallicity_max.is_some(), "metallicity_max"),
-    ];
-    let fixed_scalars = [
-        (s.mass.is_some(), "mass"),
-        (s.age.is_some(), "age"),
-        (s.metallicity.is_some(), "metallicity"),
-        (s.luminosity.is_some(), "luminosity"),
-        (s.effective_temperature.is_some(), "effective_temperature"),
-        (s.radius.is_some(), "radius"),
-        (s.main_sequence_lifetime.is_some(), "main_sequence_lifetime"),
-        (s.habitable_zone_inner.is_some(), "habitable_zone_inner"),
-        (s.habitable_zone_outer.is_some(), "habitable_zone_outer"),
-    ];
-    let sampled = band_fields.iter().any(|(present, _)| *present);
+    // The wall's tables are the vocabulary-welded name arrays (WI 948);
+    // presence is read by name through the ladder's own `slot` table.
+    let mut probe = RawRecord::Star(s.clone());
+    let sampled = STAR_WALL_BAND_FIELDS
+        .iter()
+        .any(|&name| authored(&mut probe, name));
 
     // The mode wall (the WI 884 posture; no suppress-style admission — stars
     // have no `suppress`, design review C4).
-    let off_mode = if sampled {
-        &fixed_scalars[..]
+    let off_mode: &[&'static str] = if sampled {
+        &STAR_WALL_FIXED_SCALARS
     } else {
-        &band_fields[..]
+        &STAR_WALL_BAND_FIELDS
     };
-    if let Some((_, field)) = off_mode.iter().find(|(present, _)| *present) {
+    if let Some(&field) = off_mode.iter().find(|&&name| authored(&mut probe, name)) {
         return Err(inapplicable(field));
     }
     if !sampled && s.seed.is_some() {
@@ -6502,5 +6629,166 @@ mod tests {
         ])"#;
         let cat = Catalog::compose(&[&p], &[bal], &[]).unwrap();
         assert_eq!(resolved_star(&cat, "sol-test").star.mass, 2.0);
+    }
+}
+
+#[cfg(test)]
+mod vocabulary_tests {
+    //! WI 948: the vocabulary constants are the one source; every weld here
+    //! fails naming the name a consumer does not cover.
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn set<S: AsRef<str>>(names: &[S]) -> BTreeSet<String> {
+        names.iter().map(|s| s.as_ref().to_string()).collect()
+    }
+
+    fn assert_same(what: &str, actual: &BTreeSet<String>, expected: &BTreeSet<String>) {
+        let missing: Vec<_> = expected.difference(actual).cloned().collect();
+        let extra: Vec<_> = actual.difference(expected).cloned().collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "{what}: missing {missing:?}, extra {extra:?}"
+        );
+    }
+
+    /// The sixteen fixed-mode scalars: independents ∪ inputs ∪ derived.
+    fn body_fixed_scalars() -> BTreeSet<String> {
+        let mut all = set(&BODY_FIXED_INDEPENDENTS);
+        all.extend(set(&BODY_DERIVATION_INPUTS));
+        all.extend(set(&BODY_FIXED_DERIVED));
+        all
+    }
+
+    #[test]
+    fn body_partition_closes() {
+        // A.4: the three fixed sets are disjoint and total sixteen; the
+        // drawn set lies inside them; the sampled-derived set is exactly the
+        // complement of the drawn set within them.
+        let all = body_fixed_scalars();
+        assert_eq!(
+            all.len(),
+            BODY_FIXED_INDEPENDENTS.len() + BODY_DERIVATION_INPUTS.len() + BODY_FIXED_DERIVED.len(),
+            "a name appears in more than one fixed-mode set"
+        );
+        let drawn = set(BODY_SAMPLED_DRAWN);
+        let stray: Vec<_> = drawn.difference(&all).cloned().collect();
+        assert!(
+            stray.is_empty(),
+            "drawn names outside the fixed scalars: {stray:?}"
+        );
+        // The complement check runs before the count so a stray addition is
+        // named, not just counted.
+        let complement: BTreeSet<String> = all.difference(&drawn).cloned().collect();
+        assert_same(
+            "BODY_SAMPLED_DERIVED",
+            &set(&BODY_SAMPLED_DERIVED),
+            &complement,
+        );
+        assert_eq!(all.len(), 16);
+        let shared: Vec<_> = set(STAR_INDEPENDENTS)
+            .intersection(&set(&STAR_DERIVED))
+            .cloned()
+            .collect();
+        assert!(
+            shared.is_empty(),
+            "star names both independent and derived: {shared:?}"
+        );
+    }
+
+    #[test]
+    fn body_mode_wall_is_welded() {
+        // B.3: the wall's ordered arrays cover exactly the vocabulary.
+        assert_same(
+            "BODY_WALL_FIXED_SCALARS",
+            &set(&BODY_WALL_FIXED_SCALARS),
+            &body_fixed_scalars(),
+        );
+        assert_same(
+            "BODY_WALL_BAND_FIELDS",
+            &set(&BODY_WALL_BAND_FIELDS),
+            &set(&band_names(BODY_SAMPLED_DRAWN)),
+        );
+    }
+
+    #[test]
+    fn star_mode_wall_is_welded() {
+        let mut fixed = set(STAR_INDEPENDENTS);
+        fixed.extend(set(&STAR_DERIVED));
+        assert_same(
+            "STAR_WALL_FIXED_SCALARS",
+            &set(&STAR_WALL_FIXED_SCALARS),
+            &fixed,
+        );
+        assert_same(
+            "STAR_WALL_BAND_FIELDS",
+            &set(&STAR_WALL_BAND_FIELDS),
+            &set(&band_names(STAR_INDEPENDENTS)),
+        );
+    }
+
+    #[test]
+    fn override_vocabulary_is_welded() {
+        // B.4: `field_names` is the union of the named sets, nothing implicit,
+        // and every name resolves to a real slot on a raw record of its kind.
+        let mut body = body_fixed_scalars();
+        body.extend(set(&band_names(BODY_SAMPLED_DRAWN)));
+        body.extend(set(&BODY_NON_PHYSICAL_FIELDS));
+        assert_same(
+            "field_names(BodyRecipe)",
+            &set(field_names(RecordKind::BodyRecipe)),
+            &body,
+        );
+        let mut star = set(STAR_INDEPENDENTS);
+        star.extend(set(&STAR_DERIVED));
+        star.extend(set(&band_names(STAR_INDEPENDENTS)));
+        star.extend(set(&STAR_NON_PHYSICAL_FIELDS));
+        assert_same(
+            "field_names(Star)",
+            &set(field_names(RecordKind::Star)),
+            &star,
+        );
+
+        let raw_body: RawBodyRecipe = ron::from_str(r#"( id: "b" )"#).unwrap();
+        let raw_body = RawRecord::BodyRecipe(Box::new(raw_body));
+        for &name in field_names(RecordKind::BodyRecipe) {
+            assert!(
+                peek(&raw_body, name).is_some(),
+                "BodyRecipe field `{name}` has no slot"
+            );
+        }
+        let raw_star: RawStar = ron::from_str(r#"( id: "s" )"#).unwrap();
+        let raw_star = RawRecord::Star(raw_star);
+        for &name in field_names(RecordKind::Star) {
+            assert!(
+                peek(&raw_star, name).is_some(),
+                "Star field `{name}` has no slot"
+            );
+        }
+    }
+
+    #[test]
+    fn derivation_inputs_are_retained_by_vocabulary() {
+        // B.5: a fixed recipe authoring every derivation input retains each
+        // one under its vocabulary name for `check`.
+        let p = format!(
+            "#![enable(implicit_some)]\n(format: 2, id: \"test\", version: \"1\", records: [{}])",
+            r#"BodyRecipe(( id: "b1", name: "B1", mu: 3.986e14, radius: 6360000.0,
+                rotation_period: 86164.0905, atmosphere_surface_pressure: 101325.0,
+                ocean_surface_density: 1025.0, ocean_density_gradient: 0.0,
+                ocean_temperature: 290.0, nominal_insolation: 1361.0, bond_albedo: 0.3,
+                greenhouse_delta_t: 33.0, mean_molar_mass: 0.029, surface_seed: 0 )),"#
+        );
+        let cat = Catalog::merge(&[&p], &[]).unwrap();
+        let Record::BodyRecipe(r) = &cat.get("b1").unwrap().record else {
+            panic!("b1 is a body recipe");
+        };
+        for name in BODY_DERIVATION_INPUTS {
+            assert!(
+                r.derivation_inputs.contains_key(name),
+                "derivation input `{name}` not retained: {:?}",
+                r.derivation_inputs
+            );
+        }
     }
 }

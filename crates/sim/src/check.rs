@@ -28,7 +28,7 @@
 use crate::body_derive;
 use crate::body_digest::{digest_hex, BODY_OUTPUT_VERSION};
 use crate::bodygen;
-use crate::content::{BodyRecipeRecord, Catalog, Entry, Record, SourceRef, StarRecord};
+use crate::content::{self, BodyRecipeRecord, Catalog, Entry, Record, SourceRef, StarRecord};
 use crate::placed;
 use crate::star_derive;
 use crate::world_save::{ContentIdentity, PackIdentity, SavedBodyRecord};
@@ -72,16 +72,6 @@ impl fmt::Display for CheckError {
 }
 
 impl std::error::Error for CheckError {}
-
-/// The derived-medium fields the fixed arm treats as pin-or-derive (WI 886);
-/// presence in `field_provenance` on a fixed record means pinned.
-const PINNABLE: [&str; 5] = [
-    "gravity",
-    "atmosphere_temperature",
-    "atmosphere_surface_density",
-    "atmosphere_scale_height",
-    "ocean_surface_pressure",
-];
 
 /// Relative tolerance below which a pin is considered to *match* its
 /// relation — silences representation noise only; any real authored pin
@@ -187,7 +177,7 @@ pub fn check_report(
             ("ocean_temperature", m.ocean_temperature),
         ];
         for (name, value) in medium_fields {
-            let pin = r.shape.is_none() && PINNABLE.contains(&name);
+            let pin = r.shape.is_none() && content::BODY_FIXED_DERIVED.contains(&name);
             match (pin, entry.field_provenance.get(name)) {
                 (true, Some(fp)) => out.push_str(&format!(
                     "    {name} = {value}  (pinned ← {})\n",
@@ -906,6 +896,45 @@ mod tests {
     fn report(pack_text: &str) -> CheckOutput {
         let catalog = Catalog::merge(&[pack_text], &[]).unwrap();
         check_report(&catalog, None, None).unwrap()
+    }
+
+    // --- WI 948: the report tables are welded to the vocabulary ---
+
+    /// The report text of one `== {header}…` section (up to the next one).
+    fn section<'a>(text: &'a str, header: &str) -> &'a str {
+        let start = text
+            .find(header)
+            .unwrap_or_else(|| panic!("no section {header:?} in:\n{text}"));
+        let rest = &text[start + header.len()..];
+        let end = rest.find("\n== ").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn fixed_body_report_lists_every_derived_name() {
+        let out = check_report(content::embedded_catalog(), None, None).unwrap();
+        let medium = section(&out.text, "== earthlike —");
+        for name in content::BODY_FIXED_DERIVED {
+            assert!(
+                medium.contains(&format!("    {name} = ")),
+                "fixed report's medium table lacks `{name}`:\n{medium}"
+            );
+        }
+    }
+
+    #[test]
+    fn star_report_lists_every_vocabulary_name() {
+        let out = check_report(content::embedded_catalog(), None, None).unwrap();
+        let sol = section(&out.text, "== sol — star (fixed)");
+        for name in content::STAR_INDEPENDENTS
+            .iter()
+            .chain(content::STAR_DERIVED.iter())
+        {
+            assert!(
+                sol.contains(&format!("    {name} = ")),
+                "star report lacks `{name}`:\n{sol}"
+            );
+        }
     }
 
     // --- WI 946: the system section (`check --system`) ---

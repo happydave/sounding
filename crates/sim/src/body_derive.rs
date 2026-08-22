@@ -103,6 +103,7 @@ pub(crate) fn gate_ocean(
 /// consumes them), the last five the derived-field **pins** (an authored
 /// value holds exactly — under placement too, the WI 886 pin semantics).
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct FixedBodyInputs {
     pub mu: Option<f64>,
     pub radius: Option<f64>,
@@ -119,6 +120,36 @@ pub(crate) struct FixedBodyInputs {
     pub pin_atmosphere_surface_density: Option<f64>,
     pub pin_atmosphere_scale_height: Option<f64>,
     pub pin_ocean_surface_pressure: Option<f64>,
+}
+
+/// The vocabulary weld probe (WI 948): test-only name-keyed access so the
+/// weld test can ask "does every fixed-mode vocabulary name have a slot?".
+#[cfg(test)]
+impl FixedBodyInputs {
+    /// The retained slot for a recipe-vocabulary name: independents and
+    /// derivation inputs under their own name, derived names under their
+    /// pin. `None` = the cascade has no slot for that name — the weld test
+    /// turns that into a failure naming the gap.
+    fn by_name(&self, name: &str) -> Option<Option<f64>> {
+        Some(match name {
+            "mu" => self.mu,
+            "radius" => self.radius,
+            "atmosphere_surface_pressure" => self.atmosphere_surface_pressure,
+            "ocean_surface_density" => self.ocean_surface_density,
+            "ocean_density_gradient" => self.ocean_density_gradient,
+            "ocean_temperature" => self.ocean_temperature,
+            "nominal_insolation" => self.nominal_insolation,
+            "bond_albedo" => self.bond_albedo,
+            "greenhouse_delta_t" => self.greenhouse_delta_t,
+            "mean_molar_mass" => self.mean_molar_mass,
+            "gravity" => self.pin_gravity,
+            "atmosphere_temperature" => self.pin_atmosphere_temperature,
+            "atmosphere_surface_density" => self.pin_atmosphere_surface_density,
+            "atmosphere_scale_height" => self.pin_atmosphere_scale_height,
+            "ocean_surface_pressure" => self.pin_ocean_surface_pressure,
+            _ => return None,
+        })
+    }
 }
 
 /// Why [`resolve_fixed_medium`] refused: a required input is absent, or an
@@ -258,6 +289,31 @@ mod tests {
 
     fn close(x: f64, y: f64, tol: f64) {
         assert!((x - y).abs() <= tol, "{x} !~ {y} (tol {tol})");
+    }
+
+    #[test]
+    fn fixed_inputs_retain_every_cascade_vocabulary_name() {
+        // WI 948 weld (the WI 944 gap's guard): every fixed-mode vocabulary
+        // name the cascade can read has a retained slot. The one exclusion is
+        // `rotation_period` — a fixed independent the fixed arm consumes
+        // directly into `Rotation`; the medium cascade never reads it.
+        use crate::content::{BODY_DERIVATION_INPUTS, BODY_FIXED_DERIVED, BODY_FIXED_INDEPENDENTS};
+        let inputs = FixedBodyInputs::default();
+        for name in BODY_FIXED_INDEPENDENTS
+            .iter()
+            .chain(BODY_DERIVATION_INPUTS.iter())
+            .chain(BODY_FIXED_DERIVED.iter())
+        {
+            if *name == "rotation_period" {
+                continue;
+            }
+            assert!(
+                inputs.by_name(name).is_some(),
+                "vocabulary name `{name}` has no FixedBodyInputs slot"
+            );
+        }
+        assert!(inputs.by_name("rotation_period").is_none());
+        assert!(inputs.by_name("phantom").is_none());
     }
 
     #[test]

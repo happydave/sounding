@@ -1116,31 +1116,28 @@ mod tests {
     }
 
     /// G.4 — U1: no emitted field is a mode-relative derived name. Sampled
-    /// children never author the four derived-medium names or `mu`; fixed
-    /// children (seat, giants) never author them or `gravity`. Scanned over
-    /// the full 8-seed sol matrix (giant-, icy-, and stripped-bearing).
+    /// children never author `content::BODY_SAMPLED_DERIVED` (the medium
+    /// relations, `mu`, `ocean_density_gradient`); fixed children (seat,
+    /// giants) never author `content::BODY_FIXED_DERIVED` (the relations +
+    /// `gravity`). Welded to the vocabulary constants (WI 948), not a local
+    /// list. Scanned over the full 8-seed sol matrix (giant-, icy-, and
+    /// stripped-bearing).
     #[test]
     fn u1_no_emitted_field_is_a_derived_name() {
-        const DERIVED: [&str; 4] = [
-            "atmosphere_temperature",
-            "atmosphere_surface_density",
-            "atmosphere_scale_height",
-            "ocean_surface_pressure",
-        ];
         for seed in SEEDS {
             let gen = generate_system(&embedded(), "sol", seed, None, None).unwrap();
             for block in gen.pack.split("BodyRecipe((").skip(1) {
-                for name in DERIVED {
+                let sampled = block.contains("parent: \"rocky\"");
+                let (mode, derived): (&str, &[&str]) = if sampled {
+                    ("sampled", &content::BODY_SAMPLED_DERIVED)
+                } else {
+                    ("fixed", &content::BODY_FIXED_DERIVED)
+                };
+                for &name in derived {
                     assert!(
                         !block.contains(&format!("\n        {name}:")),
-                        "derived `{name}` authored:\n{block}"
+                        "derived `{name}` authored on a {mode} record:\n{block}"
                     );
-                }
-                let sampled = block.contains("parent: \"rocky\"");
-                if sampled {
-                    assert!(!block.contains("\n        mu:"), "{block}");
-                } else {
-                    assert!(!block.contains("\n        gravity:"), "{block}");
                 }
             }
         }

@@ -210,7 +210,7 @@ pub(crate) fn suppressible_fields(archetype: Archetype) -> &'static [&'static st
 /// Every suppressible (generator-drawn) field name, recipe vocabulary.
 /// Ordered so each archetype's set is a prefix: the Moon five, then the
 /// atmosphere trio (Rocky), then the ocean pair (OceanWorld).
-pub(crate) const SUPPRESSIBLE_FIELDS: [&str; 10] = [
+pub const SUPPRESSIBLE_FIELDS: [&str; 10] = [
     "radius",
     "gravity",
     "rotation_period",
@@ -281,7 +281,7 @@ pub fn parse_generated_id(id: &str) -> Option<(Archetype, u64)> {
 
 /// The stellar drawn independents, in draw-vocabulary order (also the check
 /// report's render order).
-pub(crate) const STAR_DRAWN_FIELDS: [&str; 3] = ["mass", "age", "metallicity"];
+pub const STAR_DRAWN_FIELDS: [&str; 3] = ["mass", "age", "metallicity"];
 
 /// The full stream tag of one stellar drawn field: `"star/<field>"`.
 pub(crate) fn star_stream_tag(field: &str) -> String {
