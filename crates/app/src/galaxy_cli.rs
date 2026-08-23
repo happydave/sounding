@@ -16,8 +16,10 @@
 //! Exit codes: 0 success, 1 typed failure / IO, 2 usage.
 
 use sounding_sim::galaxy::{
-    sample_sector, star_at, star_pack_text, DVec3, SectorId, StarAddress, HOME,
+    merge_report, sample_sector, star_at, star_pack_text, DVec3, SectorId, StarAddress, StarKind,
+    HOME,
 };
+use sounding_sim::galaxy_hyg::{catalog_star, catalog_star_pack_text};
 use sounding_sim::galaxy_sky::{absolute_v_magnitude, atlas_pgm, sky_catalog, system_absolute_v};
 use sounding_sim::system_emit::AU_M;
 use std::path::PathBuf;
@@ -163,15 +165,39 @@ pub fn run(args: &[String]) -> i32 {
             };
             let pop = sample_sector(sector);
             let (min, side) = sector.bounds();
+            let report = merge_report(sector);
             println!(
-                "sector {sector}: {} systems; bounds min ({:.1}, {:.1}, {:.1}) pc, side {side} pc",
+                "sector {sector}: {} procedural systems + {} catalog stars; bounds min ({:.1}, {:.1}, {:.1}) pc, side {side} pc",
                 pop.stars.len(),
+                pop.catalog.len(),
                 min.x,
                 min.y,
                 min.z
             );
             for class in sounding_sim::galaxy::StarClass::ALL {
-                println!("  {:<8} {}", class.slug(), pop.class(class).count());
+                println!(
+                    "  {:<8} {}  (HYG merge: {} displaced by real stars, {} outshone)",
+                    class.slug(),
+                    pop.class(class).count(),
+                    report.displaced[class as usize],
+                    report.outshone[class as usize]
+                );
+            }
+            for c in &pop.catalog {
+                println!(
+                    "{:<30} {:<24} M_V {:>6.2}  V(HOME) {:>6.2}  T {:>6.0} K  {:<12} census {:<8} {}  pos ({:.2}, {:.2}, {:.2})",
+                    c.address.to_string(),
+                    c.label(),
+                    c.absolute_v,
+                    c.apparent_v_home(),
+                    c.temperature,
+                    c.spectral_type.as_deref().unwrap_or("-"),
+                    c.census_class.map(|k| k.slug()).unwrap_or("none"),
+                    if c.recipe_eligible() { "recipe" } else { "sky-only" },
+                    c.position.x,
+                    c.position.y,
+                    c.position.z
+                );
             }
             for s in &pop.stars {
                 println!(
@@ -220,9 +246,17 @@ pub fn run(args: &[String]) -> i32 {
                 obs.z,
                 cat.len()
             );
+            let real = cat
+                .iter()
+                .filter(|e| e.address.kind == StarKind::Catalog)
+                .count();
+            println!("  {real} real (HYG) + {} procedural", cat.len() - real);
             for e in cat.iter().take(top) {
+                let name = catalog_star(e.address)
+                    .map(|c| c.label())
+                    .unwrap_or_default();
                 println!(
-                    "  V {:>6.2}  T {:>6.0} K  dir ({:+.4}, {:+.4}, {:+.4})  {}",
+                    "  V {:>6.2}  T {:>6.0} K  dir ({:+.4}, {:+.4}, {:+.4})  {}  {name}",
                     e.magnitude,
                     e.effective_temperature,
                     e.direction.x,
@@ -257,6 +291,9 @@ pub fn run(args: &[String]) -> i32 {
                     return 1;
                 }
             };
+            if addr.kind == StarKind::Catalog {
+                return catalog_star_verb(addr, out);
+            }
             let star = match star_at(addr) {
                 Ok(s) => s,
                 Err(e) => {
@@ -292,6 +329,73 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
             0
+        }
+    }
+}
+
+/// `galaxy star` on a catalog address (WI 1137 plan G.1): print the
+/// record; with `--out`, the main-sequence recipe pack or exit 1 with the
+/// eligibility reason.
+fn catalog_star_verb(addr: StarAddress, out: Option<PathBuf>) -> i32 {
+    let c = match catalog_star(addr) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    println!(
+        "{} — {} (HYG {}{}){}",
+        c.address,
+        c.label(),
+        c.id(),
+        c.hip.map(|h| format!(", HIP {h}")).unwrap_or_default(),
+        c.constellation
+            .as_deref()
+            .map(|k| format!(", {k}"))
+            .unwrap_or_default()
+    );
+    println!(
+        "  M_V {:.3}  V(HOME) {:.3}  T {:.0} K ({})  B−V {}  spectral {}  distance {}  census {}",
+        c.absolute_v,
+        c.apparent_v_home(),
+        c.temperature,
+        c.temperature_source.label(),
+        c.colour_index.map(|v| format!("{v}")).unwrap_or("-".into()),
+        c.spectral_type.as_deref().unwrap_or("-"),
+        c.distance.label(),
+        c.census_class.map(|k| k.slug()).unwrap_or("none")
+    );
+    println!(
+        "  position ({:.4}, {:.4}, {:.4}) pc, {:.4} pc from HOME",
+        c.position.x,
+        c.position.y,
+        c.position.z,
+        (c.position - HOME).length()
+    );
+    match catalog_star_pack_text(c) {
+        Ok(text) => match out {
+            Some(path) => {
+                if let Err(e) = std::fs::write(&path, &text) {
+                    eprintln!("cannot write {}: {e}", path.display());
+                    return 1;
+                }
+                eprintln!("wrote recipe pack `{}` to {}", c.address, path.display());
+                0
+            }
+            None => {
+                print!("{text}");
+                0
+            }
+        },
+        Err(e) => {
+            if out.is_some() {
+                eprintln!("{e}");
+                1
+            } else {
+                println!("  sky-only: {e}");
+                0
+            }
         }
     }
 }
@@ -374,5 +478,15 @@ mod tests {
         assert_eq!(run(&args(&["nope"])), 2);
         assert_eq!(run(&args(&["star", "g:bad"])), 1);
         assert_eq!(run(&args(&["sector", "zzz"])), 1);
+        // A catalog address: Sirius prints (sky-only recipe refusal is not an
+        // error without --out); an unknown HYG id is.
+        let sirius = sounding_sim::galaxy_hyg::embedded_hyg_pack()
+            .get(32263)
+            .unwrap()
+            .address
+            .to_string();
+        assert_eq!(run(&args(&["star", &sirius])), 0);
+        let unknown = format!("g:{}/hyg/4000000000", &sirius[2..14]);
+        assert_eq!(run(&args(&["star", &unknown])), 1);
     }
 }

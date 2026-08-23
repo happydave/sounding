@@ -60,6 +60,7 @@ mod generate_system_cli;
 mod ground;
 mod harbor_scene;
 mod harness_fixture;
+mod hyg_pack_cli;
 mod input_inject;
 mod land_scene;
 mod materials_scene;
@@ -191,6 +192,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("galaxy") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(galaxy_cli::run(&args));
+    }
+    // `sounding hyg-pack` (WI 1137): the build-time HYG catalog converter —
+    // CSV in, the committed real-star pack out; same pre-Bevy dispatch.
+    if std::env::args().nth(1).as_deref() == Some("hyg-pack") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(hyg_pack_cli::run(&args));
     }
     // Toys 1–3 keep running headless: the on-rails orbit and the runtime bus stay
     // live so the companion still works, whichever scene is shown. All SI (WI 527):

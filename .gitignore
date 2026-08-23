@@ -10,3 +10,6 @@
 /*.png
 # python
 dev/mcp/__pycache__
+
+# Scratch inputs (WI 1137): the HYG catalog CSV lives here, never committed
+/tmp/

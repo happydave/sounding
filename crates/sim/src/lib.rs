@@ -41,6 +41,7 @@ mod formation_math;
 pub mod frame;
 pub mod galaxy;
 pub mod galaxy_digest;
+pub mod galaxy_hyg;
 pub mod galaxy_sky;
 pub mod handoff;
 pub mod launch;

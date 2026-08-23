@@ -10,18 +10,24 @@
 
 use crate::body_digest::Fnv;
 use crate::galaxy::{Companion, SectorPopulation, SectorStar, GALAXY_OUTPUT_VERSION};
+use crate::galaxy_hyg::CatalogStar;
 use crate::orbit::Orbit;
 use crate::star_digest::digest_star;
 
 /// Exhaustive digest of a sector population (plan E.1): the output version,
 /// the sector, every star (address, position bits, the shared stellar
 /// digest, system seed) and every companion (address, stellar digest, the
-/// seven orbit elements), in population order — one `Fnv`, the crate's
+/// seven orbit elements), in population order, then — since WI 1137 — every
+/// catalog star of the leaf (every record field) — one `Fnv`, the crate's
 /// byte conventions. The destructuring is exhaustive on purpose (the
 /// `body_digest` idiom): a new field on any of these records is a compile
 /// error here, so the layout is always a conscious decision.
 pub fn digest_population(p: &SectorPopulation) -> u64 {
-    let SectorPopulation { sector, stars } = p;
+    let SectorPopulation {
+        sector,
+        stars,
+        catalog,
+    } = p;
     let mut h = Fnv::new();
     h.u64(GALAXY_OUTPUT_VERSION as u64);
     h.u64(sector.bits());
@@ -69,6 +75,37 @@ pub fn digest_population(p: &SectorPopulation) -> u64 {
                 h.f64(*sense);
             }
         }
+    }
+    h.u64(catalog.len() as u64);
+    for c in catalog {
+        let CatalogStar {
+            address,
+            hip,
+            name,
+            constellation,
+            position,
+            absolute_v,
+            temperature,
+            temperature_source,
+            colour_index,
+            spectral_type,
+            distance,
+            census_class,
+        } = c;
+        h.str(&address.to_string());
+        h.u64(hip.map(u64::from).unwrap_or(u64::MAX));
+        h.str(name.as_deref().unwrap_or(""));
+        h.str(constellation.as_deref().unwrap_or(""));
+        h.f64(position.x);
+        h.f64(position.y);
+        h.f64(position.z);
+        h.f64(*absolute_v);
+        h.f64(*temperature);
+        h.str(temperature_source.label());
+        h.f64(colour_index.unwrap_or(f64::NAN));
+        h.str(spectral_type.as_deref().unwrap_or(""));
+        h.str(distance.label());
+        h.str(census_class.map(|c| c.slug()).unwrap_or("none"));
     }
     h.finish()
 }
@@ -242,14 +279,24 @@ mod tests {
         let mut mv = vec![0u64; MV_EDGES.len() + 1];
         let mut feh = vec![0u64; FEH_EDGES.len() + 1];
         let mut age = vec![0u64; AGE_EDGES.len() + 1];
+        // WI 1137: the procedural rows are the merged survivors; the catalog
+        // rows count the corpus's real stars by census class (+ none) and
+        // by absolute V.
+        let mut catalog_class = vec![0u64; 6];
+        let mut catalog_mv = vec![0u64; MV_EDGES.len() + 1];
         for id in corpus() {
-            for s in sample_sector(id).stars {
-                let c = s.address.class as usize;
+            let pop = sample_sector(id);
+            for s in pop.stars {
+                let c = s.class() as usize;
                 class[c] += 1;
                 multiplicity[c][s.companion.is_some() as usize] += 1;
                 mv[bin_by_edges(absolute_v_magnitude(&s.star), &MV_EDGES)] += 1;
                 feh[bin_by_edges(s.star.metallicity, &FEH_EDGES)] += 1;
                 age[bin_by_edges(s.star.age, &AGE_EDGES)] += 1;
+            }
+            for c in pop.catalog {
+                catalog_class[c.census_class.map(|k| k as usize).unwrap_or(5)] += 1;
+                catalog_mv[bin_by_edges(c.absolute_v, &MV_EDGES)] += 1;
             }
         }
         let mut rows = vec![("hist class:".to_string(), class)];
@@ -262,6 +309,8 @@ mod tests {
         rows.push(("hist mv:".to_string(), mv));
         rows.push(("hist feh:".to_string(), feh));
         rows.push(("hist age:".to_string(), age));
+        rows.push(("hist catalog class:".to_string(), catalog_class));
+        rows.push(("hist catalog mv:".to_string(), catalog_mv));
         rows
     }
 
@@ -423,6 +472,7 @@ mod tests {
             ("galaxy.rs", include_str!("galaxy.rs")),
             ("galaxy_sky.rs", include_str!("galaxy_sky.rs")),
             ("galaxy_digest.rs", include_str!("galaxy_digest.rs")),
+            ("galaxy_hyg.rs", include_str!("galaxy_hyg.rs")),
         ] {
             // `galaxy.rs` exposes its test helpers as `pub(crate) mod tests`;
             // both spellings split, and a file with neither scans whole.
@@ -518,6 +568,110 @@ mod tests {
         );
     }
 
+    /// WI 1137 plan E.2: the seven pinned real main-sequence stars emit a
+    /// recipe whose pins resolve exactly, form a system, and check with no
+    /// errors; the pinned refusals refuse with their reasons.
+    #[test]
+    fn real_main_sequence_stars_form_systems_check_clean() {
+        use crate::galaxy_hyg::{
+            catalog_recipe, catalog_star_pack_text, embedded_hyg_pack, HygError,
+        };
+        let pack = embedded_hyg_pack();
+        let mut total_warnings = 0usize;
+        // α Cen A, α Cen B, Proxima, Barnard's, τ Ceti, ε Eridani, 61 Cyg A.
+        for id in [71456u32, 71453, 70666, 87665, 8087, 16496, 103879] {
+            let s = pack
+                .get(id)
+                .unwrap_or_else(|| panic!("HYG {id} in the pack"));
+            assert!(s.recipe_eligible(), "HYG {id} ({}) not eligible", s.label());
+            let recipe = catalog_recipe(s).unwrap();
+            let text = catalog_star_pack_text(s).unwrap();
+            let rid = s.address.to_string();
+            let cat = Catalog::compose(&[content::embedded_pack_source(), &text], &[], &[])
+                .unwrap_or_else(|e| panic!("{rid}: {e}"));
+            let resolved = match &cat
+                .get(&rid)
+                .unwrap_or_else(|| panic!("{rid} missing"))
+                .record
+            {
+                Record::Star(r) => r.star.clone(),
+                other => panic!("{rid} is not a star: {other:?}"),
+            };
+            assert_eq!(resolved.luminosity, recipe.luminosity, "{rid}");
+            assert_eq!(
+                resolved.effective_temperature, recipe.effective_temperature,
+                "{rid}"
+            );
+            assert_eq!(resolved.radius, recipe.radius, "{rid}");
+            assert_eq!(resolved.mass, recipe.mass, "{rid}");
+            let gen = generate_system(
+                &[content::embedded_pack_source(), &text],
+                &rid,
+                u64::from(id),
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{rid}: generate_system: {e}"));
+            let full = Catalog::compose(
+                &[content::embedded_pack_source(), &text, &gen.pack],
+                &[],
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("{rid}: compose generated: {e}"));
+            let report = check_report(&full, None, None).unwrap_or_else(|e| panic!("{rid}: {e}"));
+            // (`check_report` returns Err on any error — reaching here is
+            // "no errors".)
+            total_warnings += report.warnings;
+            println!(
+                "E.2: {} ({rid}) → {} planet(s), mass {:.3} L {:.3} T {:.0} R {:.3}, check warnings {}",
+                s.label(),
+                gen.planet_count,
+                recipe.mass,
+                recipe.luminosity,
+                recipe.effective_temperature,
+                recipe.radius,
+                report.warnings
+            );
+        }
+        println!("E.2: seven real systems generated; check warnings total {total_warnings}");
+        // Refusals: Betelgeuse (M2Ib), Vega (above the A band), a white dwarf.
+        for (id, word) in [(27919u32, "evolved"), (90979, "archetype bands")] {
+            match catalog_star_pack_text(pack.get(id).unwrap()) {
+                Err(HygError::NotEligible { reason, .. }) => {
+                    assert!(reason.contains(word), "{reason}")
+                }
+                other => panic!("HYG {id}: expected NotEligible, got {other:?}"),
+            }
+        }
+        // The white-dwarf refusal (plan E.2): the pack's first `D…` row in id
+        // order — HYG 3820 (`DG`) in the shipped pack — found by the rule
+        // rather than by a literal id, so a catalog version bump cannot
+        // silently drop the case. The id is printed for the log.
+        let wd = pack
+            .stars
+            .iter()
+            .find(|s| {
+                s.spectral_type.as_deref().is_some_and(|t| {
+                    t.starts_with('D')
+                        && t.chars()
+                            .nth(1)
+                            .is_none_or(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                })
+            })
+            .expect("a white dwarf in the pack");
+        println!(
+            "E.2: white dwarf HYG {} {:?} refused",
+            wd.id(),
+            wd.spectral_type
+        );
+        match catalog_star_pack_text(wd) {
+            Err(HygError::NotEligible { reason, .. }) => {
+                assert!(reason.contains("white dwarf"), "{reason}")
+            }
+            other => panic!("expected NotEligible, got {other:?}"),
+        }
+    }
+
     // -----------------------------------------------------------------
     // Report-only probes (plan D.4 perf, E.3 RGH02 comparison).
     // -----------------------------------------------------------------
@@ -574,6 +728,14 @@ mod tests {
     #[ignore = "report-only: measured performance + LRU bound (plan D.4)"]
     fn report_performance() {
         use std::time::Instant;
+        let t = Instant::now();
+        let pack = crate::galaxy_hyg::embedded_hyg_pack();
+        println!(
+            "embedded HYG pack first use (parse + validate + index): {} records in {:.1} ms; source {} bytes",
+            pack.len(),
+            t.elapsed().as_secs_f64() * 1e3,
+            crate::galaxy_hyg::hyg_pack_source().len()
+        );
         let home = leaf_at(HOME);
         let centre = leaf_at(DVec3::new(4.0, 4.0, 4.0));
         for (name, id) in [("HOME leaf", home), ("galactic-centre leaf", centre)] {
@@ -587,6 +749,15 @@ mod tests {
                     .map(|s| {
                         s.star.name.len()
                             + s.companion.as_ref().map(|c| c.star.name.len()).unwrap_or(0)
+                    })
+                    .sum::<usize>()
+                + p.catalog.len() * std::mem::size_of::<crate::galaxy_hyg::CatalogStar>()
+                + p.catalog
+                    .iter()
+                    .map(|c| {
+                        c.name.as_ref().map_or(0, String::len)
+                            + c.constellation.as_ref().map_or(0, String::len)
+                            + c.spectral_type.as_ref().map_or(0, String::len)
                     })
                     .sum::<usize>();
             println!(
@@ -613,11 +784,15 @@ mod tests {
                 g.cached()
             );
             let mut by_class = [0usize; 5];
+            let mut catalog = 0usize;
             for e in &cat {
-                by_class[e.address.class as usize] += 1;
+                match e.address.kind.class() {
+                    Some(c) => by_class[c as usize] += 1,
+                    None => catalog += 1,
+                }
             }
             println!(
-                "  by class M/K/G/F/A: {by_class:?}; brightest {:.2}",
+                "  by class M/K/G/F/A: {by_class:?}; catalog (HYG) {catalog}; brightest {:.2}",
                 cat.first().map(|e| e.magnitude).unwrap_or(f64::NAN)
             );
         }
