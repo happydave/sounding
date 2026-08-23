@@ -3271,6 +3271,20 @@ fn resolve_star_definition(
     }
 }
 
+/// The galaxy layer's fixed-star entry (WI 1129, plan C.1): resolve a star
+/// from explicit independents through **the one derivation spine** — no
+/// pins, no seed — exactly as a fixed `Star` record authoring the same
+/// `mass`/`age`/`metallicity` resolves (the sampler's star and its emitted
+/// one-record pack are therefore digest-equal by construction).
+pub(crate) fn fixed_star_from_independents(
+    name: String,
+    mass: f64,
+    age: f64,
+    metallicity: f64,
+) -> StarDefinition {
+    resolve_star_definition(name, mass, age, metallicity, None, &StarPins::default())
+}
+
 /// The sampled resolve arm (WI 943), shared by `validate_star` and
 /// [`StarRecord::resample`] so the record's own resolution and the slice-5
 /// re-sampling seam cannot drift apart: draw the independent trio from the

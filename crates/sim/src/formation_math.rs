@@ -4,11 +4,13 @@
 //! comparisons, integer/bit ops, literals), so formation output is
 //! cross-platform bit-stable (design review C2).
 //!
-//! Exactly four transcendental **capabilities** live here — [`det_exp`],
-//! [`det_cbrt`], the dyadic-truncated power [`pow_u`], and [`det_tanh`]
-//! (WI 953b, spelled *from* `det_exp` on the non-positive half-domain) —
-//! plus the §C.3 [`rayleigh_ecc`] quantile (a fixed polynomial
-//! approximation, not a capability). Fixed dyadic exponents (`x^(5/64)`,
+//! Four formation **capabilities** live here — [`det_exp`], [`det_cbrt`],
+//! the dyadic-truncated power [`pow_u`], and [`det_tanh`] (WI 953b, spelled
+//! *from* `det_exp` on the non-positive half-domain) — plus the §C.3
+//! [`rayleigh_ecc`] quantile (a fixed polynomial approximation, not a
+//! capability), and since WI 1129 the galaxy's logarithm/power-of-ten pair
+//! [`det_log2`] (+ [`det_log10`]) and [`det_pow10`], spelled from the IEEE
+//! exponent field and `det_exp` on a sub-unit argument. Fixed dyadic exponents (`x^(5/64)`,
 //! fourth roots, `q^¾`, the mass–radius slopes) are **spellings**, not
 //! capabilities: nested-sqrt chains at their call sites in `formation.rs`
 //! (the `star_derive` technique). No `ln` spelling exists anywhere in the
@@ -189,6 +191,83 @@ pub(crate) fn rayleigh_ecc(u: f64) -> f64 {
     e.min(E_MAX)
 }
 
+/// Deterministic `log2(x)` for finite positive `x` (WI 1129, the galaxy's
+/// magnitude capability — plan D.2). The exponent comes from the IEEE bit
+/// field (integer ops, exact; subnormals are first scaled by 2⁶⁴ exactly),
+/// the mantissa is recentred on `[√2/2, √2)` and its natural log spelled by
+/// the atanh series `ln m = 2·(s + s³/3 + s⁵/5 + …)`, `s = (m−1)/(m+1)`,
+/// `|s| ≤ 0.1716`, Horner through `s²⁵` (13 terms; truncation ≤ 1e-20) —
+/// a fixed operation sequence. Absolute error ≤ 1e-12 in log₂ units over
+/// `[1e-30, 1e30]` (test-pinned against libm). Non-positive or non-finite
+/// input is outside the domain and returns NaN.
+pub(crate) fn det_log2(x: f64) -> f64 {
+    if x.is_nan() || x <= 0.0 || !x.is_finite() {
+        return f64::NAN;
+    }
+    let mut bits = x.to_bits();
+    let mut e: i64 = 0;
+    if (bits >> 52) & 0x7ff == 0 {
+        // Subnormal: scale into the normal range by an exact power of two.
+        bits = (x * 18_446_744_073_709_551_616.0).to_bits();
+        e -= 64;
+    }
+    e += ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    if m > std::f64::consts::SQRT_2 {
+        m *= 0.5;
+        e += 1;
+    }
+    let s = (m - 1.0) / (m + 1.0);
+    let s2 = s * s;
+    // Σ s^{2k}/(2k+1), k = 0..=12, Horner (fixed sequence).
+    let mut poly = 1.0 / 25.0;
+    let mut k = 11i32;
+    while k >= 0 {
+        poly = 1.0 / (2 * k + 1) as f64 + s2 * poly;
+        k -= 1;
+    }
+    let ln_m = 2.0 * s * poly;
+    e as f64 + ln_m * std::f64::consts::LOG2_E
+}
+
+/// Deterministic `log10(x)`: a constant multiple of [`det_log2`].
+pub(crate) fn det_log10(x: f64) -> f64 {
+    det_log2(x) * std::f64::consts::LOG10_2
+}
+
+/// Deterministic `10^x` (WI 1129): `x = n + f` with `n = round(x)` and
+/// `f ∈ [−½, ½]`, so `10^f = det_exp(f·ln 10)` keeps the `det_exp` argument
+/// inside `[−1.16, +1.16]` — well inside its pinned contract — and `10^n`
+/// is an exact table value for `|n| ≤ 22` (every power of ten up to 10²²
+/// is exactly representable). Beyond the table the remaining decades are
+/// applied by exact multiplications (deterministic; only reached far
+/// outside the galaxy's argument range). Relative error ≤ 2e-9 on
+/// `[−22, 22]` (test-pinned against libm).
+pub(crate) fn det_pow10(x: f64) -> f64 {
+    const TABLE: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    let n = x.round();
+    let f = x - n;
+    let frac = det_exp(f * std::f64::consts::LN_10);
+    let mut n_i = n as i64;
+    let mut acc = frac;
+    while n_i > 22 {
+        acc *= 1e22;
+        n_i -= 22;
+    }
+    while n_i < -22 {
+        acc /= 1e22;
+        n_i += 22;
+    }
+    if n_i >= 0 {
+        acc * TABLE[n_i as usize]
+    } else {
+        acc / TABLE[(-n_i) as usize]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +294,76 @@ mod tests {
         for x in [-20.0, 2.0, 0.0, -18.4, 1.4, -4.6] {
             assert!(rel(det_exp(x), x.exp()) <= 1e-9);
         }
+    }
+
+    /// WI 1129 (plan B.1, review Co-2): the galaxy's `det_exp` arguments run
+    /// far below −20 (sech² at the cube edge, the age weights at |z| beyond
+    /// 14 kpc, the atlas tonemap). The Cody–Waite construction holds there —
+    /// this sweep makes `[−160, +2]` a pinned contract (relative 1e-9).
+    #[test]
+    fn det_exp_matches_libm_within_1e_9_down_to_minus_160() {
+        for i in 0..=324_000 {
+            let x = -160.0 + 162.0 * (i as f64 / 324_000.0);
+            assert!(
+                rel(det_exp(x), x.exp()) <= 1e-9,
+                "det_exp({x}) = {} vs {}",
+                det_exp(x),
+                x.exp()
+            );
+        }
+        assert!(rel(det_exp(-160.0), (-160.0f64).exp()) <= 1e-9);
+    }
+
+    /// WI 1129 accuracy contract: det_log2 within 1e-12 absolute (log₂
+    /// units) of libm over [1e-30, 1e30] (dense log-spaced sweep + exact
+    /// powers of two + subnormals).
+    #[test]
+    fn det_log2_matches_libm_within_1e_12_absolute() {
+        let mut x = 1e-30;
+        while x < 1e30 {
+            assert!(
+                (det_log2(x) - x.log2()).abs() <= 1e-12,
+                "det_log2({x}) = {} vs {}",
+                det_log2(x),
+                x.log2()
+            );
+            x *= 1.0173;
+        }
+        for k in -1022..=1023i32 {
+            let p = 2f64.powi(k);
+            assert!((det_log2(p) - k as f64).abs() <= 1e-12, "2^{k}");
+        }
+        // Subnormal powers of two from their bit patterns (`powi` underflows
+        // to 0 below 2^-1022): 2^k = bits 1 << (k + 1074).
+        for k in [-1074i32, -1060, -1040, -1023] {
+            let p = f64::from_bits(1u64 << (k + 1074));
+            assert!((det_log2(p) - k as f64).abs() <= 1e-12, "2^{k} (subnormal)");
+        }
+        assert_eq!(det_log2(1.0), 0.0);
+        assert!(det_log2(0.0).is_nan());
+        assert!(det_log2(-1.0).is_nan());
+        assert!((det_log10(1000.0) - 3.0).abs() <= 1e-12);
+    }
+
+    /// WI 1129 accuracy contract: det_pow10 within 2e-9 relative of libm on
+    /// [−22, 22] (the galaxy's range), exact at integers, deterministic.
+    #[test]
+    fn det_pow10_matches_libm_within_2e_9_on_the_domain() {
+        for i in 0..=440_000 {
+            let x = -22.0 + 44.0 * (i as f64 / 440_000.0);
+            assert!(
+                rel(det_pow10(x), 10f64.powf(x)) <= 2e-9,
+                "det_pow10({x}) = {} vs {}",
+                det_pow10(x),
+                10f64.powf(x)
+            );
+        }
+        for n in -22..=22i32 {
+            assert_eq!(det_pow10(n as f64), 10f64.powi(n), "10^{n} exact");
+        }
+        assert!(rel(det_pow10(30.5), 10f64.powf(30.5)) <= 1e-8);
+        assert!(rel(det_pow10(-30.5), 10f64.powf(-30.5)) <= 1e-8);
+        assert_eq!(det_pow10(3.3).to_bits(), det_pow10(3.3).to_bits());
     }
 
     /// §E accuracy contract: det_cbrt within 1e-12 relative of libm across

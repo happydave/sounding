@@ -1,0 +1,14 @@
+output_version: 1
+edges corpus: radius 32 pc around HOME
+edges mv: [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0]
+edges feh: [-1.4, -1.2, -1.0, -0.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6]
+edges age: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0]
+hist class: 8250 1287 551 211 106
+hist multiplicity m_dwarf: 6054 2196
+hist multiplicity k_dwarf: 831 456
+hist multiplicity g_dwarf: 305 246
+hist multiplicity f_star: 110 101
+hist multiplicity a_star: 53 53
+hist mv: 0 0 0 21 71 115 262 395 299 325 356 323 705 911 951 950 1040 943 978 1760
+hist feh: 0 0 0 0 0 235 2272 4278 3379 241 0 0
+hist age: 0 282 2359 1768 1382 1125 907 840 666 552 524 0 0 0 0

@@ -1,0 +1,378 @@
+//! `sounding galaxy` — the headless galaxy subcommands (WI 1129, plan G).
+//!
+//! Dispatched from `main` *before* any Bevy `App` exists (the `check`
+//! template): parse, run the sim-side galaxy engine, print, exit. Three
+//! verbs:
+//! - `sector <sector-or-star-address>` — the leaf population as text (per-
+//!   class counts, each system's independents, derived quantities, M_V and
+//!   companion);
+//! - `sky [--observer x,y,z] [--mag M] [--top N] [--atlas FILE]` — the sky
+//!   catalog from the observer (default HOME) to magnitude `M` (default
+//!   6.5): the brightest `N` entries listed, and with `--atlas` the cubemap-
+//!   cross PGM written;
+//! - `star <star-address> [--out FILE]` — the addressed star as a one-record
+//!   fixed star pack (stdout or `--out`), ready for `generate-system`.
+//!
+//! Exit codes: 0 success, 1 typed failure / IO, 2 usage.
+
+use sounding_sim::galaxy::{
+    sample_sector, star_at, star_pack_text, DVec3, SectorId, StarAddress, HOME,
+};
+use sounding_sim::galaxy_sky::{absolute_v_magnitude, atlas_pgm, sky_catalog, system_absolute_v};
+use sounding_sim::system_emit::AU_M;
+use std::path::PathBuf;
+
+/// Parsed `galaxy` arguments.
+#[derive(Debug, PartialEq)]
+pub enum GalaxyArgs {
+    Sector {
+        address: String,
+    },
+    Sky {
+        observer: Option<[f64; 3]>,
+        mag: f64,
+        top: usize,
+        atlas: Option<PathBuf>,
+    },
+    Star {
+        address: String,
+        out: Option<PathBuf>,
+    },
+}
+
+pub const USAGE: &str = "usage: sounding galaxy sector <address>\n       sounding galaxy sky [--observer X,Y,Z] [--mag M] [--top N] [--atlas FILE]\n       sounding galaxy star <star-address> [--out FILE]";
+
+/// Parse the arguments after `galaxy`. Pure (unit-tested); unknown flags,
+/// missing values and duplicate positionals are usage errors.
+pub fn parse_args(args: &[String]) -> Result<GalaxyArgs, String> {
+    let mut it = args.iter();
+    let verb = it.next().ok_or_else(|| "missing verb".to_string())?;
+    match verb.as_str() {
+        "sector" => {
+            let address = it
+                .next()
+                .ok_or_else(|| "sector requires an address".to_string())?;
+            if let Some(extra) = it.next() {
+                return Err(format!("unexpected argument `{extra}`"));
+            }
+            Ok(GalaxyArgs::Sector {
+                address: address.clone(),
+            })
+        }
+        "star" => {
+            let mut address: Option<String> = None;
+            let mut out: Option<PathBuf> = None;
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--out" => match it.next() {
+                        Some(p) if out.is_none() => out = Some(PathBuf::from(p)),
+                        Some(_) => return Err("--out given twice".into()),
+                        None => return Err("--out requires a file path".into()),
+                    },
+                    flag if flag.starts_with("--") => return Err(format!("unknown flag `{flag}`")),
+                    a if address.is_none() => address = Some(a.to_string()),
+                    extra => return Err(format!("unexpected argument `{extra}`")),
+                }
+            }
+            Ok(GalaxyArgs::Star {
+                address: address.ok_or_else(|| "star requires an address".to_string())?,
+                out,
+            })
+        }
+        "sky" => {
+            let mut observer = None;
+            let mut mag = 6.5;
+            let mut top = 20usize;
+            let mut atlas = None;
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--observer" => {
+                        let v = it.next().ok_or("--observer requires X,Y,Z")?;
+                        let parts: Vec<f64> = v
+                            .split(',')
+                            .map(|p| p.trim().parse::<f64>())
+                            .collect::<Result<_, _>>()
+                            .map_err(|_| format!("--observer: cannot parse `{v}` as X,Y,Z"))?;
+                        if parts.len() != 3 {
+                            return Err("--observer requires exactly three numbers".into());
+                        }
+                        observer = Some([parts[0], parts[1], parts[2]]);
+                    }
+                    "--mag" => {
+                        let v = it.next().ok_or("--mag requires a value")?;
+                        mag = v
+                            .parse()
+                            .map_err(|_| format!("--mag: cannot parse `{v}`"))?;
+                    }
+                    "--top" => {
+                        let v = it.next().ok_or("--top requires a value")?;
+                        top = v
+                            .parse()
+                            .map_err(|_| format!("--top: cannot parse `{v}`"))?;
+                    }
+                    "--atlas" => match it.next() {
+                        Some(p) if atlas.is_none() => atlas = Some(PathBuf::from(p)),
+                        Some(_) => return Err("--atlas given twice".into()),
+                        None => return Err("--atlas requires a file path".into()),
+                    },
+                    flag if flag.starts_with("--") => return Err(format!("unknown flag `{flag}`")),
+                    extra => return Err(format!("unexpected argument `{extra}`")),
+                }
+            }
+            Ok(GalaxyArgs::Sky {
+                observer,
+                mag,
+                top,
+                atlas,
+            })
+        }
+        other => Err(format!("unknown verb `{other}`")),
+    }
+}
+
+/// A sector id from either a bare sector string or a full star address.
+fn sector_of(text: &str) -> Result<SectorId, String> {
+    if let Ok(addr) = text.parse::<StarAddress>() {
+        return Ok(addr.sector);
+    }
+    let bare = text.strip_prefix("g:").unwrap_or(text);
+    let padded = format!("g:{bare}/m_dwarf/0");
+    padded
+        .parse::<StarAddress>()
+        .map(|a| a.sector)
+        .map_err(|e| e.to_string())
+}
+
+/// Run the subcommand; returns the process exit code.
+pub fn run(args: &[String]) -> i32 {
+    let parsed = match parse_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            return 2;
+        }
+    };
+    match parsed {
+        GalaxyArgs::Sector { address } => {
+            let sector = match sector_of(&address) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            let pop = sample_sector(sector);
+            let (min, side) = sector.bounds();
+            println!(
+                "sector {sector}: {} systems; bounds min ({:.1}, {:.1}, {:.1}) pc, side {side} pc",
+                pop.stars.len(),
+                min.x,
+                min.y,
+                min.z
+            );
+            for class in sounding_sim::galaxy::StarClass::ALL {
+                println!("  {:<8} {}", class.slug(), pop.class(class).count());
+            }
+            for s in &pop.stars {
+                println!(
+                    "{:<30} m {:.4} Msun  age {:.3} Gyr  [Fe/H] {:+.3}  T {:.0} K  L {:.5}  M_V {:.2}  seed {}  pos ({:.2}, {:.2}, {:.2})",
+                    s.address.to_string(),
+                    s.star.mass,
+                    s.star.age,
+                    s.star.metallicity,
+                    s.star.effective_temperature,
+                    s.star.luminosity,
+                    absolute_v_magnitude(&s.star),
+                    s.system_seed,
+                    s.position.x,
+                    s.position.y,
+                    s.position.z
+                );
+                if let Some(c) = &s.companion {
+                    println!(
+                        "    companion {:<20} m {:.4} Msun  T {:.0} K  M_V {:.2}  a {:.3} AU  e {:.3}  (system M_V {:.2})",
+                        c.address.to_string(),
+                        c.star.mass,
+                        c.star.effective_temperature,
+                        absolute_v_magnitude(&c.star),
+                        c.orbit.semi_major_axis / AU_M,
+                        c.orbit.eccentricity,
+                        system_absolute_v(s)
+                    );
+                }
+            }
+            0
+        }
+        GalaxyArgs::Sky {
+            observer,
+            mag,
+            top,
+            atlas,
+        } => {
+            let obs = observer
+                .map(|o| DVec3::new(o[0], o[1], o[2]))
+                .unwrap_or(HOME);
+            let cat = sky_catalog(obs, mag, usize::MAX, None);
+            println!(
+                "sky from ({:.1}, {:.1}, {:.1}) pc to V ≤ {mag}: {} entries",
+                obs.x,
+                obs.y,
+                obs.z,
+                cat.len()
+            );
+            for e in cat.iter().take(top) {
+                println!(
+                    "  V {:>6.2}  T {:>6.0} K  dir ({:+.4}, {:+.4}, {:+.4})  {}",
+                    e.magnitude,
+                    e.effective_temperature,
+                    e.direction.x,
+                    e.direction.y,
+                    e.direction.z,
+                    e.address
+                );
+            }
+            if let Some(path) = atlas {
+                let bytes = atlas_pgm(&cat);
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        if let Err(e) = std::fs::create_dir_all(parent) {
+                            eprintln!("cannot create {}: {e}", parent.display());
+                            return 1;
+                        }
+                    }
+                }
+                if let Err(e) = std::fs::write(&path, &bytes) {
+                    eprintln!("cannot write {}: {e}", path.display());
+                    return 1;
+                }
+                eprintln!("wrote atlas ({} bytes) to {}", bytes.len(), path.display());
+            }
+            0
+        }
+        GalaxyArgs::Star { address, out } => {
+            let addr: StarAddress = match address.parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            let star = match star_at(addr) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            let (def, id) = if addr.companion {
+                let c = star
+                    .companion
+                    .as_ref()
+                    .expect("star_at validated the companion");
+                (&c.star, c.address)
+            } else {
+                (&star.star, star.address)
+            };
+            let text = star_pack_text(def, id);
+            match out {
+                Some(path) => {
+                    if let Err(e) = std::fs::write(&path, &text) {
+                        eprintln!("cannot write {}: {e}", path.display());
+                        return 1;
+                    }
+                    eprintln!(
+                        "wrote star pack `{id}` to {} (system seed {})",
+                        path.display(),
+                        star.system_seed
+                    );
+                }
+                None => {
+                    print!("{text}");
+                    eprintln!("system seed {}", star.system_seed);
+                }
+            }
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &[&str]) -> Vec<String> {
+        s.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_the_documented_grammar() {
+        assert_eq!(
+            parse_args(&args(&["sector", "g:610000000041/m_dwarf/0"])).unwrap(),
+            GalaxyArgs::Sector {
+                address: "g:610000000041/m_dwarf/0".into()
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["sky"])).unwrap(),
+            GalaxyArgs::Sky {
+                observer: None,
+                mag: 6.5,
+                top: 20,
+                atlas: None
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "sky",
+                "--observer",
+                "1,2,3",
+                "--mag",
+                "9",
+                "--top",
+                "5",
+                "--atlas",
+                "a.pgm"
+            ]))
+            .unwrap(),
+            GalaxyArgs::Sky {
+                observer: Some([1.0, 2.0, 3.0]),
+                mag: 9.0,
+                top: 5,
+                atlas: Some(PathBuf::from("a.pgm"))
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "star",
+                "g:610000000041/f_star/0",
+                "--out",
+                "s.ron"
+            ]))
+            .unwrap(),
+            GalaxyArgs::Star {
+                address: "g:610000000041/f_star/0".into(),
+                out: Some(PathBuf::from("s.ron"))
+            }
+        );
+    }
+
+    #[test]
+    fn bad_args_are_usage_errors() {
+        for bad in [
+            vec![],
+            vec!["fly"],
+            vec!["sector"],
+            vec!["sector", "a", "b"],
+            vec!["sky", "--mag"],
+            vec!["sky", "--observer", "1,2"],
+            vec!["sky", "--bogus"],
+            vec!["star"],
+            vec!["star", "a", "--out"],
+        ] {
+            assert!(parse_args(&args(&bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(run(&args(&["nope"])), 2);
+        assert_eq!(run(&args(&["star", "g:bad"])), 1);
+        assert_eq!(run(&args(&["sector", "zzz"])), 1);
+    }
+}
