@@ -29,6 +29,7 @@ use crate::body_derive;
 use crate::body_digest::{digest_hex, BODY_OUTPUT_VERSION};
 use crate::bodygen;
 use crate::content::{self, BodyRecipeRecord, Catalog, Entry, Record, SourceRef, StarRecord};
+use crate::galaxy_hyg::StarCatalog;
 use crate::placed;
 use crate::star_derive;
 use crate::world_save::{ContentIdentity, PackIdentity, SavedBodyRecord};
@@ -773,6 +774,7 @@ impl std::error::Error for SystemCheckError {}
 pub fn system_report(
     catalog: &Catalog,
     system: &crate::system::System,
+    stars: &StarCatalog,
 ) -> Result<CheckOutput, SystemCheckError> {
     // Assets: every referenced record, catalog-resolved (recipe-backed only —
     // the placed posture).
@@ -786,8 +788,8 @@ pub fn system_report(
             _ => return Err(SystemCheckError::UnknownAsset(body.asset_id.clone())),
         }
     }
-    let compiled =
-        placed::compile_system(system, &assets, catalog).map_err(SystemCheckError::Placed)?;
+    let compiled = placed::compile_system(system, &assets, catalog, stars)
+        .map_err(SystemCheckError::Placed)?;
 
     let mut out = String::new();
     let mut warnings = 0usize;
@@ -949,6 +951,7 @@ mod tests {
             366,
             None,
             None,
+            &StarCatalog::none(),
         )
         .unwrap();
         let catalog =
@@ -961,7 +964,7 @@ mod tests {
     #[test]
     fn generated_system_checks_clean_with_the_section_rendered() {
         let (gen, catalog) = generated_fixture();
-        let output = system_report(&catalog, &gen.system).unwrap();
+        let output = system_report(&catalog, &gen.system, &StarCatalog::none()).unwrap();
         assert_eq!(output.warnings, 0, "{}", output.text);
         assert!(output
             .text
@@ -995,7 +998,7 @@ mod tests {
                 break;
             }
         }
-        let output = system_report(&catalog, &system).unwrap();
+        let output = system_report(&catalog, &system, &StarCatalog::none()).unwrap();
         assert_eq!(output.warnings, 1, "{}", output.text);
         assert!(
             output.text.contains("deviates from intrinsic"),
@@ -1012,13 +1015,13 @@ mod tests {
         let mut missing = gen.system.clone();
         missing.bodies[0].asset_id = "nope".to_string();
         assert!(matches!(
-            system_report(&catalog, &missing),
+            system_report(&catalog, &missing, &StarCatalog::none()),
             Err(SystemCheckError::UnknownAsset(id)) if id == "nope"
         ));
         let mut bad_star = gen.system.clone();
         bad_star.primary.as_mut().unwrap().star = "nope".to_string();
         assert!(matches!(
-            system_report(&catalog, &bad_star),
+            system_report(&catalog, &bad_star, &StarCatalog::none()),
             Err(SystemCheckError::Placed(
                 crate::placed::PlacedError::UnknownStar { .. }
             ))
@@ -1031,7 +1034,7 @@ mod tests {
         let (gen, catalog) = generated_fixture();
         let mut system = gen.system.clone();
         system.primary = None;
-        let output = system_report(&catalog, &system).unwrap();
+        let output = system_report(&catalog, &system, &StarCatalog::none()).unwrap();
         assert_eq!(output.warnings, 0);
         assert!(output.text.contains("star-less"), "{}", output.text);
         assert!(!output.text.contains("flux "), "{}", output.text);

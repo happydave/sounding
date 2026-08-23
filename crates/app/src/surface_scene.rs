@@ -250,6 +250,7 @@ impl Plugin for SurfaceScenePlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(FloatingOriginPlugin)
             .add_plugins(MaterialPlugin::<SurfaceGeomorph>::default())
+            .add_plugins(crate::star_sky::StarSkyPlugin)
             .init_resource::<StreamStats>()
             .init_resource::<SurfaceTelemetry>()
             .add_systems(Startup, setup)
@@ -534,6 +535,8 @@ fn setup(
         AnchorCamera,
         // Drivable over the bus for headless visual diagnosis (WI 784).
         DebugControllable,
+        // The star sky attaches here (WI 1138).
+        crate::star_sky::StarSkyCamera,
     ));
     // Per-body atmosphere (R5, data-driven): airless bodies get no atmosphere.
     if let Some(a) = AtmosphereParams::from_asset(&asset) {
@@ -557,6 +560,14 @@ fn setup(
             AtmosphereEnvironmentMapLight::default(),
         ));
     }
+
+    // The star sky (WI 1138): the shipped catalog from the content root —
+    // a missing or invalid document refuses the scene (plan I4), never a
+    // silent procedural sky.
+    commands.insert_resource(crate::star_sky::StarSkySpec::new(
+        crate::star_sky::load_shipped_catalog(),
+        sounding_sim::galaxy::HOME,
+    ));
 
     // HUD.
     commands.spawn((
@@ -1064,7 +1075,7 @@ fn hud(
         "SURFACE (-- surface)  v{ver}\n\
          body: {name}\nradius: {rkm:.0} km\naltitude: {akm:.1} km\n\
          chunks: {live} live, {pend} meshing\natmosphere: {atmo}\n\n\
-         W/A/S/D move \u{b7} R/F up/down \u{b7} arrows look \u{b7} F3 overlay [{ov}] \u{b7} F6 view [{view}] \u{b7} F7 splat [{splat}]",
+         W/A/S/D move \u{b7} R/F up/down \u{b7} arrows look \u{b7} F3 overlay [{ov}] \u{b7} F6 view [{view}] \u{b7} F7 splat [{splat}] \u{b7} F8 sky",
         ver = env!("CARGO_PKG_VERSION"),
         name = body.asset.name,
         rkm = body.field.radius() / 1000.0,

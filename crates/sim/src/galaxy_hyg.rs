@@ -1,8 +1,10 @@
 //! The HYG real-star override pack (WI 1137, universe-gen slice 6 — design
 //! item 6; U6 the sky is real data, U7 clean licensing, I5 untrusted-pack
-//! rules): the embedded RON **pack document** of real stars converted from
+//! rules): the RON **pack document** of real stars converted from
 //! the HYG catalog (Hipparcos / Yale Bright Star / Gliese — CC BY-SA 4.0,
-//! no Gaia-derived column), its loader + validator + leaf index, the
+//! no Gaia-derived column) — a **runtime-loaded content document**
+//! (`content/catalogs/<id>.ron`, WI 1138: nothing is compiled in) held by the
+//! galaxy layer's [`StarCatalog`] context — its loader + validator + leaf index, the
 //! **converter** (HYG CSV → pack text, a pure function), the colour /
 //! spectral-type → temperature rules, the **census class** a real star
 //! takes in the procedural merge, and the fixed star **recipe** (explicit
@@ -11,8 +13,9 @@
 //!
 //! **Content is data, never code.** Loading deserializes (header-first
 //! format probe, `deny_unknown_fields`) and validates; every failure is a
-//! typed [`HygError`] naming the record or field. The embedded pack is
-//! parsed once per process.
+//! typed [`HygError`] naming the record or field. There is no process
+//! global: a [`StarCatalog`] is `None` (WI 1129's pure procedural galaxy)
+//! or one loaded document, passed explicitly to every galaxy function.
 //!
 //! **Determinism.** No libm: the only transcendental need is `det_log10`
 //! (the distance modulus) and `det_pow10` (the recipe's pinned luminosity);
@@ -25,6 +28,7 @@
 //! §R.3 completeness) or WI 1129's `research-galaxy-constants.md` §G.2 (the
 //! Pecaut–Mamajek dwarf rows), with that row's label.
 
+use crate::content::ContentError;
 use crate::formation_math::{det_log10, det_pow10};
 use crate::galaxy::{
     class_age_band, star_pack_id, GalaxyError, SectorId, StarAddress, StarClass, StarKind, HOME,
@@ -35,7 +39,8 @@ use glam::DVec3;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // The pack document (plan A.1)
@@ -47,10 +52,13 @@ use std::sync::OnceLock;
 /// incidental unknown-field error. History: 1 = WI 1137.
 pub const HYG_PACK_FORMAT_VERSION: u32 = 1;
 
-/// The embedded pack (`crates/sim/content/hyg.ron`, CC BY-SA 4.0 — see
-/// `ATTRIBUTION.md`): the converter's output for the plan's default
-/// selection, committed as data.
-const HYG_PACK_RON: &str = include_str!("../content/hyg.ron");
+/// The content-root subdirectory star catalog documents resolve from:
+/// `<content>/catalogs/<id>.ron` (WI 1138 plan A.2 — the `<kind>/<id>.ron`
+/// rule packs, settings, overrides and missions already follow).
+pub const STAR_CATALOG_DIR: &str = "catalogs";
+
+/// The shipped document's id (`content/catalogs/hyg.ron`).
+pub const SHIPPED_STAR_CATALOG_ID: &str = "hyg";
 
 /// Where a record's effective temperature came from (plan A.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -266,6 +274,11 @@ impl CatalogStar {
 /// The loaded pack: header, records (id order) and the leaf / id indexes.
 #[derive(Debug)]
 pub struct HygPack {
+    /// The document id it was loaded as (the file stem; `inline` for text).
+    pub id: String,
+    /// FNV-1a 64 of the document text — the identity golden headers print
+    /// (WI 1138 plan A.1): a pack change is a visible header change.
+    pub digest: u64,
     pub catalog: String,
     pub catalog_version: String,
     pub source_url: String,
@@ -283,9 +296,38 @@ pub struct HygPack {
     by_sector: HashMap<SectorId, Vec<usize>>,
 }
 
+/// FNV-1a 64 over the document bytes (integer-only, platform-independent).
+pub fn document_digest(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 impl HygPack {
-    /// Parse + validate a pack document (plan B.1/B.3).
+    /// Parse + validate a pack document given as text (plan B.1/B.3); the
+    /// document id is `inline`.
     pub fn from_ron_str(text: &str) -> Result<HygPack, HygError> {
+        Self::from_ron_named("inline", text)
+    }
+
+    /// The identity a golden header prints: catalog, version, document id,
+    /// digest, record count.
+    pub fn identity(&self) -> String {
+        format!(
+            "{} {} {} {:016x} {}",
+            self.catalog,
+            self.catalog_version,
+            self.id,
+            self.digest,
+            self.len()
+        )
+    }
+
+    /// Parse + validate a pack document loaded as `id`.
+    pub fn from_ron_named(id: &str, text: &str) -> Result<HygPack, HygError> {
         #[derive(Deserialize)]
         struct FormatProbe {
             format: u32,
@@ -400,6 +442,8 @@ impl HygPack {
             });
         }
         Ok(HygPack {
+            id: id.to_string(),
+            digest: document_digest(text),
             catalog: raw.catalog,
             catalog_version: raw.catalog_version,
             source_url: raw.source_url,
@@ -440,52 +484,176 @@ impl HygPack {
     }
 }
 
-/// The embedded pack, parsed + validated once per process. The document is
-/// a compile-time asset gated by a unit test, so the `expect` is a
-/// build-integrity assertion, never a reachable input failure.
-pub fn embedded_hyg_pack() -> &'static HygPack {
-    static PACK: OnceLock<HygPack> = OnceLock::new();
-    PACK.get_or_init(|| {
-        HygPack::from_ron_str(HYG_PACK_RON)
-            .expect("embedded HYG pack (crates/sim/content/hyg.ron) must validate")
-    })
+// ---------------------------------------------------------------------------
+// The star catalog context (WI 1138 plan A.1–A.2)
+// ---------------------------------------------------------------------------
+
+/// The galaxy layer's **star catalog context**: `None` — the pure procedural
+/// galaxy, WI 1129's population bit for bit — or a shared, immutable handle
+/// to one loaded HYG document. Cloning is an `Arc` clone; `Send + Sync`, so
+/// a bake thread holds its own. Every galaxy function that can see real
+/// stars takes one explicitly; there is no global and no second source.
+#[derive(Clone, Debug, Default)]
+pub struct StarCatalog(Option<Arc<HygPack>>);
+
+/// Why a star catalog document could not be loaded (typed, names the path).
+#[derive(Clone, Debug, PartialEq)]
+pub enum StarCatalogError {
+    /// No file at the resolved path.
+    Missing { path: PathBuf },
+    /// The file exists but could not be read.
+    Io { path: PathBuf, error: String },
+    /// The file read but did not validate as a pack document.
+    Invalid { path: PathBuf, error: HygError },
 }
 
-/// The embedded pack's RON source.
-pub fn hyg_pack_source() -> &'static str {
-    HYG_PACK_RON
-}
-
-/// Resolve a catalog address (plan C.2): the sibling of `galaxy::star_at`
-/// for the catalog kind.
-pub fn catalog_star(address: StarAddress) -> Result<&'static CatalogStar, GalaxyError> {
-    if address.kind != StarKind::Catalog || address.companion {
-        // HYG components are separate rows: a companion mark never names a
-        // catalog record (the parser refuses it; this guards a built one).
-        return Err(GalaxyError::WrongKind {
-            address: address.to_string(),
-            expected: "catalog",
-        });
+impl fmt::Display for StarCatalogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StarCatalogError::Missing { path } => {
+                write!(f, "star catalog document {} is missing", path.display())
+            }
+            StarCatalogError::Io { path, error } => {
+                write!(f, "star catalog document {}: {error}", path.display())
+            }
+            StarCatalogError::Invalid { path, error } => {
+                write!(f, "star catalog document {}: {error}", path.display())
+            }
+        }
     }
-    let pack = embedded_hyg_pack();
-    match pack.get(address.index) {
-        Some(s) if s.address.sector == address.sector => Ok(s),
-        _ => Err(GalaxyError::NoSuchStar {
-            address: address.to_string(),
-            count: pack.len() as u32,
-        }),
+}
+
+impl std::error::Error for StarCatalogError {}
+
+impl StarCatalog {
+    /// The procedural-only context.
+    pub fn none() -> Self {
+        StarCatalog(None)
     }
-}
 
-/// The catalog stars inside a leaf (plan B.2 — the merge's and the CLI's
-/// seam).
-pub fn catalog_stars_in(sector: SectorId) -> Vec<&'static CatalogStar> {
-    embedded_hyg_pack().in_sector(sector)
-}
+    /// A context over an already-validated pack.
+    pub fn from_pack(pack: HygPack) -> Self {
+        StarCatalog(Some(Arc::new(pack)))
+    }
 
-/// The embedded pack's bright limit (the merge's R1 threshold).
-pub fn bright_limit() -> f64 {
-    embedded_hyg_pack().bright_limit
+    /// Where `id` resolves under a content root: `<root>/catalogs/<id>.ron`.
+    pub fn path_of(content_root: &Path, id: &str) -> PathBuf {
+        content_root
+            .join(STAR_CATALOG_DIR)
+            .join(format!("{id}.ron"))
+    }
+
+    /// Load `<content_root>/catalogs/<id>.ron` — missing, unreadable and
+    /// invalid documents are each a typed [`StarCatalogError`] naming the
+    /// path (plan I4: loud, never a silent fallback).
+    pub fn load(content_root: &Path, id: &str) -> Result<Self, StarCatalogError> {
+        Self::load_file(&Self::path_of(content_root, id), id)
+    }
+
+    /// Load a document from an explicit path as document id `id`.
+    pub fn load_file(path: &Path, id: &str) -> Result<Self, StarCatalogError> {
+        if !path.exists() {
+            return Err(StarCatalogError::Missing {
+                path: path.to_path_buf(),
+            });
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| StarCatalogError::Io {
+            path: path.to_path_buf(),
+            error: e.to_string(),
+        })?;
+        let pack =
+            HygPack::from_ron_named(id, &text).map_err(|error| StarCatalogError::Invalid {
+                path: path.to_path_buf(),
+                error,
+            })?;
+        Ok(Self::from_pack(pack))
+    }
+
+    /// The loaded document, if any.
+    pub fn pack(&self) -> Option<&HygPack> {
+        self.0.as_deref()
+    }
+
+    /// Whether this is the procedural-only context.
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// `none`, or the pack's identity line (golden headers, the overlay).
+    pub fn identity(&self) -> String {
+        match &self.0 {
+            None => "none".to_string(),
+            Some(p) => p.identity(),
+        }
+    }
+
+    /// Whether two contexts are the same document (or both `none`).
+    pub fn same_document(&self, other: &StarCatalog) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.digest == b.digest,
+            _ => false,
+        }
+    }
+
+    /// Resolve a catalog address (WI 1137 plan C.2): the sibling of
+    /// `galaxy::star_at` for the catalog kind. With no document every
+    /// catalog address is `NoSuchStar` (count 0).
+    pub fn star(&self, address: StarAddress) -> Result<&CatalogStar, GalaxyError> {
+        if address.kind != StarKind::Catalog || address.companion {
+            // HYG components are separate rows: a companion mark never names a
+            // catalog record (the parser refuses it; this guards a built one).
+            return Err(GalaxyError::WrongKind {
+                address: address.to_string(),
+                expected: "catalog",
+            });
+        }
+        let Some(pack) = self.pack() else {
+            return Err(GalaxyError::NoSuchStar {
+                address: address.to_string(),
+                count: 0,
+            });
+        };
+        match pack.get(address.index) {
+            Some(s) if s.address.sector == address.sector => Ok(s),
+            _ => Err(GalaxyError::NoSuchStar {
+                address: address.to_string(),
+                count: pack.len() as u32,
+            }),
+        }
+    }
+
+    /// The catalog stars inside a leaf (the merge's and the CLI's seam);
+    /// empty with no document.
+    pub fn stars_in(&self, sector: SectorId) -> Vec<&CatalogStar> {
+        match self.pack() {
+            Some(p) => p.in_sector(sector),
+            None => Vec::new(),
+        }
+    }
+
+    /// The document's bright limit (the merge's R1 threshold); `None` with
+    /// no document — no R1, no R2.
+    pub fn bright_limit(&self) -> Option<f64> {
+        self.pack().map(|p| p.bright_limit)
+    }
+
+    /// The cross-boundary check (WI 1138 plan B.1): a star `reference`
+    /// (a content record id) that parses as a catalog-kind address must
+    /// resolve in this context; any other id is not this context's concern.
+    /// `record` names the referencing System in the error.
+    pub fn check_reference(&self, record: &str, reference: &str) -> Result<(), ContentError> {
+        match reference.parse::<StarAddress>() {
+            Ok(addr) if addr.kind == StarKind::Catalog => match self.star(addr) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(ContentError::UnresolvedReference {
+                    record: record.to_string(),
+                    reference: reference.to_string(),
+                }),
+            },
+            _ => Ok(()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,7 +1398,7 @@ fn parse_csv_line(line: &str, lineno: usize) -> Result<Vec<String>, HygError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::galaxy::LEAF_SIDE_PC;
 
@@ -1456,11 +1624,31 @@ mod tests {
         );
     }
 
-    // --- The embedded pack (B.1, I2) --------------------------------------
+    // --- The shipped document (B.1, I2; runtime-loaded since WI 1138) -----
+
+    /// The shipped document, loaded once per test binary from the content
+    /// root (`CARGO_MANIFEST_DIR/../../content/catalogs/hyg.ron`) — a
+    /// test-only cache; production code has no global.
+    pub(crate) fn shipped_catalog() -> &'static StarCatalog {
+        static CAT: std::sync::OnceLock<StarCatalog> = std::sync::OnceLock::new();
+        CAT.get_or_init(|| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content");
+            StarCatalog::load(&root, SHIPPED_STAR_CATALOG_ID)
+                .expect("the shipped star catalog document must load")
+        })
+    }
 
     #[test]
-    fn embedded_pack_validates_and_carries_its_licence() {
-        let pack = embedded_hyg_pack();
+    fn shipped_document_validates_and_carries_its_licence() {
+        let cat = shipped_catalog();
+        let pack = cat.pack().unwrap();
+        assert_eq!(pack.id, "hyg");
+        assert!(
+            pack.identity().starts_with("HYG 4.4 hyg "),
+            "{}",
+            pack.identity()
+        );
+        assert_eq!(cat.identity(), pack.identity());
         assert_eq!(pack.licence, "CC BY-SA 4.0");
         assert!(pack.attribution.contains("HYG Database v4.4"));
         assert!(pack.attribution.contains("CC BY-SA 4.0"));
@@ -1481,10 +1669,57 @@ mod tests {
             ..pack.stars[0].address
         };
         assert!(matches!(
-            catalog_star(built),
+            cat.star(built),
             Err(GalaxyError::WrongKind { .. })
         ));
         assert!(pack.len() >= 11, "bootstrap pack or the real one");
+        // A second load is the same document: same digest, `same_document`.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content");
+        let again = StarCatalog::load(&root, SHIPPED_STAR_CATALOG_ID).unwrap();
+        assert_eq!(again.pack().unwrap().digest, pack.digest);
+        assert!(again.same_document(cat));
+        assert!(!StarCatalog::none().same_document(cat));
+        assert!(StarCatalog::none().same_document(&StarCatalog::none()));
+        assert_eq!(StarCatalog::none().identity(), "none");
+    }
+
+    #[test]
+    fn loader_refuses_missing_and_invalid_documents_by_path() {
+        let root = std::env::temp_dir().join(format!("snd-1138-{}", std::process::id()));
+        let dir = root.join(STAR_CATALOG_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = StarCatalog::load(&root, "nope").unwrap_err();
+        assert!(
+            matches!(missing, StarCatalogError::Missing { ref path } if path.ends_with("catalogs/nope.ron"))
+        );
+        assert!(missing.to_string().contains("nope.ron"));
+        std::fs::write(dir.join("stale.ron"), "(format: 99)").unwrap();
+        let stale = StarCatalog::load(&root, "stale").unwrap_err();
+        assert!(matches!(
+            stale,
+            StarCatalogError::Invalid {
+                error: HygError::Format { found: 99 },
+                ..
+            }
+        ));
+        std::fs::write(dir.join("junk.ron"), "(format: 1, bogus: 1)").unwrap();
+        assert!(matches!(
+            StarCatalog::load(&root, "junk").unwrap_err(),
+            StarCatalogError::Invalid {
+                error: HygError::Parse(_),
+                ..
+            }
+        ));
+        // With no document every catalog address is a typed refusal.
+        let none = StarCatalog::none();
+        let s = &shipped_catalog().pack().unwrap().stars[0];
+        assert!(matches!(
+            none.star(s.address),
+            Err(GalaxyError::NoSuchStar { count: 0, .. })
+        ));
+        assert!(none.stars_in(s.address.sector).is_empty());
+        assert_eq!(none.bright_limit(), None);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     impl HygPack {
@@ -1605,15 +1840,16 @@ mod tests {
 
     #[test]
     fn catalog_addresses_resolve_and_refuse_as_typed() {
-        let pack = embedded_hyg_pack();
+        let cat = shipped_catalog();
+        let pack = cat.pack().unwrap();
         let s = &pack.stars[0];
-        assert_eq!(catalog_star(s.address).unwrap(), s);
+        assert_eq!(cat.star(s.address).unwrap(), s);
         let wrong_sector = StarAddress {
             sector: SectorId::from_position(HOME + DVec3::new(3000.0, 0.0, 0.0)).unwrap(),
             ..s.address
         };
         assert!(matches!(
-            catalog_star(wrong_sector),
+            cat.star(wrong_sector),
             Err(GalaxyError::NoSuchStar { .. })
         ));
         let procedural = StarAddress {
@@ -1621,7 +1857,7 @@ mod tests {
             ..s.address
         };
         assert!(matches!(
-            catalog_star(procedural),
+            cat.star(procedural),
             Err(GalaxyError::WrongKind { .. })
         ));
         let with_c = format!("{}/c", s.address);
@@ -1632,6 +1868,41 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// WI 1138 plan A.5 / I3: no crate embeds the catalog document.
+    #[test]
+    fn no_source_embeds_the_star_catalog_document() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        walk(&crates, &mut files);
+        assert!(
+            files.len() > 50,
+            "{} sources found under crates/",
+            files.len()
+        );
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                let embeds = line.contains("include_str!") || line.contains("include_bytes!");
+                assert!(
+                    !(embeds && line.contains("hyg.ron")),
+                    "{}:{}: embeds the star catalog document",
+                    f.display(),
+                    n + 1
+                );
+            }
+        }
     }
 
     // --- A.4: the committed pack is the converter's output ----------------
@@ -1660,10 +1931,11 @@ mod tests {
             conv.skipped_no_position,
             conv.pack_text.len()
         );
-        if conv.pack_text == hyg_pack_source() {
+        let path = StarCatalog::path_of(&root.join("content"), SHIPPED_STAR_CATALOG_ID);
+        let committed = std::fs::read_to_string(&path).expect("the shipped document exists");
+        if conv.pack_text == committed {
             println!("committed pack is byte-identical to a fresh conversion");
         } else if std::env::var_os("HYG_REGEN").is_some() {
-            let path = root.join("crates/sim/content/hyg.ron");
             std::fs::write(&path, &conv.pack_text).expect("write pack");
             println!(
                 "wrote {} (differed from the committed pack)",
@@ -1673,7 +1945,7 @@ mod tests {
             panic!(
                 "the committed pack differs from a fresh conversion ({} vs {} bytes); \
                  run with HYG_REGEN=1 to rewrite it deliberately",
-                hyg_pack_source().len(),
+                committed.len(),
                 conv.pack_text.len()
             );
         }

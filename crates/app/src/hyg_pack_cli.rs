@@ -4,7 +4,8 @@
 //! document. Dispatched from `main` before any Bevy `App` exists.
 //!
 //! `sounding hyg-pack <csv> [--out FILE] [--mag M] [--radius R]`
-//! — default `--out crates/sim/content/hyg.ron`, `--mag 6.5` (the naked-eye
+//! — default `--out content/catalogs/hyg.ron` (the runtime-loaded star
+//! catalog document since WI 1138), `--mag 6.5` (the naked-eye
 //! cut on apparent V), `--radius 25` (the nearby set's distance cut, pc).
 //!
 //! Exit codes: 0 success, 1 typed failure / IO, 2 usage.
@@ -23,9 +24,9 @@ pub struct HygPackArgs {
 pub const USAGE: &str =
     "usage: sounding hyg-pack <csv> [--out FILE] [--mag M] [--radius R] [--nominal D]";
 
-/// The committed pack's path (relative to the repo root, where `cargo run`
-/// runs).
-pub const DEFAULT_OUT: &str = "crates/sim/content/hyg.ron";
+/// The committed document's path (relative to the repo root, where
+/// `cargo run` runs): the shipped star catalog under the content root.
+pub const DEFAULT_OUT: &str = "content/catalogs/hyg.ron";
 
 /// Parse the arguments after `hyg-pack`. Pure (unit-tested).
 pub fn parse_args(args: &[String]) -> Result<HygPackArgs, String> {

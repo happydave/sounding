@@ -653,7 +653,8 @@ mod tests {
             DebugCommand::SetOverlay {
                 lod: Some(true),
                 biome_view: None,
-                splat: None
+                splat: None,
+                sky: None
             }
         );
         // GET /camera returns the published pose JSON.

@@ -112,6 +112,11 @@ pub fn digest_population(p: &SectorPopulation) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// The shipped star catalog (test-only cache, WI 1138).
+    fn shipped() -> &'static StarCatalog {
+        crate::galaxy_hyg::tests::shipped_catalog()
+    }
+
     use super::*;
     use crate::bodygen::Rng;
     use crate::check::check_report;
@@ -121,6 +126,7 @@ mod tests {
         class_fraction, sample_sector, star_at, star_pack_text, Galaxy, SectorId, StarAddress,
         StarClass, HOME, LEAF_SIDE_PC, ROOT_SIDE_PC,
     };
+    use crate::galaxy_hyg::StarCatalog;
     use crate::galaxy_sky::{absolute_v_magnitude, atlas_pgm, sky_catalog, system_absolute_v};
     use crate::system_emit::generate_system;
     use glam::DVec3;
@@ -128,6 +134,7 @@ mod tests {
     const GOLDEN_SECTORS: &str = include_str!("../golden/galaxy_sector_digests.txt");
     const GOLDEN_HIST: &str = include_str!("../golden/galaxy_histograms.txt");
     const GOLDEN_ATLAS: &[u8] = include_bytes!("../golden/sky_atlas.pgm");
+    const GOLDEN_BAKE: &str = include_str!("../golden/sky_bake_digests.txt");
 
     fn leaf_at(p: DVec3) -> SectorId {
         SectorId::from_position(p).expect("pinned position inside the cube")
@@ -166,33 +173,55 @@ mod tests {
         v
     }
 
+    /// The golden matrix (WI 1138 plan F.1): every pinned sector with the
+    /// shipped catalog (`sector:`) **and** with none (`procedural:` — WI
+    /// 1129's population, I1).
     fn golden_matrix() -> Vec<(String, u64)> {
-        pinned_sectors()
+        let mut rows: Vec<(String, u64)> = pinned_sectors()
             .into_iter()
             .map(|(name, id)| {
                 (
                     format!("sector:{name}:{id}"),
-                    digest_population(&sample_sector(id)),
+                    digest_population(&sample_sector(shipped(), id)),
                 )
             })
-            .collect()
+            .collect();
+        let none = StarCatalog::none();
+        rows.extend(pinned_sectors().into_iter().map(|(name, id)| {
+            (
+                format!("procedural:{name}:{id}"),
+                digest_population(&sample_sector(&none, id)),
+            )
+        }));
+        rows
     }
 
     fn render_golden(rows: &[(String, u64)]) -> String {
         let mut out = format!("output_version: {GALAXY_OUTPUT_VERSION}\n");
+        out.push_str(&format!("catalog: {}\n", shipped().identity()));
         for (label, digest) in rows {
             out.push_str(&format!("{label} {digest:016x}\n"));
         }
         out
     }
 
-    fn parse_golden(text: &str) -> (u32, Vec<(String, u64)>) {
-        let mut lines = text.lines();
+    /// `(output_version, catalog identity line, rows)`; the `catalog:` header
+    /// is optional so a pre-1138 golden still parses (and then fails the
+    /// identity assertion, naming the gap).
+    fn parse_golden(text: &str) -> (u32, Option<String>, Vec<(String, u64)>) {
+        let mut lines = text.lines().peekable();
         let header = lines.next().expect("golden file: missing header");
         let version = header
             .strip_prefix("output_version: ")
             .and_then(|v| v.parse().ok())
             .expect("golden file: malformed header");
+        let catalog = lines
+            .peek()
+            .and_then(|l| l.strip_prefix("catalog: "))
+            .map(|c| c.to_string());
+        if catalog.is_some() {
+            lines.next();
+        }
         let rows = lines
             .map(|l| {
                 let (label, hex) = l.rsplit_once(' ').expect("golden file: malformed line");
@@ -200,18 +229,23 @@ mod tests {
                 (label.to_string(), d)
             })
             .collect();
-        (version, rows)
+        (version, catalog, rows)
     }
 
     /// THE sector-digest harness (I1): every pinned sector re-digests to
-    /// its committed value.
+    /// its committed value, with and without the catalog.
     #[test]
     fn golden_sector_digests_match() {
-        let (version, committed) = parse_golden(GOLDEN_SECTORS);
+        let (version, catalog, committed) = parse_golden(GOLDEN_SECTORS);
         assert_eq!(
             version, GALAXY_OUTPUT_VERSION,
             "golden generated at output_version {version}, but the build is \
              {GALAXY_OUTPUT_VERSION} — regenerate the goldens"
+        );
+        assert_eq!(
+            catalog.as_deref(),
+            Some(shipped().identity().as_str()),
+            "golden generated against another star catalog document — regenerate"
         );
         let fresh = golden_matrix();
         assert_eq!(committed.len(), fresh.len(), "golden matrix size changed");
@@ -225,19 +259,26 @@ mod tests {
         }
     }
 
-    /// Regeneration (run explicitly); refuses changed digests at an
-    /// unchanged version; bootstrap from empty allowed.
+    /// Regeneration (run explicitly); refuses when a row present in both the
+    /// committed and the fresh matrix changed at an unchanged version (new
+    /// rows and header lines are allowed — WI 1138 plan F.1; a *pack* change
+    /// moves every `sector:` row and fires this by intent); bootstrap from
+    /// empty allowed.
     #[test]
     #[ignore = "regenerates the committed golden file; run explicitly"]
     fn regenerate_golden_sector_digests() {
         let fresh = golden_matrix();
         if !GOLDEN_SECTORS.trim().is_empty() {
-            let (old_version, old) = parse_golden(GOLDEN_SECTORS);
-            let changed = old != fresh;
+            let (old_version, _, old) = parse_golden(GOLDEN_SECTORS);
+            let changed = old
+                .iter()
+                .any(|(label, d)| fresh.iter().any(|(fl, fd)| fl == label && fd != d));
             if changed && old_version == GALAXY_OUTPUT_VERSION {
                 panic!(
-                    "refusing to regenerate: digests changed but GALAXY_OUTPUT_VERSION is \
-                     still {GALAXY_OUTPUT_VERSION} — bump it deliberately first"
+                    "refusing to regenerate: an existing sector digest changed but \
+                     GALAXY_OUTPUT_VERSION is still {GALAXY_OUTPUT_VERSION} — bump it \
+                     deliberately first (a changed star catalog document moves every \
+                     `sector:` row: that is a deliberate sky change, bump too)"
                 );
             }
         }
@@ -285,7 +326,7 @@ mod tests {
         let mut catalog_class = vec![0u64; 6];
         let mut catalog_mv = vec![0u64; MV_EDGES.len() + 1];
         for id in corpus() {
-            let pop = sample_sector(id);
+            let pop = sample_sector(shipped(), id);
             for s in pop.stars {
                 let c = s.class() as usize;
                 class[c] += 1;
@@ -316,6 +357,7 @@ mod tests {
 
     fn render_hist_golden(rows: &[(String, Vec<u64>)]) -> String {
         let mut out = format!("output_version: {GALAXY_OUTPUT_VERSION}\n");
+        out.push_str(&format!("catalog: {}\n", shipped().identity()));
         out.push_str(&format!(
             "edges corpus: radius {CORPUS_RADIUS_PC} pc around HOME\n"
         ));
@@ -342,6 +384,9 @@ mod tests {
         for l in lines {
             if let Some(rest) = l.strip_prefix("edges ") {
                 edges.push(rest.to_string());
+            } else if let Some(rest) = l.strip_prefix("catalog: ") {
+                // WI 1138: the catalog identity rides with the edges.
+                edges.insert(0, format!("catalog: {rest}"));
             } else {
                 let (label, nums) = l.split_once(": ").expect("histogram golden: malformed row");
                 let counts = nums
@@ -364,11 +409,16 @@ mod tests {
         );
         assert_eq!(
             edges[0],
+            format!("catalog: {}", shipped().identity()),
+            "histogram golden generated against another star catalog document — regenerate"
+        );
+        assert_eq!(
+            edges[1],
             format!("corpus: radius {CORPUS_RADIUS_PC} pc around HOME")
         );
-        assert_eq!(edges[1], format!("mv: {MV_EDGES:?}"));
-        assert_eq!(edges[2], format!("feh: {FEH_EDGES:?}"));
-        assert_eq!(edges[3], format!("age: {AGE_EDGES:?}"));
+        assert_eq!(edges[2], format!("mv: {MV_EDGES:?}"));
+        assert_eq!(edges[3], format!("feh: {FEH_EDGES:?}"));
+        assert_eq!(edges[4], format!("age: {AGE_EDGES:?}"));
         let fresh = fresh_histograms();
         assert_eq!(committed.len(), fresh.len(), "histogram row set changed");
         for ((cl, cc), (fl, fc)) in committed.iter().zip(&fresh) {
@@ -388,7 +438,10 @@ mod tests {
         let fresh = fresh_histograms();
         if !GOLDEN_HIST.trim().is_empty() {
             let (old_version, _, old_rows) = parse_hist_golden(GOLDEN_HIST);
-            if old_rows != fresh && old_version == GALAXY_OUTPUT_VERSION {
+            let changed = old_rows
+                .iter()
+                .any(|(l, c)| fresh.iter().any(|(fl, fc)| fl == l && fc != c));
+            if changed && old_version == GALAXY_OUTPUT_VERSION {
                 panic!(
                     "refusing to regenerate: histogram counts changed but GALAXY_OUTPUT_VERSION \
                      is still {GALAXY_OUTPUT_VERSION}"
@@ -406,15 +459,47 @@ mod tests {
     // -----------------------------------------------------------------
 
     fn fresh_atlas() -> Vec<u8> {
-        atlas_pgm(&sky_catalog(HOME, 6.5, usize::MAX, None))
+        atlas_pgm(
+            &sky_catalog(shipped(), HOME, 6.5, usize::MAX, None),
+            &shipped().identity(),
+        )
     }
 
-    /// The version recorded in the PGM's comment line.
+    /// The PGM header: everything up to and including the `255\n` line; the
+    /// pixel payload follows (WI 1138 plan F.1: the refusal compares payloads).
+    fn atlas_header_len(pgm: &[u8]) -> usize {
+        // `P5`, any number of `#` comment lines, the dimensions, the maxval.
+        let mut pos = 0;
+        let mut fields = 0; // non-comment lines seen: P5, dims, maxval
+        while pos < pgm.len() && fields < 3 {
+            let end = pgm[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|i| pos + i + 1)
+                .unwrap_or(pgm.len());
+            if pgm[pos] != b'#' {
+                fields += 1;
+            }
+            pos = end;
+        }
+        pos
+    }
+
+    /// The version recorded in the PGM's comment line (window widened for
+    /// the catalog comment — WI 1138).
     fn atlas_version(pgm: &[u8]) -> Option<u32> {
-        let text = String::from_utf8_lossy(&pgm[..pgm.len().min(64)]);
+        let text = String::from_utf8_lossy(&pgm[..pgm.len().min(256)]);
         text.lines()
             .find_map(|l| l.strip_prefix("# galaxy_output_version "))
             .and_then(|v| v.trim().parse().ok())
+    }
+
+    /// The catalog identity recorded in the PGM's second comment line.
+    fn atlas_catalog(pgm: &[u8]) -> Option<String> {
+        let text = String::from_utf8_lossy(&pgm[..pgm.len().min(256)]);
+        text.lines()
+            .find_map(|l| l.strip_prefix("# catalog "))
+            .map(|v| v.trim().to_string())
     }
 
     #[test]
@@ -423,6 +508,11 @@ mod tests {
             atlas_version(GOLDEN_ATLAS),
             Some(GALAXY_OUTPUT_VERSION),
             "atlas golden generated at another output_version — regenerate"
+        );
+        assert_eq!(
+            atlas_catalog(GOLDEN_ATLAS).as_deref(),
+            Some(shipped().identity().as_str()),
+            "atlas golden generated against another star catalog document — regenerate"
         );
         let fresh = fresh_atlas();
         assert_eq!(fresh.len(), GOLDEN_ATLAS.len(), "atlas size changed");
@@ -443,10 +533,9 @@ mod tests {
     #[ignore = "regenerates the committed atlas golden; run explicitly"]
     fn regenerate_golden_sky_atlas() {
         let fresh = fresh_atlas();
-        if !GOLDEN_ATLAS.is_empty()
-            && fresh != GOLDEN_ATLAS
-            && atlas_version(GOLDEN_ATLAS) == Some(GALAXY_OUTPUT_VERSION)
-        {
+        let payload_changed = !GOLDEN_ATLAS.is_empty()
+            && fresh[atlas_header_len(&fresh)..] != GOLDEN_ATLAS[atlas_header_len(GOLDEN_ATLAS)..];
+        if payload_changed && atlas_version(GOLDEN_ATLAS) == Some(GALAXY_OUTPUT_VERSION) {
             panic!(
                 "refusing to regenerate: the atlas changed but GALAXY_OUTPUT_VERSION is still \
                  {GALAXY_OUTPUT_VERSION}"
@@ -455,6 +544,206 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("golden/sky_atlas.pgm");
         std::fs::write(&path, &fresh).expect("write atlas golden");
         println!("wrote {} bytes to {}", fresh.len(), path.display());
+    }
+
+    // -----------------------------------------------------------------
+    // The bake-product golden (WI 1138 plan D.2 (ix), review S-1/R1-1): a
+    // fixed small spec decoupled from the shipping defaults, from HOME with
+    // the shipped catalog; per-face byte digests + a sprite-list digest +
+    // counts. Libm-free, so bit-stable across machines.
+    // -----------------------------------------------------------------
+
+    /// The golden's own spec (not `BakeSpec::default()` — tuning the
+    /// shipping cut / face / N must not fire this refusal).
+    fn bake_golden_spec() -> crate::sky_bake::BakeSpec {
+        crate::sky_bake::BakeSpec {
+            face_px: 64,
+            m_lim: 6.5,
+            brightest_n: 32,
+        }
+    }
+
+    fn fnv64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn fresh_bake_rows() -> Vec<(String, String)> {
+        use crate::sky_bake::{bake, face_bytes};
+        let spec = bake_golden_spec();
+        let sky = sky_catalog(shipped(), HOME, spec.m_lim, usize::MAX, None);
+        let b = bake(&sky, &spec, shipped());
+        let fb = face_bytes(spec.face_px);
+        let mut rows = Vec::new();
+        for (i, name) in ["+x", "-x", "+y", "-y", "+z", "-z"].iter().enumerate() {
+            rows.push((
+                format!("face:{name}"),
+                format!("{:016x}", fnv64(&b.faces[i * fb..(i + 1) * fb])),
+            ));
+        }
+        let mut sprite_text = String::new();
+        for sp in &b.sprites {
+            sprite_text.push_str(&format!(
+                "{:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {} {}\n",
+                sp.direction.x.to_bits(),
+                sp.direction.y.to_bits(),
+                sp.direction.z.to_bits(),
+                sp.magnitude.to_bits(),
+                sp.rgb[0].to_bits(),
+                sp.rgb[1].to_bits(),
+                sp.rgb[2].to_bits(),
+                sp.address,
+                sp.label
+            ));
+        }
+        rows.push((
+            "sprites".to_string(),
+            format!("{:016x}", fnv64(sprite_text.as_bytes())),
+        ));
+        rows.push((
+            "counts".to_string(),
+            format!(
+                "rasterised {} sprites {} edge-crossing {}",
+                b.rasterised,
+                b.sprites.len(),
+                b.edge_crossing
+            ),
+        ));
+        rows
+    }
+
+    fn render_bake_golden(rows: &[(String, String)]) -> String {
+        let spec = bake_golden_spec();
+        let mut out = format!("output_version: {GALAXY_OUTPUT_VERSION}\n");
+        out.push_str(&format!("catalog: {}\n", shipped().identity()));
+        out.push_str(&format!(
+            "spec: face {} mag {} sprites {}\n",
+            spec.face_px, spec.m_lim, spec.brightest_n
+        ));
+        for (label, value) in rows {
+            out.push_str(&format!("{label} {value}\n"));
+        }
+        out
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_bake_golden(
+        text: &str,
+    ) -> (u32, Option<String>, Option<String>, Vec<(String, String)>) {
+        let mut version = 0;
+        let mut catalog = None;
+        let mut spec = None;
+        let mut rows = Vec::new();
+        for l in text.lines() {
+            if let Some(v) = l.strip_prefix("output_version: ") {
+                version = v.parse().expect("bake golden: malformed version");
+            } else if let Some(c) = l.strip_prefix("catalog: ") {
+                catalog = Some(c.to_string());
+            } else if let Some(c) = l.strip_prefix("spec: ") {
+                spec = Some(c.to_string());
+            } else if let Some((label, value)) = l.split_once(' ') {
+                rows.push((label.to_string(), value.to_string()));
+            }
+        }
+        (version, catalog, spec, rows)
+    }
+
+    #[test]
+    fn golden_sky_bake_matches() {
+        let (version, catalog, spec, committed) = parse_bake_golden(GOLDEN_BAKE);
+        assert_eq!(version, GALAXY_OUTPUT_VERSION, "regenerate the bake golden");
+        assert_eq!(
+            catalog.as_deref(),
+            Some(shipped().identity().as_str()),
+            "bake golden generated against another star catalog document — regenerate"
+        );
+        let s = bake_golden_spec();
+        assert_eq!(
+            spec.as_deref(),
+            Some(
+                format!(
+                    "face {} mag {} sprites {}",
+                    s.face_px, s.m_lim, s.brightest_n
+                )
+                .as_str()
+            ),
+            "bake golden generated at another spec — regenerate"
+        );
+        let fresh = fresh_bake_rows();
+        assert_eq!(committed.len(), fresh.len(), "bake golden row set changed");
+        for ((cl, cv), (fl, fv)) in committed.iter().zip(&fresh) {
+            assert_eq!(cl, fl, "bake golden row order drifted");
+            assert_eq!(
+                cv, fv,
+                "bake product drifted for `{cl}` — an unintended bake change"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "regenerates the committed bake golden; run explicitly"]
+    fn regenerate_golden_sky_bake() {
+        let fresh = fresh_bake_rows();
+        if !GOLDEN_BAKE.trim().is_empty() {
+            let (old_version, _, old_spec, old) = parse_bake_golden(GOLDEN_BAKE);
+            let s = bake_golden_spec();
+            let same_spec = old_spec.as_deref()
+                == Some(
+                    format!(
+                        "face {} mag {} sprites {}",
+                        s.face_px, s.m_lim, s.brightest_n
+                    )
+                    .as_str(),
+                );
+            let changed = old
+                .iter()
+                .any(|(l, v)| fresh.iter().any(|(fl, fv)| fl == l && fv != v));
+            if changed && same_spec && old_version == GALAXY_OUTPUT_VERSION {
+                panic!(
+                    "refusing to regenerate: the bake product changed at an unchanged \
+                     GALAXY_OUTPUT_VERSION and spec — bump the version deliberately first"
+                );
+            }
+        }
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("golden/sky_bake_digests.txt");
+        std::fs::write(&path, render_bake_golden(&fresh)).expect("write bake golden");
+        println!("wrote {} rows to {}", fresh.len(), path.display());
+    }
+
+    /// WI 1138 plan D.3: the bake's cost, measured (report-only).
+    #[test]
+    #[ignore = "report-only: measured bake performance (WI 1138 plan D.3)"]
+    fn report_bake_performance() {
+        use crate::sky_bake::{bake, BakeSpec};
+        use std::time::Instant;
+        for m_lim in [8.0, 9.0] {
+            let spec = BakeSpec {
+                m_lim,
+                ..BakeSpec::default()
+            };
+            let t0 = Instant::now();
+            let sky = sky_catalog(shipped(), HOME, spec.m_lim, usize::MAX, None);
+            let t_query = t0.elapsed();
+            let t1 = Instant::now();
+            let b = bake(&sky, &spec, shipped());
+            let t_bake = t1.elapsed();
+            println!(
+                "bake V ≤ {m_lim}: query {} entries in {:.0} ms; rasterise+encode {} stars + {} sprites into 6 × {}² f16 ({:.1} MB) in {:.0} ms; {} edge-crossing",
+                sky.len(),
+                t_query.as_secs_f64() * 1e3,
+                b.rasterised,
+                b.sprites.len(),
+                spec.face_px,
+                b.faces.len() as f64 / 1e6,
+                t_bake.as_secs_f64() * 1e3,
+                b.edge_crossing
+            );
+        }
     }
 
     // -----------------------------------------------------------------
@@ -473,6 +762,7 @@ mod tests {
             ("galaxy_sky.rs", include_str!("galaxy_sky.rs")),
             ("galaxy_digest.rs", include_str!("galaxy_digest.rs")),
             ("galaxy_hyg.rs", include_str!("galaxy_hyg.rs")),
+            ("sky_bake.rs", include_str!("sky_bake.rs")),
         ] {
             // `galaxy.rs` exposes its test helpers as `pub(crate) mod tests`;
             // both spellings split, and a file with neither scans whole.
@@ -504,7 +794,7 @@ mod tests {
 
     fn f2_addresses() -> Vec<StarAddress> {
         let mut out = Vec::new();
-        let centre = sample_sector(leaf_at(DVec3::new(4.0, 4.0, 4.0)));
+        let centre = sample_sector(shipped(), leaf_at(DVec3::new(4.0, 4.0, 4.0)));
         for c in StarClass::ALL {
             if let Some(s) = centre.class(c).next() {
                 out.push(s.address);
@@ -518,7 +808,7 @@ mod tests {
                 r.range(-half, half),
                 r.range(-half, half),
             );
-            let pop = sample_sector(leaf_at(p));
+            let pop = sample_sector(shipped(), leaf_at(p));
             if let Some(s) = pop.stars.first() {
                 out.push(s.address);
             }
@@ -530,7 +820,7 @@ mod tests {
     fn emitted_star_packs_resolve_to_the_sampled_star_and_form_systems_check_clean() {
         let mut total_warnings = 0usize;
         for address in f2_addresses() {
-            let star = star_at(address).unwrap();
+            let star = star_at(shipped(), address).unwrap();
             let pack = star_pack_text(&star.star, address);
             let id = address.to_string();
             // F.1: composes over the embedded pack to the same star.
@@ -552,6 +842,7 @@ mod tests {
                 star.system_seed,
                 None,
                 None,
+                shipped(),
             )
             .unwrap_or_else(|e| panic!("{id}: generate_system: {e}"));
             let full = Catalog::compose(
@@ -573,10 +864,8 @@ mod tests {
     /// errors; the pinned refusals refuse with their reasons.
     #[test]
     fn real_main_sequence_stars_form_systems_check_clean() {
-        use crate::galaxy_hyg::{
-            catalog_recipe, catalog_star_pack_text, embedded_hyg_pack, HygError,
-        };
-        let pack = embedded_hyg_pack();
+        use crate::galaxy_hyg::{catalog_recipe, catalog_star_pack_text, HygError};
+        let pack = shipped().pack().unwrap();
         let mut total_warnings = 0usize;
         // α Cen A, α Cen B, Proxima, Barnard's, τ Ceti, ε Eridani, 61 Cyg A.
         for id in [71456u32, 71453, 70666, 87665, 8087, 16496, 103879] {
@@ -610,6 +899,7 @@ mod tests {
                 u64::from(id),
                 None,
                 None,
+                shipped(),
             )
             .unwrap_or_else(|e| panic!("{rid}: generate_system: {e}"));
             let full = Catalog::compose(
@@ -622,6 +912,28 @@ mod tests {
             // (`check_report` returns Err on any error — reaching here is
             // "no errors".)
             total_warnings += report.warnings;
+            // WI 1138 plan B.2: the kept System's catalog-address star is a
+            // cross-boundary reference — it compiles with the shipped context
+            // (above) and fails typed with none, naming the address.
+            let assets: Vec<crate::body_asset::BodyAsset> = gen
+                .system
+                .bodies
+                .iter()
+                .filter_map(|b| match full.get(&b.asset_id).map(|e| &e.record) {
+                    Some(Record::BodyRecipe(r)) => Some(r.body.clone()),
+                    _ => None,
+                })
+                .collect();
+            let without =
+                crate::placed::compile_system(&gen.system, &assets, &full, &StarCatalog::none());
+            match without {
+                Err(crate::placed::PlacedError::Unresolved { record, reference }) => {
+                    assert_eq!(record, gen.system.id);
+                    assert_eq!(reference, rid);
+                }
+                other => panic!("{rid}: expected Unresolved without a catalog, got {other:?}"),
+            }
+            assert!(crate::check::system_report(&full, &gen.system, &StarCatalog::none()).is_err());
             println!(
                 "E.2: {} ({rid}) → {} planet(s), mass {:.3} L {:.3} T {:.0} R {:.3}, check warnings {}",
                 s.label(),
@@ -691,7 +1003,7 @@ mod tests {
         let mut bins = vec![0u64; MV_EDGES.len() + 1];
         let mut stars = 0u64;
         for id in &leaves {
-            for s in sample_sector(*id).stars {
+            for s in sample_sector(shipped(), *id).stars {
                 bins[bin_by_edges(absolute_v_magnitude(&s.star), &MV_EDGES)] += 1;
                 stars += 1;
                 if let Some(c) = &s.companion {
@@ -729,18 +1041,19 @@ mod tests {
     fn report_performance() {
         use std::time::Instant;
         let t = Instant::now();
-        let pack = crate::galaxy_hyg::embedded_hyg_pack();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content");
+        let fresh = StarCatalog::load(&root, crate::galaxy_hyg::SHIPPED_STAR_CATALOG_ID).unwrap();
         println!(
-            "embedded HYG pack first use (parse + validate + index): {} records in {:.1} ms; source {} bytes",
-            pack.len(),
+            "star catalog document load (read + parse + validate + index): {} records in {:.1} ms; identity {}",
+            fresh.pack().unwrap().len(),
             t.elapsed().as_secs_f64() * 1e3,
-            crate::galaxy_hyg::hyg_pack_source().len()
+            fresh.identity()
         );
         let home = leaf_at(HOME);
         let centre = leaf_at(DVec3::new(4.0, 4.0, 4.0));
         for (name, id) in [("HOME leaf", home), ("galactic-centre leaf", centre)] {
             let t = Instant::now();
-            let p = sample_sector(id);
+            let p = sample_sector(shipped(), id);
             let dt = t.elapsed();
             let bytes = std::mem::size_of_val(&p)
                 + p.stars.len() * std::mem::size_of::<crate::galaxy::SectorStar>()
@@ -761,7 +1074,7 @@ mod tests {
                     })
                     .sum::<usize>();
             println!(
-                "sample_sector({name}): {} systems in {:.3} ms; ≈ {bytes} bytes cached; LRU bound ≈ {} MB at capacity {}",
+                "sample_sector(shipped(), {name}): {} systems in {:.3} ms; ≈ {bytes} bytes cached; LRU bound ≈ {} MB at capacity {}",
                 p.stars.len(),
                 dt.as_secs_f64() * 1e3,
                 bytes * crate::galaxy::SECTOR_CACHE_CAPACITY / 1_000_000,
@@ -770,14 +1083,14 @@ mod tests {
         }
         for m_lim in [6.5, 9.0] {
             let t = Instant::now();
-            let cat = sky_catalog(HOME, m_lim, usize::MAX, None);
+            let cat = sky_catalog(shipped(), HOME, m_lim, usize::MAX, None);
             let dt = t.elapsed();
-            let mut g = Galaxy::new();
+            let mut g = Galaxy::new(shipped().clone());
             let t2 = Instant::now();
-            let _ = sky_catalog(HOME, m_lim, usize::MAX, Some(&mut g));
+            let _ = sky_catalog(shipped(), HOME, m_lim, usize::MAX, Some(&mut g));
             let dt2 = t2.elapsed();
             println!(
-                "sky_catalog(HOME, {m_lim}): {} entries in {:.1} ms (uncached) / {:.1} ms (cache front, {} sectors cached)",
+                "sky_catalog(shipped(), HOME, {m_lim}): {} entries in {:.1} ms (uncached) / {:.1} ms (cache front, {} sectors cached)",
                 cat.len(),
                 dt.as_secs_f64() * 1e3,
                 dt2.as_secs_f64() * 1e3,
@@ -796,7 +1109,7 @@ mod tests {
                 cat.first().map(|e| e.magnitude).unwrap_or(f64::NAN)
             );
         }
-        let home_pop = sample_sector(home);
+        let home_pop = sample_sector(shipped(), home);
         if let Some(s) = home_pop.stars.first() {
             println!(
                 "sanity: {} system M_V {:.2}",

@@ -12,7 +12,7 @@ use crate::galaxy::{
     class_mass_band, sample_class, Galaxy, SectorId, SectorStar, StarAddress, StarClass,
     LEAF_DEPTH, ROOT_SIDE_PC,
 };
-use crate::galaxy_hyg::embedded_hyg_pack;
+use crate::galaxy_hyg::StarCatalog;
 use crate::star_derive;
 use glam::DVec3;
 use std::rc::Rc;
@@ -161,15 +161,24 @@ const MIN_DISTANCE_PC: f64 = 1e-6;
 /// Walks the octree from the root, pruning nodes farther than every class's
 /// visibility distance and opening only the visible class streams in each
 /// leaf — the pruning never changes a result (plan D.3 pins equality with
-/// the brute-force union). A `Galaxy` cache is optional: pass one to reuse
-/// sampled sectors across queries.
+/// the brute-force union). The star catalog context is explicit (WI 1138:
+/// `none` ⇒ the procedural sky). A `Galaxy` cache is optional: pass one to
+/// reuse sampled sectors across queries — it must carry the same document.
 pub fn sky_catalog(
+    catalog: &StarCatalog,
     observer: DVec3,
     m_lim: f64,
     brightest_n: usize,
     cache: Option<&mut Galaxy>,
 ) -> Vec<SkyEntry> {
+    debug_assert!(
+        cache
+            .as_ref()
+            .is_none_or(|g| g.catalog().same_document(catalog)),
+        "sky_catalog: the cache samples a different star catalog"
+    );
     let mut ctx = Walk {
+        catalog,
         observer,
         m_lim,
         d_max: StarClass::ALL.map(|c| visibility_distance(class_brightest_system_v(c), m_lim)),
@@ -179,17 +188,20 @@ pub fn sky_catalog(
     let half = ROOT_SIDE_PC / 2.0;
     ctx.visit(DVec3::splat(-half), ROOT_SIDE_PC, 0, 0);
     let mut out = ctx.out;
-    catalog_entries(observer, m_lim, &mut out);
+    catalog_entries(catalog, observer, m_lim, &mut out);
     sort_entries(&mut out);
     out.truncate(brightest_n);
     out
 }
 
 /// The real stars' sky entries (WI 1137 plan D.1): a direct pass over the
-/// embedded pack — no octree involvement, so a leaf's `catalog` field is
-/// never a sky source and nothing is counted twice.
-fn catalog_entries(observer: DVec3, m_lim: f64, out: &mut Vec<SkyEntry>) {
-    for s in &embedded_hyg_pack().stars {
+/// loaded document — no octree involvement, so a leaf's `catalog` field is
+/// never a sky source and nothing is counted twice. Nothing with `none`.
+fn catalog_entries(catalog: &StarCatalog, observer: DVec3, m_lim: f64, out: &mut Vec<SkyEntry>) {
+    let Some(pack) = catalog.pack() else {
+        return;
+    };
+    for s in &pack.stars {
         let rel = s.position - observer;
         let d = rel.length();
         if d < MIN_DISTANCE_PC {
@@ -209,9 +221,9 @@ fn catalog_entries(observer: DVec3, m_lim: f64, out: &mut Vec<SkyEntry>) {
 
 /// The number of catalog entries a query from `observer` to `m_lim` lists
 /// (the direct pass's own count — the D.2 "never doubled" oracle).
-pub fn catalog_entry_count(observer: DVec3, m_lim: f64) -> usize {
+pub fn catalog_entry_count(catalog: &StarCatalog, observer: DVec3, m_lim: f64) -> usize {
     let mut v = Vec::new();
-    catalog_entries(observer, m_lim, &mut v);
+    catalog_entries(catalog, observer, m_lim, &mut v);
     v.len()
 }
 
@@ -225,6 +237,7 @@ fn sort_entries(out: &mut [SkyEntry]) {
 }
 
 struct Walk<'a> {
+    catalog: &'a StarCatalog,
     observer: DVec3,
     m_lim: f64,
     d_max: [f64; 5],
@@ -280,7 +293,7 @@ impl Walk<'_> {
             Some(p) => p.stars.clone(),
             None => visible
                 .iter()
-                .flat_map(|c| sample_class(sector, *c))
+                .flat_map(|c| sample_class(self.catalog, sector, *c))
                 .collect(),
         };
         for s in &stars {
@@ -309,13 +322,14 @@ impl Walk<'_> {
 /// The brute-force reference (plan D.3): every leaf within the farthest
 /// visibility distance, fully sampled, filtered by magnitude — no pruning,
 /// no class selection. Test-side oracle for `sky_catalog`.
-pub fn sky_catalog_brute(observer: DVec3, m_lim: f64) -> Vec<SkyEntry> {
+pub fn sky_catalog_brute(catalog: &StarCatalog, observer: DVec3, m_lim: f64) -> Vec<SkyEntry> {
     // The honest radius: the brightest possible *system* of any class.
     let farthest = StarClass::ALL
         .map(|c| visibility_distance(class_brightest_system_v(c), m_lim))
         .into_iter()
         .fold(0.0, f64::max);
     let mut ctx = Walk {
+        catalog,
         observer,
         m_lim,
         d_max: [farthest; 5],
@@ -325,7 +339,7 @@ pub fn sky_catalog_brute(observer: DVec3, m_lim: f64) -> Vec<SkyEntry> {
     let half = ROOT_SIDE_PC / 2.0;
     ctx.visit(DVec3::splat(-half), ROOT_SIDE_PC, 0, 0);
     let mut out = ctx.out;
-    catalog_entries(observer, m_lim, &mut out);
+    catalog_entries(catalog, observer, m_lim, &mut out);
     sort_entries(&mut out);
     out
 }
@@ -347,7 +361,7 @@ const ATLAS_EXPOSURE_K: f64 = 8.0;
 /// face is the dominant axis (+X 0, −X 1, +Y 2, −Y 3, +Z 4, −Z 5), the
 /// coordinates are the other two components divided by the dominant one —
 /// ratios only, no trigonometry.
-fn cube_face(d: DVec3) -> (usize, f64, f64) {
+pub(crate) fn cube_face(d: DVec3) -> (usize, f64, f64) {
     let ax = d.x.abs();
     let ay = d.y.abs();
     let az = d.z.abs();
@@ -412,13 +426,15 @@ pub fn tonemap(flux: &[f64]) -> Vec<u8> {
         .collect()
 }
 
-/// The atlas as a binary PGM (`P5`) document.
-pub fn atlas_pgm(catalog: &[SkyEntry]) -> Vec<u8> {
+/// The atlas as a binary PGM (`P5`) document; `identity` is the star
+/// catalog context's identity line (WI 1138 plan F.1 — the second comment).
+pub fn atlas_pgm(catalog: &[SkyEntry], identity: &str) -> Vec<u8> {
     let samples = tonemap(&rasterize_flux(catalog));
-    // The output version rides in a PGM comment line so the golden's
-    // regeneration refusal can read it (viewers ignore comments).
+    // The output version and the catalog identity ride in PGM comment lines
+    // so the golden's regeneration refusal can read them (viewers ignore
+    // comments).
     let mut out = format!(
-        "P5\n# galaxy_output_version {}\n{ATLAS_WIDTH} {ATLAS_HEIGHT}\n255\n",
+        "P5\n# galaxy_output_version {}\n# catalog {identity}\n{ATLAS_WIDTH} {ATLAS_HEIGHT}\n255\n",
         crate::galaxy::GALAXY_OUTPUT_VERSION
     )
     .into_bytes();
@@ -428,6 +444,11 @@ pub fn atlas_pgm(catalog: &[SkyEntry]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// The shipped star catalog (test-only cache, WI 1138).
+    fn shipped() -> &'static StarCatalog {
+        crate::galaxy_hyg::tests::shipped_catalog()
+    }
+
     use super::*;
     use crate::galaxy::HOME;
 
@@ -475,15 +496,15 @@ mod tests {
         // Equivalence at a bounded limit (plan D.3 allows a smaller m_lim
         // for the brute oracle).
         let m_lim = 4.0;
-        let pruned = sky_catalog(HOME, m_lim, usize::MAX, None);
-        let brute = sky_catalog_brute(HOME, m_lim);
+        let pruned = sky_catalog(shipped(), HOME, m_lim, usize::MAX, None);
+        let brute = sky_catalog_brute(shipped(), HOME, m_lim);
         assert_eq!(pruned, brute, "pruning changed the catalog");
         // With a cache, identical.
-        let mut g = Galaxy::new();
-        let cached = sky_catalog(HOME, m_lim, usize::MAX, Some(&mut g));
+        let mut g = Galaxy::new(shipped().clone());
+        let cached = sky_catalog(shipped(), HOME, m_lim, usize::MAX, Some(&mut g));
         assert_eq!(cached, pruned);
         // Contracts at 6.5.
-        let cat = sky_catalog(HOME, 6.5, usize::MAX, None);
+        let cat = sky_catalog(shipped(), HOME, 6.5, usize::MAX, None);
         assert!(cat.len() > 200, "{} entries", cat.len());
         let mut prev = f64::NEG_INFINITY;
         for e in &cat {
@@ -506,12 +527,12 @@ mod tests {
         // (since WI 1137 the V ≤ 6.5 sky from HOME is entirely real — R1 —
         // so the binary reach is checked at a deeper limit, where the
         // procedural field reappears)
-        let cat = sky_catalog(HOME, 8.0, usize::MAX, None);
+        let cat = sky_catalog(shipped(), HOME, 8.0, usize::MAX, None);
         let beyond = cat
             .iter()
             .filter(|e| e.address.kind.class().is_some())
             .filter(|e| {
-                let s = crate::galaxy::star_at(e.address).unwrap();
+                let s = crate::galaxy::star_at(shipped(), e.address).unwrap();
                 (s.position - HOME).length() > single_reach
             })
             .count();
@@ -519,11 +540,11 @@ mod tests {
             beyond > 0,
             "no binaries found beyond the single-star reach — E-1 untested"
         );
-        let cat = sky_catalog(HOME, 6.5, usize::MAX, None);
-        let top = sky_catalog(HOME, 6.5, 10, None);
+        let cat = sky_catalog(shipped(), HOME, 6.5, usize::MAX, None);
+        let top = sky_catalog(shipped(), HOME, 6.5, 10, None);
         assert_eq!(top.as_slice(), &cat[..10]);
-        assert!(sky_catalog(HOME, 6.5, 0, None).is_empty());
-        assert!(sky_catalog(HOME, -30.0, usize::MAX, None).is_empty());
+        assert!(sky_catalog(shipped(), HOME, 6.5, 0, None).is_empty());
+        assert!(sky_catalog(shipped(), HOME, -30.0, usize::MAX, None).is_empty());
     }
 
     // --- WI 1137 D.2: the real sky ----------------------------------------
@@ -537,9 +558,8 @@ mod tests {
     #[test]
     fn the_naked_eye_sky_from_home_is_the_real_sky() {
         use crate::galaxy::StarKind;
-        use crate::galaxy_hyg::catalog_star;
-        let pack = embedded_hyg_pack();
-        let cat = sky_catalog(HOME, 6.5, usize::MAX, None);
+        let pack = shipped().pack().unwrap();
+        let cat = sky_catalog(shipped(), HOME, 6.5, usize::MAX, None);
         let naked_eye = pack
             .stars
             .iter()
@@ -563,7 +583,7 @@ mod tests {
             "a procedural star survived R1 into the naked-eye sky"
         );
         // Never doubled: the catalog entries equal the direct pass's count.
-        assert_eq!(catalog_entry_count(HOME, 6.5), cat.len());
+        assert_eq!(catalog_entry_count(shipped(), HOME, 6.5), cat.len());
         let cos_tol = 0.05f64.to_radians().cos();
         let spot = [
             (32263u32, -1.44, 227.23, -8.89),
@@ -585,7 +605,7 @@ mod tests {
                 e.magnitude
             );
             assert!(e.direction.dot(unit_lb(l, b)) >= cos_tol, "{id}: direction");
-            assert_eq!(catalog_star(e.address).unwrap().id(), id);
+            assert_eq!(shipped().star(e.address).unwrap().id(), id);
         }
         assert_eq!(cat[0].address.index, 32263, "Sirius is brightest");
         // The two faint spot-check stars, through the resolver + the direct
@@ -595,7 +615,7 @@ mod tests {
             (87665, 9.54, 31.01, 14.06),
         ] {
             let s = pack.get(id).unwrap();
-            assert_eq!(catalog_star(s.address).unwrap(), s);
+            assert_eq!(shipped().star(s.address).unwrap(), s);
             assert!((s.apparent_v_from(HOME) - mag).abs() < 1e-3);
             let dir = (s.position - HOME).normalize();
             assert!(dir.dot(unit_lb(l, b)) >= cos_tol);
@@ -603,18 +623,22 @@ mod tests {
         // From an observer 50 pc off-axis: both kinds, all ≤ 6.5, every
         // address resolves, the catalog count is the direct pass's.
         let obs = HOME + DVec3::new(0.0, 50.0, 0.0);
-        let far = sky_catalog(obs, 6.5, usize::MAX, None);
+        let far = sky_catalog(shipped(), obs, 6.5, usize::MAX, None);
         let (mut real, mut procedural) = (0usize, 0usize);
         for e in &far {
             assert!(e.magnitude <= 6.5);
             match e.address.kind {
                 StarKind::Catalog => {
                     real += 1;
-                    assert!(catalog_star(e.address).is_ok());
+                    assert!(shipped().star(e.address).is_ok());
                 }
                 StarKind::Class(_) => {
                     procedural += 1;
-                    assert!(crate::galaxy::star_at(e.address).is_ok(), "{}", e.address);
+                    assert!(
+                        crate::galaxy::star_at(shipped(), e.address).is_ok(),
+                        "{}",
+                        e.address
+                    );
                 }
             }
         }
@@ -622,10 +646,10 @@ mod tests {
             real > 0 && procedural > 0,
             "real {real}, procedural {procedural}"
         );
-        assert_eq!(real, catalog_entry_count(obs, 6.5));
+        assert_eq!(real, catalog_entry_count(shipped(), obs, 6.5));
         // An observer exactly at a catalog star skips it.
         let at_sirius = pack.get(32263).unwrap().position;
-        let from_sirius = sky_catalog(at_sirius, 6.5, usize::MAX, None);
+        let from_sirius = sky_catalog(shipped(), at_sirius, 6.5, usize::MAX, None);
         assert!(!from_sirius
             .iter()
             .any(|e| e.address.kind == StarKind::Catalog && e.address.index == 32263));
@@ -649,9 +673,9 @@ mod tests {
         cells.sort();
         cells.dedup();
         assert_eq!(cells.len(), 6);
-        let empty = atlas_pgm(&[]);
+        let empty = atlas_pgm(&[], "none");
         let header_text = format!(
-            "P5\n# galaxy_output_version {}\n512 384\n255\n",
+            "P5\n# galaxy_output_version {}\n# catalog none\n512 384\n255\n",
             crate::galaxy::GALAXY_OUTPUT_VERSION
         );
         let header = header_text.as_bytes();
@@ -670,10 +694,10 @@ mod tests {
         assert!(faint.iter().any(|&b| b >= 6), "6th mag invisible");
         assert_eq!(bright.iter().max(), Some(&255));
         // The real atlas from HOME is deterministic and non-trivial.
-        let cat = sky_catalog(HOME, 6.5, usize::MAX, None);
-        let a = atlas_pgm(&cat);
-        let b = atlas_pgm(&cat);
+        let cat = sky_catalog(shipped(), HOME, 6.5, usize::MAX, None);
+        let a = atlas_pgm(&cat, &shipped().identity());
+        let b = atlas_pgm(&cat, &shipped().identity());
         assert_eq!(a, b);
-        assert!(a[40..].iter().filter(|&&v| v > 0).count() > 100);
+        assert!(a[120..].iter().filter(|&&v| v > 0).count() > 100);
     }
 }

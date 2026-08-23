@@ -60,6 +60,7 @@ pub struct MoonScenePlugin;
 impl Plugin for MoonScenePlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(FloatingOriginPlugin)
+            .add_plugins(crate::star_sky::StarSkyPlugin)
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
@@ -210,6 +211,8 @@ fn setup(
             DVec3::new(0.0, 8.0 * CELL, -16.0 * CELL),
         )),
         AnchorCamera,
+        // The star sky attaches here (WI 1138).
+        crate::star_sky::StarSkyCamera,
     ));
     if let Some(a) = AtmosphereParams::from_asset(&asset) {
         cam.insert((
@@ -226,6 +229,12 @@ fn setup(
             AtmosphereEnvironmentMapLight::default(),
         ));
     }
+
+    // The star sky (WI 1138): the shipped catalog, loud when missing.
+    commands.insert_resource(crate::star_sky::StarSkySpec::new(
+        crate::star_sky::load_shipped_catalog(),
+        sounding_sim::galaxy::HOME,
+    ));
 
     commands.spawn((
         Text::new(String::new()),

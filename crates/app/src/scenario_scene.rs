@@ -94,6 +94,7 @@ impl Plugin for ScenarioScenePlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(FloatingOriginPlugin)
             .add_plugins(DirectorPlugin)
+            .add_plugins(crate::star_sky::StarSkyPlugin)
             .insert_resource(DefaultDoc(self.default_doc))
             .insert_resource(ResumeMode(self.resume))
             .init_resource::<CarriedVessels>()
@@ -127,8 +128,10 @@ fn load_and_stage(
     mut carried: ResMut<CarriedVessels>,
     mut pending: ResMut<PendingSpawn>,
     mut commands: MessageWriter<Command>,
+    mut cmd: Commands,
 ) {
     let mut spawn;
+    let star_catalog;
     if resume.0 {
         // `-- resume [slug]`: load the world save, re-resolve the recorded
         // scenario through the content build pass (the design's migration
@@ -176,13 +179,22 @@ fn load_and_stage(
         info!("resuming `{}` from {}", scenario.id, path.display());
         spawn = ScenarioSpawn::from_scenario(&scenario);
         spawn.resume = Some(saved);
+        star_catalog = scenario.star_catalog.clone();
     } else {
         let path = std::env::args()
             .nth(2)
             .unwrap_or_else(|| default_doc.0.to_string());
-        spawn = ScenarioSpawn::from_scenario(&load(&path));
+        let scenario = load(&path);
+        star_catalog = scenario.star_catalog.clone();
+        spawn = ScenarioSpawn::from_scenario(&scenario);
     }
     pending.0 = Some(spawn);
+    // The star sky (WI 1138): the scenario's `star_catalog:` document (or
+    // the procedural sky when the scenario names none), observer HOME.
+    cmd.insert_resource(crate::star_sky::StarSkySpec::new(
+        star_catalog,
+        sounding_sim::galaxy::HOME,
+    ));
     commands.write(Command::SpawnScenario);
 }
 
@@ -347,6 +359,9 @@ fn spawn_visuals(
         AtmosphereEnvironmentMapLight::default(),
         WorldPlacement(WorldPos::new(FrameId::CENTRAL_BODY, cam)),
         AnchorCamera,
+        // The star sky attaches here (WI 1138); the atmosphere composites
+        // over it, so the stars fade with daylight.
+        crate::star_sky::StarSkyCamera,
     ));
 }
 

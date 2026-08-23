@@ -7,6 +7,7 @@
 //! failures (and a usage error) are nonzero. Read-only by construction: the
 //! engine renders strings; nothing here writes.
 
+use crate::catalog_arg::{self, CatalogArg};
 use sounding_sim::check::{check_report, system_report, SaveCheck};
 use sounding_sim::content::{self, Catalog};
 use sounding_sim::system_library;
@@ -14,7 +15,7 @@ use sounding_sim::world_save;
 use std::path::PathBuf;
 
 /// Parsed `check` arguments: `sounding check [recipe-id] [--pack FILE ...]
-/// [--save FILE] [--system FILE]`.
+/// [--save FILE] [--system FILE] [--catalog FILE|none]`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CheckArgs {
     /// Narrow the report to one body recipe.
@@ -26,10 +27,13 @@ pub struct CheckArgs {
     /// A system document to compile against the composed catalog (WI 946):
     /// appends the placed system section to the report.
     pub system: Option<PathBuf>,
+    /// The star catalog document the placed compile checks catalog-address
+    /// stars against (WI 1138).
+    pub catalog: CatalogArg,
 }
 
 pub const USAGE: &str =
-    "usage: sounding check [recipe-id] [--pack FILE ...] [--save FILE] [--system FILE]";
+    "usage: sounding check [recipe-id] [--pack FILE ...] [--save FILE] [--system FILE] [--catalog FILE|none]";
 
 /// Parse the arguments after `check`. Pure (unit-tested); unknown flags and
 /// duplicate positionals are usage errors (nonzero exit, per review).
@@ -51,6 +55,13 @@ pub fn parse_args(args: &[String]) -> Result<CheckArgs, String> {
                 Some(path) if parsed.system.is_none() => parsed.system = Some(PathBuf::from(path)),
                 Some(_) => return Err("--system given twice".into()),
                 None => return Err("--system requires a file path".into()),
+            },
+            "--catalog" => match it.next() {
+                Some(v) if parsed.catalog == CatalogArg::Default => {
+                    parsed.catalog = catalog_arg::parse_value(v)
+                }
+                Some(_) => return Err("--catalog given twice".into()),
+                None => return Err("--catalog requires FILE or `none`".into()),
             },
             flag if flag.starts_with("--") => return Err(format!("unknown flag `{flag}`")),
             id if parsed.recipe.is_none() => parsed.recipe = Some(id.to_string()),
@@ -147,7 +158,14 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        match system_report(&catalog, &system) {
+        let stars = match catalog_arg::load(&parsed.catalog) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        match system_report(&catalog, &system, &stars) {
             Ok(output) => print!("{}", output.text),
             Err(e) => {
                 eprintln!("{e}");
@@ -185,9 +203,29 @@ mod tests {
                 packs: vec!["a.ron".into(), "b.ron".into()],
                 save: Some("w.json".into()),
                 system: Some("s.json".into()),
+                catalog: CatalogArg::Default,
             }
         );
         assert_eq!(parse_args(&[]).unwrap(), CheckArgs::default());
+        // `--catalog` (WI 1138): `none` and a path; twice is a usage error.
+        let none: Vec<String> = ["--catalog", "none"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_args(&none).unwrap().catalog, CatalogArg::None);
+        let file: Vec<String> = ["--catalog", "c.ron"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            parse_args(&file).unwrap().catalog,
+            CatalogArg::File(PathBuf::from("c.ron"))
+        );
+        let twice: Vec<String> = ["--catalog", "none", "--catalog", "none"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(parse_args(&twice).is_err());
     }
 
     #[test]

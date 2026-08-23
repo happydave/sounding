@@ -28,4 +28,6 @@
     ),
     // The first mission (WI 551): reach 100 m. The lore *store* arrives at WI 554.
     missions: ["first-hop"],
+    // The real-star sky (WI 1138): content/catalogs/hyg.ron.
+    star_catalog: "hyg",
 )

@@ -62,6 +62,7 @@ pub mod scenario;
 pub mod session;
 pub mod shape;
 pub mod sim;
+pub mod sky_bake;
 mod star_derive;
 pub mod star_digest;
 pub mod surface;

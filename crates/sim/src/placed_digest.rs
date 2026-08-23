@@ -166,6 +166,7 @@ mod tests {
     use crate::body_asset::BodyAsset;
     use crate::content::{self, Record};
     use crate::frame::FrameId;
+    use crate::galaxy_hyg::StarCatalog;
     use crate::orbit::Orbit;
     use crate::placed::{compile_system, CompiledSystem};
     use crate::star_digest::digest_star;
@@ -276,8 +277,13 @@ mod tests {
     }
 
     fn compile_fixture(sys: &System, assets: &[BodyAsset]) -> CompiledSystem {
-        compile_system(sys, assets, content::embedded_catalog())
-            .unwrap_or_else(|e| panic!("fixture `{}` must compile: {e}", sys.id))
+        compile_system(
+            sys,
+            assets,
+            content::embedded_catalog(),
+            &StarCatalog::none(),
+        )
+        .unwrap_or_else(|e| panic!("fixture `{}` must compile: {e}", sys.id))
     }
 
     /// The full golden matrix: per fixture system, a `:star` row (system id +

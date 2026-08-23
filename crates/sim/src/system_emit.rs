@@ -64,6 +64,7 @@ use crate::bodygen::{child_seed, Archetype, Rng};
 use crate::content::{Catalog, ContentError, Record, StarDefinition};
 use crate::formation::{self, CompositionClass, FormationError, ProtoPlanet};
 use crate::frame::FrameId;
+use crate::galaxy_hyg::StarCatalog;
 use crate::orbit::Orbit;
 use crate::persist::{Payload, SavedDocument};
 use crate::placed::{self, PlacedBodyView, PlacedError};
@@ -356,6 +357,7 @@ pub fn generate_system(
     system_seed: u64,
     star_seed: Option<u64>,
     name: Option<&str>,
+    stars: &StarCatalog,
 ) -> Result<GeneratedSystem, EmitError> {
     // --- Resolve the star (typed refusals — the placed.rs posture). ---
     let base_catalog = Catalog::compose(pack_texts, &[], &[])?;
@@ -764,7 +766,7 @@ pub fn generate_system(
     // (3) + (4) The emitted system compiles; every placed view digest matches
     // the generation-time set, and every view's medium is bit-identical to
     // its record's intrinsic medium (C3 rule 1 as bit-identity).
-    let compiled = placed::compile_system(&system, &assets, &catalog)?;
+    let compiled = placed::compile_system(&system, &assets, &catalog, stars)?;
     if compiled.views.len() != planets.len() {
         return Err(EmitError::RoundTrip {
             comparison: "placed view count",
@@ -978,8 +980,8 @@ mod tests {
     /// byte-identical pack text and byte-identical serialized documents.
     #[test]
     fn generation_is_deterministic_byte_identical() {
-        let a = generate_system(&embedded(), "sol", 42, None, None).unwrap();
-        let b = generate_system(&embedded(), "sol", 42, None, None).unwrap();
+        let a = generate_system(&embedded(), "sol", 42, None, None, &StarCatalog::none()).unwrap();
+        let b = generate_system(&embedded(), "sol", 42, None, None, &StarCatalog::none()).unwrap();
         assert_eq!(a.pack, b.pack);
         assert_eq!(a.system_json, b.system_json);
         assert_eq!(a.digest, b.digest);
@@ -1013,7 +1015,8 @@ mod tests {
         assert!(out.planets.iter().any(|p| p.tidally_locked));
         assert!(out.planets.iter().any(|p| p.migrated));
 
-        let gen = generate_system(&embedded(), "sol", 366, None, None).unwrap();
+        let gen =
+            generate_system(&embedded(), "sol", 366, None, None, &StarCatalog::none()).unwrap();
         assert_eq!(gen.planet_count, out.planets.len());
         assert_eq!(gen.star_ref, "sol");
         assert!(gen.pack.contains("tags: [\"generated\", \"star-seat\"]"));
@@ -1125,7 +1128,8 @@ mod tests {
     #[test]
     fn u1_no_emitted_field_is_a_derived_name() {
         for seed in SEEDS {
-            let gen = generate_system(&embedded(), "sol", seed, None, None).unwrap();
+            let gen = generate_system(&embedded(), "sol", seed, None, None, &StarCatalog::none())
+                .unwrap();
             for block in gen.pack.split("BodyRecipe((").skip(1) {
                 let sampled = block.contains("parent: \"rocky\"");
                 let (mode, derived): (&str, &[&str]) = if sampled {
@@ -1149,7 +1153,15 @@ mod tests {
     /// (self-verified equality inside `generate_system`).
     #[test]
     fn star_seed_variant_emits_a_resolving_star_child() {
-        let gen = generate_system(&embedded(), "g_dwarf", 42, Some(7), None).unwrap();
+        let gen = generate_system(
+            &embedded(),
+            "g_dwarf",
+            42,
+            Some(7),
+            None,
+            &StarCatalog::none(),
+        )
+        .unwrap();
         assert_eq!(gen.star_ref, format!("{}-star", gen.system.id));
         assert!(gen.system.id.ends_with("-s0000000000000007"));
         assert!(gen.pack.contains("Star(("));
@@ -1168,7 +1180,15 @@ mod tests {
         };
         assert_eq!(child, parent.resample(7).unwrap());
         // Determinism holds for the variant too.
-        let again = generate_system(&embedded(), "g_dwarf", 42, Some(7), None).unwrap();
+        let again = generate_system(
+            &embedded(),
+            "g_dwarf",
+            42,
+            Some(7),
+            None,
+            &StarCatalog::none(),
+        )
+        .unwrap();
         assert_eq!(gen.pack, again.pack);
         assert_eq!(gen.system_json, again.system_json);
     }
@@ -1188,7 +1208,7 @@ mod tests {
                     metallicity: -2.0, luminosity: 0.000001, radius: 0.05 )),
             ])"#;
         let texts = vec![content::embedded_pack_source(), starved];
-        let gen = generate_system(&texts, "starved", 42, None, None).unwrap();
+        let gen = generate_system(&texts, "starved", 42, None, None, &StarCatalog::none()).unwrap();
         assert_eq!(gen.planet_count, 0);
         assert_eq!(gen.system.bodies.len(), 1);
         assert!(matches!(gen.system.bodies[0].placement, Placement::Root));
@@ -1198,7 +1218,8 @@ mod tests {
         all.push(&gen.pack);
         let catalog = Catalog::compose(&all, &[], &[]).unwrap();
         let assets = vec![record_body(&catalog, &gen.system.bodies[0].asset_id).clone()];
-        let compiled = placed::compile_system(&gen.system, &assets, &catalog).unwrap();
+        let compiled =
+            placed::compile_system(&gen.system, &assets, &catalog, &StarCatalog::none()).unwrap();
         assert!(compiled.views.is_empty());
     }
 
@@ -1207,29 +1228,37 @@ mod tests {
     fn refusals_are_loud_and_typed() {
         // Unknown star.
         assert!(matches!(
-            generate_system(&embedded(), "nope", 1, None, None),
+            generate_system(&embedded(), "nope", 1, None, None, &StarCatalog::none()),
             Err(EmitError::UnknownStar(id)) if id == "nope"
         ));
         // Not a star.
         assert!(matches!(
-            generate_system(&embedded(), "earthlike", 1, None, None),
+            generate_system(&embedded(), "earthlike", 1, None, None, &StarCatalog::none()),
             Err(EmitError::NotAStar(id)) if id == "earthlike"
         ));
         // --star-seed against the fixed `sol` record: no bands to draw.
         assert!(matches!(
-            generate_system(&embedded(), "sol", 1, Some(7), None),
+            generate_system(&embedded(), "sol", 1, Some(7), None, &StarCatalog::none()),
             Err(EmitError::StarNotSampled(id)) if id == "sol"
         ));
         // A star seed above the authored ceiling.
         assert!(matches!(
-            generate_system(&embedded(), "g_dwarf", 1, Some(MAX_AUTHORED_SEED + 1), None),
+            generate_system(&embedded(), "g_dwarf", 1, Some(MAX_AUTHORED_SEED + 1), None, &StarCatalog::none()),
             Err(EmitError::SeedCeiling { seed }) if seed == MAX_AUTHORED_SEED + 1
         ));
         // Exactly the ceiling is allowed (inclusive bound).
-        generate_system(&embedded(), "g_dwarf", 1, Some(MAX_AUTHORED_SEED), None).unwrap();
+        generate_system(
+            &embedded(),
+            "g_dwarf",
+            1,
+            Some(MAX_AUTHORED_SEED),
+            None,
+            &StarCatalog::none(),
+        )
+        .unwrap();
         // A record-id collision with a user-pack id surfaces the composition's
         // typed DuplicateId through self-verification; nothing returned.
-        let seat_id = generate_system(&embedded(), "sol", 3, None, None)
+        let seat_id = generate_system(&embedded(), "sol", 3, None, None, &StarCatalog::none())
             .unwrap()
             .emitted_record_ids[0]
             .clone();
@@ -1246,7 +1275,7 @@ mod tests {
         );
         let texts = vec![content::embedded_pack_source(), collide.as_str()];
         assert!(matches!(
-            generate_system(&texts, "sol", 3, None, None),
+            generate_system(&texts, "sol", 3, None, None, &StarCatalog::none()),
             Err(EmitError::Content(_))
         ));
     }
@@ -1333,7 +1362,8 @@ mod tests {
             }),
         };
         let assets = vec![record_body(&catalog, "earthlike").clone(), jove.clone()];
-        let compiled = placed::compile_system(&sys, &assets, &catalog).unwrap();
+        let compiled =
+            placed::compile_system(&sys, &assets, &catalog, &StarCatalog::none()).unwrap();
         let view = compiled.view(FrameId(1)).unwrap();
         assert_eq!(view.flux.to_bits(), s.to_bits());
         assert_eq!(
@@ -1393,8 +1423,15 @@ mod tests {
         assert!(cases.len() >= 200, "{} runs", cases.len());
 
         for (star, seed, star_seed) in cases {
-            let gen = generate_system(&embedded(), star, seed, star_seed, None)
-                .unwrap_or_else(|e| panic!("{star}@{seed} (star seed {star_seed:?}): {e}"));
+            let gen = generate_system(
+                &embedded(),
+                star,
+                seed,
+                star_seed,
+                None,
+                &StarCatalog::none(),
+            )
+            .unwrap_or_else(|e| panic!("{star}@{seed} (star seed {star_seed:?}): {e}"));
             runs += 1;
             let catalog = compose_with(&gen.pack);
 
@@ -1416,8 +1453,9 @@ mod tests {
                 .iter()
                 .map(|b| record_body(&catalog, &b.asset_id).clone())
                 .collect();
-            let compiled = placed::compile_system(&gen.system, &assets, &catalog)
-                .unwrap_or_else(|e| panic!("{star}@{seed}: {e}"));
+            let compiled =
+                placed::compile_system(&gen.system, &assets, &catalog, &StarCatalog::none())
+                    .unwrap_or_else(|e| panic!("{star}@{seed}: {e}"));
             assert_eq!(compiled.views.len(), gen.planet_count, "{star}@{seed}");
             let seat_radius = assets[0].radius;
             for (view, body) in compiled.views.iter().zip(&gen.system.bodies[1..]) {
@@ -1457,7 +1495,8 @@ mod tests {
 
         // sol @ 366: the full-mapping seed (giants/icy/stripped/locked/
         // migrated — re-pinned by WI 964, was 11).
-        let gen = generate_system(&embedded(), "sol", 366, None, None).unwrap();
+        let gen =
+            generate_system(&embedded(), "sol", 366, None, None, &StarCatalog::none()).unwrap();
         assert!(gen.planet_count > 0);
 
         // Keep: the system document through the real library; the pack as text.
@@ -1482,7 +1521,8 @@ mod tests {
             .iter()
             .map(|b| record_body(&catalog, &b.asset_id).clone())
             .collect();
-        let compiled = placed::compile_system(&system, &assets, &catalog).unwrap();
+        let compiled =
+            placed::compile_system(&system, &assets, &catalog, &StarCatalog::none()).unwrap();
         assert_eq!(compiled.views.len(), gen.planet_count);
         let recompiled: Vec<u64> = compiled.views.iter().map(digest_placed_view).collect();
         assert_eq!(
@@ -1497,7 +1537,8 @@ mod tests {
     /// family (a distinct prefix + shape).
     #[test]
     fn emitted_ids_are_distinct_from_the_generated_body_family() {
-        let gen = generate_system(&embedded(), "sol", 42, None, None).unwrap();
+        let gen =
+            generate_system(&embedded(), "sol", 42, None, None, &StarCatalog::none()).unwrap();
         assert_eq!(gen.system.id, "gen-sys-sol-000000000000002a");
         for id in &gen.emitted_record_ids {
             assert!(crate::bodygen::parse_generated_id(id).is_none(), "{id}");
@@ -1505,7 +1546,15 @@ mod tests {
         }
         // --name overrides the display name only: records and pack text are
         // name-independent.
-        let named = generate_system(&embedded(), "sol", 42, None, Some("Home Sweet Home")).unwrap();
+        let named = generate_system(
+            &embedded(),
+            "sol",
+            42,
+            None,
+            Some("Home Sweet Home"),
+            &StarCatalog::none(),
+        )
+        .unwrap();
         assert_eq!(named.system.name, "Home Sweet Home");
         assert_eq!(named.pack, gen.pack);
         assert_eq!(named.system.id, gen.system.id);
@@ -1546,20 +1595,30 @@ mod tests {
     fn golden_matrix() -> Vec<(String, u64)> {
         let mut rows = Vec::new();
         for seed in SEEDS {
-            let gen = generate_system(&embedded(), "sol", seed, None, None).unwrap();
+            let gen = generate_system(&embedded(), "sol", seed, None, None, &StarCatalog::none())
+                .unwrap();
             rows.push((
                 format!("emit:sol:{seed}"),
                 emit_digest(&gen.pack, &gen.system_json),
             ));
         }
         for id in ARCHETYPES {
-            let gen = generate_system(&embedded(), id, 42, None, None).unwrap();
+            let gen =
+                generate_system(&embedded(), id, 42, None, None, &StarCatalog::none()).unwrap();
             rows.push((
                 format!("emit:{id}:42"),
                 emit_digest(&gen.pack, &gen.system_json),
             ));
         }
-        let gen = generate_system(&embedded(), "g_dwarf", 42, Some(7), None).unwrap();
+        let gen = generate_system(
+            &embedded(),
+            "g_dwarf",
+            42,
+            Some(7),
+            None,
+            &StarCatalog::none(),
+        )
+        .unwrap();
         rows.push((
             "emit:g_dwarf:s7:42".to_string(),
             emit_digest(&gen.pack, &gen.system_json),

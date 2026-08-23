@@ -51,9 +51,10 @@
 
 use crate::body_asset::BodyAsset;
 use crate::body_digest::digest_body;
-use crate::content::{Catalog, Record, StarRecord};
+use crate::content::{Catalog, ContentError, Record, StarRecord};
 use crate::fluid::FluidMedium;
 use crate::frame::FrameId;
+use crate::galaxy_hyg::StarCatalog;
 use crate::system::{Placement, System, SystemBody};
 use crate::universe::Universe;
 use std::collections::BTreeMap;
@@ -123,6 +124,12 @@ pub enum PlacedError {
     UnknownStar { reference: String },
     /// A primary or companion references a record that is not `Star`-kind.
     NotAStar { reference: String },
+    /// A primary or companion references a real star by catalog address
+    /// (`g:…/hyg/<id>`) that the star catalog context cannot resolve — the
+    /// document is absent or does not hold the id (WI 1138 plan B.1, a
+    /// [`ContentError::UnresolvedReference`] carried in its own shape so the
+    /// error stays `Clone + PartialEq`).
+    Unresolved { record: String, reference: String },
     /// Under a primary, a placed body's asset id has no `BodyRecipe` record
     /// in the catalog ("a star-placed body must be recipe-backed" — the
     /// WI 891 snapshot substitution is refused this slice, by decision).
@@ -147,6 +154,14 @@ impl std::fmt::Display for PlacedError {
             PlacedError::UnknownStar { reference } => {
                 write!(f, "unknown star record: {reference}")
             }
+            PlacedError::Unresolved { record, reference } => write!(
+                f,
+                "{}",
+                ContentError::UnresolvedReference {
+                    record: record.clone(),
+                    reference: reference.clone(),
+                }
+            ),
             PlacedError::NotAStar { reference } => {
                 write!(f, "record `{reference}` is not a star")
             }
@@ -190,6 +205,25 @@ fn star_record<'a>(catalog: &'a Catalog, reference: &str) -> Result<&'a StarReco
             reference: reference.to_string(),
         }),
     }
+}
+
+/// The cross-boundary check (WI 1138 plan B.1) in the placed error shape.
+fn check_catalog_reference(
+    stars: &StarCatalog,
+    record: &str,
+    reference: &str,
+) -> Result<(), PlacedError> {
+    stars
+        .check_reference(record, reference)
+        .map_err(|e| match e {
+            ContentError::UnresolvedReference { record, reference } => {
+                PlacedError::Unresolved { record, reference }
+            }
+            other => PlacedError::Unresolved {
+                record: record.to_string(),
+                reference: other.to_string(),
+            },
+        })
 }
 
 /// The governing stellar distance of `body` (the distance rule, B2): the
@@ -260,11 +294,14 @@ fn derive_placed_medium(
 /// companions the same way (§A — validation is all the dormant multiplicity
 /// record gets this slice), and computes one [`PlacedBodyView`] per placed
 /// non-root body (B1–B4), each of which must be recipe-backed with a
-/// digest-matching record.
+/// digest-matching record. `stars` is the star catalog context (WI 1138):
+/// a primary or companion whose record id is a catalog address must resolve
+/// in it (the cross-boundary check), else `PlacedError::Unresolved`.
 pub fn compile_system(
     system: &System,
     assets: &[BodyAsset],
     catalog: &Catalog,
+    stars: &StarCatalog,
 ) -> Result<CompiledSystem, PlacedError> {
     let universe = system.compile(assets).map_err(PlacedError::Compile)?;
     let Some(primary) = &system.primary else {
@@ -278,8 +315,10 @@ pub fn compile_system(
 
     // The primary must resolve to a star; companions are validated (only).
     let star = star_record(catalog, &primary.star)?;
+    check_catalog_reference(stars, &system.id, &primary.star)?;
     for companion in &primary.companions {
         star_record(catalog, &companion.star)?;
+        check_catalog_reference(stars, &system.id, &companion.star)?;
     }
 
     // Compile validated exactly one root and full reachability.
@@ -429,7 +468,13 @@ mod tests {
         let assets = embedded_assets(&["earthlike", "rocky"]);
         let mut sys = system_with(vec![placed("rocky", 1, AU_M)]);
         sys.primary = None;
-        let compiled = compile_system(&sys, &assets, content::embedded_catalog()).unwrap();
+        let compiled = compile_system(
+            &sys,
+            &assets,
+            content::embedded_catalog(),
+            &StarCatalog::none(),
+        )
+        .unwrap();
         assert!(compiled.views.is_empty());
         let direct = sys.compile(&assets).unwrap();
         for frame in [FrameId(0), FrameId(1)] {
@@ -479,7 +524,7 @@ mod tests {
             record_body(&catalog, "emitted"),
         ];
         let sys = system_with(vec![placed("emitted", 1, d)]);
-        let compiled = compile_system(&sys, &assets, &catalog).unwrap();
+        let compiled = compile_system(&sys, &assets, &catalog, &StarCatalog::none()).unwrap();
         let view = compiled.view(FrameId(1)).unwrap();
         assert_eq!(view.flux.to_bits(), s.to_bits());
         assert_eq!(
@@ -520,7 +565,7 @@ mod tests {
         ];
         let d = 0.5 * AU_M;
         let sys = system_with(vec![placed("hot-rock", 1, d)]);
-        let compiled = compile_system(&sys, &assets, &catalog).unwrap();
+        let compiled = compile_system(&sys, &assets, &catalog, &StarCatalog::none()).unwrap();
         let view = compiled.view(FrameId(1)).unwrap();
         let intrinsic = &assets[1].fluid_medium;
 
@@ -562,7 +607,7 @@ mod tests {
         let assets = embedded_assets(&["earthlike", "ocean"]);
         let intrinsic_digest = crate::body_digest::digest_hex(&assets[1]);
         let sys = system_with(vec![placed("ocean", 1, 0.3 * AU_M)]);
-        let compiled = compile_system(&sys, &assets, catalog).unwrap();
+        let compiled = compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap();
         let view = compiled.view(FrameId(1)).unwrap();
         // Boiled: above the bound, the shared gate zeroes the trio.
         assert!(view.medium.atmosphere_temperature >= crate::biome::OCEAN_BOIL_THRESHOLD_K);
@@ -584,7 +629,7 @@ mod tests {
         let catalog = content::embedded_catalog();
         let assets = embedded_assets(&["earthlike", "ocean"]);
         let sys = system_with(vec![placed("ocean", 1, 20.0 * AU_M)]);
-        let compiled = compile_system(&sys, &assets, catalog).unwrap();
+        let compiled = compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap();
         let view = compiled.view(FrameId(1)).unwrap();
         assert!(view.medium.atmosphere_temperature <= crate::biome::OCEAN_FREEZE_THRESHOLD_K);
         assert_eq!(view.medium.ocean_surface_density, 0.0);
@@ -602,7 +647,7 @@ mod tests {
         let assets = embedded_assets(&["earthlike"]);
         for d in [0.2 * AU_M, AU_M, 30.0 * AU_M] {
             let sys = system_with(vec![placed("earthlike", 1, d)]);
-            let compiled = compile_system(&sys, &assets, catalog).unwrap();
+            let compiled = compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap();
             let view = compiled.view(FrameId(1)).unwrap();
             assert_eq!(
                 view.medium, assets[0].fluid_medium,
@@ -621,7 +666,7 @@ mod tests {
             placed("ocean", 1, 0.3 * AU_M),
             placed("ocean", 2, 20.0 * AU_M),
         ]);
-        let compiled = compile_system(&sys, &assets, catalog).unwrap();
+        let compiled = compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap();
         assert_eq!(compiled.views.len(), 2);
         assert!(compiled.view(FrameId(0)).is_none(), "the root has no view");
         let (hot, cold) = (
@@ -652,7 +697,7 @@ mod tests {
             },
         });
         let sys = system_with(bodies);
-        let compiled = compile_system(&sys, &assets, catalog).unwrap();
+        let compiled = compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap();
         let (planet, moon) = (
             compiled.view(FrameId(1)).unwrap(),
             compiled.view(FrameId(2)).unwrap(),
@@ -670,7 +715,7 @@ mod tests {
         let mut sys = system_with(vec![]);
         sys.primary.as_mut().unwrap().star = "nope".to_string();
         assert_eq!(
-            compile_system(&sys, &assets, catalog).unwrap_err(),
+            compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap_err(),
             PlacedError::UnknownStar {
                 reference: "nope".to_string()
             }
@@ -678,7 +723,7 @@ mod tests {
         let mut sys = system_with(vec![]);
         sys.primary.as_mut().unwrap().star = "earthlike".to_string();
         assert_eq!(
-            compile_system(&sys, &assets, catalog).unwrap_err(),
+            compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap_err(),
             PlacedError::NotAStar {
                 reference: "earthlike".to_string()
             }
@@ -691,7 +736,7 @@ mod tests {
             orbit: orbit(1.0e13),
         }];
         assert_eq!(
-            compile_system(&sys, &assets, catalog).unwrap_err(),
+            compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap_err(),
             PlacedError::NotAStar {
                 reference: "rocky".to_string()
             }
@@ -702,7 +747,7 @@ mod tests {
             star: "m_dwarf".to_string(),
             orbit: orbit(1.0e13),
         }];
-        let compiled = compile_system(&sys, &assets, catalog).unwrap();
+        let compiled = compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap();
         assert!(compiled.views.is_empty());
     }
 
@@ -717,7 +762,7 @@ mod tests {
         let assets = vec![record_body(catalog, "earthlike"), foreign];
         let sys = system_with(vec![placed("foreign", 1, AU_M)]);
         assert_eq!(
-            compile_system(&sys, &assets, catalog).unwrap_err(),
+            compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap_err(),
             PlacedError::NotRecipeBacked {
                 frame: FrameId(1),
                 asset_id: "foreign".to_string()
@@ -730,7 +775,7 @@ mod tests {
         let assets = vec![record_body(catalog, "earthlike"), drifted];
         let sys = system_with(vec![placed("ocean", 1, AU_M)]);
         assert_eq!(
-            compile_system(&sys, &assets, catalog).unwrap_err(),
+            compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap_err(),
             PlacedError::DigestMismatch {
                 frame: FrameId(1),
                 asset_id: "ocean".to_string()
@@ -747,7 +792,7 @@ mod tests {
         for bad in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
             let sys = system_with(vec![placed("rocky", 1, bad)]);
             assert_eq!(
-                compile_system(&sys, &assets, catalog).unwrap_err(),
+                compile_system(&sys, &assets, catalog, &StarCatalog::none()).unwrap_err(),
                 PlacedError::InvalidStellarDistance { frame: FrameId(1) },
                 "a = {bad}"
             );

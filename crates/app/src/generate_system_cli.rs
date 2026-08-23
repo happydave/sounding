@@ -13,6 +13,7 @@
 //! `generate-system … --keep` → inspect via `check --system` → hand-edit
 //! either artifact → re-check.
 
+use crate::catalog_arg::{self, CatalogArg};
 use sounding_sim::library::slugify;
 use sounding_sim::system_emit::generate_system;
 use sounding_sim::{content, system_library};
@@ -26,7 +27,7 @@ const SYSTEMS_DIR: &str = "saves/systems";
 
 /// Parsed arguments: `sounding generate-system <star-id> --seed N
 /// [--star-seed M] [--name NAME] [--pack FILE ...] [--out-pack FILE]
-/// [--out-system FILE] [--keep]`.
+/// [--out-system FILE] [--keep] [--catalog FILE|none]`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GenerateSystemArgs {
     pub star: String,
@@ -37,10 +38,14 @@ pub struct GenerateSystemArgs {
     pub out_pack: Option<PathBuf>,
     pub out_system: Option<PathBuf>,
     pub keep: bool,
+    /// The star catalog document the self-verifying placed compile checks a
+    /// catalog-address star against (WI 1138).
+    pub catalog: CatalogArg,
 }
 
 pub const USAGE: &str = "usage: sounding generate-system <star-id> --seed N [--star-seed M] \
-     [--name NAME] [--pack FILE ...] [--out-pack FILE] [--out-system FILE] [--keep]";
+     [--name NAME] [--pack FILE ...] [--out-pack FILE] [--out-system FILE] [--keep] \
+     [--catalog FILE|none]";
 
 /// Parse the arguments after `generate-system`. Pure; `--seed` is required
 /// (the system seed is the identity — no silent default).
@@ -87,6 +92,13 @@ pub fn parse_args(args: &[String]) -> Result<GenerateSystemArgs, String> {
                 None => return Err("--out-system requires a file path".into()),
             },
             "--keep" => parsed.keep = true,
+            "--catalog" => match it.next() {
+                Some(v) if parsed.catalog == CatalogArg::Default => {
+                    parsed.catalog = catalog_arg::parse_value(v)
+                }
+                Some(_) => return Err("--catalog given twice".into()),
+                None => return Err("--catalog requires FILE or `none`".into()),
+            },
             flag if flag.starts_with("--") => return Err(format!("unknown flag `{flag}`")),
             id if star.is_none() => star = Some(id.to_string()),
             extra => return Err(format!("unexpected argument `{extra}`")),
@@ -117,12 +129,20 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let stars = match catalog_arg::load(&parsed.catalog) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     let generated = match generate_system(
         &refs,
         &parsed.star,
         parsed.seed,
         parsed.star_seed,
         parsed.name.as_deref(),
+        &stars,
     ) {
         Ok(generated) => generated,
         Err(e) => {
@@ -229,8 +249,14 @@ mod tests {
                 out_pack: Some("p.ron".into()),
                 out_system: Some("s.json".into()),
                 keep: true,
+                catalog: CatalogArg::Default,
             }
         );
+        let none: Vec<String> = ["sol", "--seed", "1", "--catalog", "none"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_args(&none).unwrap().catalog, CatalogArg::None);
         // Minimal form: star + --seed.
         let minimal: Vec<String> = ["g_dwarf", "--seed", "0"]
             .iter()

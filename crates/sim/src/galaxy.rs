@@ -29,7 +29,7 @@
 use crate::bodygen::{child_seed, Rng};
 use crate::content::{self, StarDefinition};
 use crate::formation_math::{det_cbrt, det_exp, det_log10, det_pow10, det_tanh, pow_u};
-use crate::galaxy_hyg::{bright_limit, catalog_stars_in, CatalogStar};
+use crate::galaxy_hyg::{CatalogStar, StarCatalog};
 use crate::galaxy_sky::{apparent_magnitude, system_absolute_v};
 use crate::orbit::Orbit;
 use crate::system_emit::GM_SUN;
@@ -315,7 +315,7 @@ impl fmt::Display for SectorId {
 }
 
 /// The kind of entity an address names (WI 1137): a procedural star of one
-/// class stream, or a real star of the embedded HYG catalog (slug `hyg`,
+/// class stream, or a real star of the loaded HYG catalog document (slug `hyg`,
 /// index = the HYG id — never renumbered by the catalog, never reused
 /// here). Catalog kinds order after every class so sky-sort ties stay
 /// deterministic.
@@ -395,8 +395,8 @@ pub enum GalaxyError {
     /// A position lies outside the root cube.
     OutsideGalaxy,
     /// An address indexes past the class's count in its sector (or names a
-    /// HYG id the embedded pack does not hold — `count` is then the pack's
-    /// record count).
+    /// HYG id the loaded catalog document does not hold — `count` is then
+    /// the document's record count, 0 with no document).
     NoSuchStar { address: String, count: u32 },
     /// A procedural index the HYG merge suppressed (WI 1137 plan C.1): the
     /// address is real and stable, but no star stands there.
@@ -683,7 +683,7 @@ impl SectorStar {
 /// A leaf sector's full population: the five class streams concatenated in
 /// class order, each in index order, after the HYG merge (WI 1137 plan C.1:
 /// R2 tail displacement, then R1's magnitude hole), plus the leaf's real
-/// stars from the embedded HYG pack.
+/// stars from the loaded HYG catalog document (empty with `StarCatalog::none()`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SectorPopulation {
     pub sector: SectorId,
@@ -904,10 +904,13 @@ fn class_count(sector: SectorId, class: StarClass, cs: u64) -> u32 {
 /// R2's displacement count (WI 1137 plan C.1): the leaf's catalog stars of
 /// this census class that R1 does not already account for (fainter than
 /// the bright limit from HOME) — each displaces one star from the tail of
-/// the class stream.
-fn displaced_count(sector: SectorId, class: StarClass) -> u32 {
-    let limit = bright_limit();
-    catalog_stars_in(sector)
+/// the class stream. Zero with no catalog (WI 1138: the 1129 population).
+fn displaced_count(catalog: &StarCatalog, sector: SectorId, class: StarClass) -> u32 {
+    let Some(limit) = catalog.bright_limit() else {
+        return 0;
+    };
+    catalog
+        .stars_in(sector)
         .iter()
         .filter(|c| c.census_class == Some(class) && c.apparent_v_home() > limit)
         .count() as u32
@@ -915,10 +918,13 @@ fn displaced_count(sector: SectorId, class: StarClass) -> u32 {
 
 /// R1 (WI 1137 plan C.1): a procedural system that would appear at or
 /// brighter than the pack's bright limit from HOME is a double of a real
-/// star HYG is complete for — suppressed.
-fn outshines(star: &SectorStar) -> bool {
+/// star HYG is complete for — suppressed. Never with no catalog.
+fn outshines(catalog: &StarCatalog, star: &SectorStar) -> bool {
+    let Some(limit) = catalog.bright_limit() else {
+        return false;
+    };
     let d = (star.position - HOME).length();
-    apparent_magnitude(system_absolute_v(star), d) <= bright_limit()
+    apparent_magnitude(system_absolute_v(star), d) <= limit
 }
 
 /// How many procedural stars the HYG merge suppressed in a leaf, per class
@@ -931,41 +937,35 @@ pub struct MergeReport {
     pub outshone: [u32; 5],
 }
 
-/// The merge's suppression counts for a leaf.
-pub fn merge_report(sector: SectorId) -> MergeReport {
+/// The merge's suppression counts for a leaf (all zero with no catalog).
+pub fn merge_report(catalog: &StarCatalog, sector: SectorId) -> MergeReport {
     let mut r = MergeReport::default();
     let (min, side) = sector.bounds();
     for class in StarClass::ALL {
         let cs = class_seed(sector, class);
         let count = class_count(sector, class, cs);
-        let kept = count.saturating_sub(displaced_count(sector, class));
+        let kept = count.saturating_sub(displaced_count(catalog, sector, class));
         r.displaced[class as usize] = count - kept;
         r.outshone[class as usize] = (0..kept)
-            .filter(|&i| outshines(&sample_star(sector, class, cs, i, min, side)))
+            .filter(|&i| outshines(catalog, &sample_star(sector, class, cs, i, min, side)))
             .count() as u32;
     }
     r
 }
 
-/// The class stream with **no** HYG merge (WI 1129's sample) — the
-/// reference the merge tests compare against; never a consumer path.
+/// The class stream after R2 and **before** R1 (test-only stage, WI 1137
+/// plan C.3 (ii)). The no-merge reference is simply
+/// `sample_class(&StarCatalog::none(), ..)` since WI 1138.
 #[cfg(test)]
-pub(crate) fn sample_class_raw(sector: SectorId, class: StarClass) -> Vec<SectorStar> {
+pub(crate) fn sample_class_r2(
+    catalog: &StarCatalog,
+    sector: SectorId,
+    class: StarClass,
+) -> Vec<SectorStar> {
     let cs = class_seed(sector, class);
     let (min, side) = sector.bounds();
-    let count = class_count(sector, class, cs);
-    (0..count)
-        .map(|i| sample_star(sector, class, cs, i, min, side))
-        .collect()
-}
-
-/// The class stream after R2 and **before** R1 (test-only stage, plan C.3
-/// (ii)).
-#[cfg(test)]
-pub(crate) fn sample_class_r2(sector: SectorId, class: StarClass) -> Vec<SectorStar> {
-    let cs = class_seed(sector, class);
-    let (min, side) = sector.bounds();
-    let count = class_count(sector, class, cs).saturating_sub(displaced_count(sector, class));
+    let count =
+        class_count(sector, class, cs).saturating_sub(displaced_count(catalog, sector, class));
     (0..count)
         .map(|i| sample_star(sector, class, cs, i, min, side))
         .collect()
@@ -978,13 +978,15 @@ pub(crate) fn sample_class_r2(sector: SectorId, class: StarClass) -> Vec<SectorS
 /// faint stars of the class), then R1 removes any survivor that would
 /// outshine the HYG bright limit from HOME — interior holes, so a consumer
 /// must never index this vector by address index (`star_at` does not).
-pub fn sample_class(sector: SectorId, class: StarClass) -> Vec<SectorStar> {
+/// With `StarCatalog::none()` this is WI 1129's stream exactly (WI 1138 I1).
+pub fn sample_class(catalog: &StarCatalog, sector: SectorId, class: StarClass) -> Vec<SectorStar> {
     let cs = class_seed(sector, class);
     let (min, side) = sector.bounds();
-    let count = class_count(sector, class, cs).saturating_sub(displaced_count(sector, class));
+    let count =
+        class_count(sector, class, cs).saturating_sub(displaced_count(catalog, sector, class));
     (0..count)
         .map(|i| sample_star(sector, class, cs, i, min, side))
-        .filter(|s| !outshines(s))
+        .filter(|s| !outshines(catalog, s))
         .collect()
 }
 
@@ -1074,13 +1076,16 @@ fn sample_star(
 }
 
 /// Sample a whole leaf sector (plan C.1): the five class streams in class
-/// order. Pure — no cache involved; see [`Galaxy`] for the LRU front.
-pub fn sample_sector(sector: SectorId) -> SectorPopulation {
+/// order. Pure — no cache involved; see [`Galaxy`] for the LRU front. The
+/// star catalog context decides the merge: `none` ⇒ the 1129 population
+/// with an empty `catalog` field.
+pub fn sample_sector(catalog: &StarCatalog, sector: SectorId) -> SectorPopulation {
     let mut stars = Vec::new();
     for class in StarClass::ALL {
-        stars.extend(sample_class(sector, class));
+        stars.extend(sample_class(catalog, sector, class));
     }
-    let catalog = crate::galaxy_hyg::catalog_stars_in(sector)
+    let catalog = catalog
+        .stars_in(sector)
         .iter()
         .map(|&s| s.clone())
         .collect();
@@ -1095,8 +1100,8 @@ pub fn sample_sector(sector: SectorId) -> SectorPopulation {
 /// address index** — one star drawn from its own streams, never a vector
 /// position (WI 1137 plan C.1: R1 punches interior holes). Typed refusals:
 /// past the class's count, displaced by R2, outshone under R1, a catalog
-/// address (use `galaxy_hyg::catalog_star`).
-pub fn star_at(address: StarAddress) -> Result<SectorStar, GalaxyError> {
+/// address (use `StarCatalog::star`).
+pub fn star_at(catalog: &StarCatalog, address: StarAddress) -> Result<SectorStar, GalaxyError> {
     let class = address.kind.class().ok_or_else(|| GalaxyError::WrongKind {
         address: address.to_string(),
         expected: "procedural",
@@ -1109,7 +1114,7 @@ pub fn star_at(address: StarAddress) -> Result<SectorStar, GalaxyError> {
             count,
         });
     }
-    if address.index >= count.saturating_sub(displaced_count(address.sector, class)) {
+    if address.index >= count.saturating_sub(displaced_count(catalog, address.sector, class)) {
         return Err(GalaxyError::Suppressed {
             address: address.to_string(),
             rule: Suppression::Displaced,
@@ -1117,7 +1122,7 @@ pub fn star_at(address: StarAddress) -> Result<SectorStar, GalaxyError> {
     }
     let (min, side) = address.sector.bounds();
     let star = sample_star(address.sector, class, cs, address.index, min, side);
-    if outshines(&star) {
+    if outshines(catalog, &star) {
         return Err(GalaxyError::Suppressed {
             address: address.to_string(),
             rule: Suppression::Outshone,
@@ -1142,33 +1147,44 @@ pub fn star_at(address: StarAddress) -> Result<SectorStar, GalaxyError> {
 /// bound in the WI 1129 code log (plan D.4).
 pub const SECTOR_CACHE_CAPACITY: usize = 512;
 
-/// A galaxy handle: the sampler behind an LRU cache. Results are identical
-/// to [`sample_sector`] — the cache is a cost, never a semantics.
+/// A galaxy handle: the star catalog context plus the sampler behind an LRU
+/// cache. Results are identical to [`sample_sector`] with the same context —
+/// the cache is a cost, never a semantics. Main-thread (`Rc`); a bake thread
+/// clones the context (`Arc`) and queries without one.
 pub struct Galaxy {
+    catalog: StarCatalog,
     capacity: usize,
     cache: HashMap<SectorId, Rc<SectorPopulation>>,
     order: VecDeque<SectorId>,
 }
 
 impl Default for Galaxy {
+    /// The procedural-only galaxy at the default capacity.
     fn default() -> Self {
-        Self::with_capacity(SECTOR_CACHE_CAPACITY)
+        Self::with_capacity(StarCatalog::none(), SECTOR_CACHE_CAPACITY)
     }
 }
 
 impl Galaxy {
-    pub fn new() -> Self {
-        Self::default()
+    /// A galaxy over `catalog` at the default capacity.
+    pub fn new(catalog: StarCatalog) -> Self {
+        Self::with_capacity(catalog, SECTOR_CACHE_CAPACITY)
     }
 
     /// A cache bounded to `capacity` sectors (the default is
     /// [`SECTOR_CACHE_CAPACITY`]).
-    pub fn with_capacity(capacity: usize) -> Self {
+    pub fn with_capacity(catalog: StarCatalog, capacity: usize) -> Self {
         Galaxy {
+            catalog,
             capacity: capacity.max(1),
             cache: HashMap::new(),
             order: VecDeque::new(),
         }
+    }
+
+    /// The star catalog context this galaxy samples with.
+    pub fn catalog(&self) -> &StarCatalog {
+        &self.catalog
     }
 
     /// The sector's population (sampled on first touch, cached after).
@@ -1178,7 +1194,7 @@ impl Galaxy {
             self.touch(sector);
             return p;
         }
-        let p = Rc::new(sample_sector(sector));
+        let p = Rc::new(sample_sector(&self.catalog, sector));
         if self.cache.len() >= self.capacity {
             if let Some(old) = self.order.pop_front() {
                 self.cache.remove(&old);
@@ -1236,11 +1252,60 @@ pub fn star_pack_text(star: &StarDefinition, address: StarAddress) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The shipped star catalog (test-only cache, WI 1138).
+    fn shipped() -> &'static StarCatalog {
+        crate::galaxy_hyg::tests::shipped_catalog()
+    }
+
     use super::*;
     use crate::content::StellarStage;
 
     fn rng(seed: u64) -> Rng {
         Rng::new(seed)
+    }
+
+    /// WI 1138 plan A.4: with no star catalog context the galaxy is WI
+    /// 1129's — no catalog stars, no suppression, a procedural-only sky —
+    /// and a catalog-kind address is a typed refusal.
+    #[test]
+    fn no_context_is_the_procedural_galaxy() {
+        let none = StarCatalog::none();
+        let home = SectorId::from_position(HOME).unwrap();
+        let pop = sample_sector(&none, home);
+        assert!(pop.catalog.is_empty());
+        assert_eq!(merge_report(&none, home), MergeReport::default());
+        let merged = sample_sector(shipped(), home);
+        assert!(!merged.catalog.is_empty());
+        assert!(merge_report(shipped(), home) != MergeReport::default());
+        // The raw stream is the no-context stream, exactly.
+        for class in StarClass::ALL {
+            let raw = sample_class(&none, home, class);
+            let cs = class_seed(home, class);
+            let (min, side) = home.bounds();
+            let count = class_count(home, class, cs);
+            assert_eq!(raw.len(), count as usize);
+            for (i, s) in raw.iter().enumerate() {
+                assert_eq!(s, &sample_star(home, class, cs, i as u32, min, side));
+                assert_eq!(star_at(&none, s.address).unwrap(), *s);
+            }
+        }
+        // A catalog-kind address with no document: WrongKind for star_at
+        // (it is not procedural), NoSuchStar for the context.
+        let real = &merged.catalog[0];
+        assert!(matches!(
+            star_at(&none, real.address),
+            Err(GalaxyError::WrongKind { .. })
+        ));
+        assert!(matches!(
+            none.star(real.address),
+            Err(GalaxyError::NoSuchStar { count: 0, .. })
+        ));
+        // The procedural-only sky from HOME has no catalog entries and is
+        // not empty.
+        let sky = crate::galaxy_sky::sky_catalog(&none, HOME, 6.5, usize::MAX, None);
+        assert!(!sky.is_empty());
+        assert!(sky.iter().all(|e| e.address.kind != StarKind::Catalog));
+        assert_eq!(crate::galaxy_sky::catalog_entry_count(&none, HOME, 6.5), 0);
     }
 
     /// Leaves whose centre lies within `radius` pc of `centre`.
@@ -1413,9 +1478,9 @@ pub(crate) mod tests {
     #[test]
     fn class_streams_are_independent_and_the_cache_is_unobservable() {
         let home = SectorId::from_position(HOME).unwrap();
-        let full = sample_sector(home);
+        let full = sample_sector(shipped(), home);
         for class in StarClass::ALL {
-            let alone = sample_class(home, class);
+            let alone = sample_class(shipped(), home, class);
             let in_full: Vec<&SectorStar> = full.class(class).collect();
             assert_eq!(alone.len(), in_full.len());
             for (a, b) in alone.iter().zip(in_full) {
@@ -1436,16 +1501,19 @@ pub(crate) mod tests {
         }
         // star_at resolves the same record by address, primary and companion.
         for s in &full.stars {
-            assert_eq!(&star_at(s.address).unwrap(), s);
+            assert_eq!(&star_at(shipped(), s.address).unwrap(), s);
             if let Some(c) = &s.companion {
-                assert_eq!(star_at(c.address).unwrap().companion.as_ref(), Some(c));
+                assert_eq!(
+                    star_at(shipped(), c.address).unwrap().companion.as_ref(),
+                    Some(c)
+                );
             } else {
                 let c_addr = StarAddress {
                     companion: true,
                     ..s.address
                 };
                 assert!(matches!(
-                    star_at(c_addr),
+                    star_at(shipped(), c_addr),
                     Err(GalaxyError::NoSuchStar { .. })
                 ));
             }
@@ -1456,9 +1524,12 @@ pub(crate) mod tests {
             index: 10_000,
             companion: false,
         };
-        assert!(matches!(star_at(past), Err(GalaxyError::NoSuchStar { .. })));
+        assert!(matches!(
+            star_at(shipped(), past),
+            Err(GalaxyError::NoSuchStar { .. })
+        ));
         // The cache: equal records, shared on repeat, evicted beyond capacity.
-        let mut g = Galaxy::with_capacity(2);
+        let mut g = Galaxy::with_capacity(shipped().clone(), 2);
         let a = g.sector(home);
         assert_eq!(*a, full);
         let again = g.sector(home);
@@ -1466,7 +1537,7 @@ pub(crate) mod tests {
         let others = leaves_within(HOME, 12.0);
         for id in others.iter().take(3) {
             let p = g.sector(*id);
-            assert_eq!(*p, sample_sector(*id));
+            assert_eq!(*p, sample_sector(shipped(), *id));
         }
         assert_eq!(g.cached(), 2, "LRU bound holds");
         assert_eq!(
@@ -1485,7 +1556,7 @@ pub(crate) mod tests {
         let mut multiples = [0usize; 5];
         let mut total = 0usize;
         for id in &corpus {
-            let p = sample_sector(*id);
+            let p = sample_sector(shipped(), *id);
             // WI 1137 plan C.3 (iv): the contract holds on the *merged*
             // primaries — procedural survivors + catalog stars with a
             // census class.
@@ -1500,7 +1571,7 @@ pub(crate) mod tests {
             // binaries first (summed flux), so the survivors' fraction is
             // biased low by design (code.md, Inconsistencies).
             for class in StarClass::ALL {
-                for s in sample_class_r2(*id, class) {
+                for s in sample_class_r2(shipped(), *id, class) {
                     procedural[class as usize] += 1;
                     if s.companion.is_some() {
                         multiples[class as usize] += 1;
@@ -1570,7 +1641,7 @@ pub(crate) mod tests {
 
     #[test]
     fn merge_rules_hold_and_indices_stay_stable() {
-        let limit = bright_limit();
+        let limit = shipped().bright_limit().unwrap();
         assert_eq!(limit, 6.5);
         // (i) R1: no surviving procedural system within 30 pc of HOME is at
         // or brighter than the bright limit from HOME.
@@ -1578,7 +1649,7 @@ pub(crate) mod tests {
         let mut displaced_r2 = 0usize;
         let mut r2_leaf: Option<(SectorId, StarClass)> = None;
         for id in leaves_within(HOME, 30.0) {
-            let pop = sample_sector(id);
+            let pop = sample_sector(shipped(), id);
             for s in &pop.stars {
                 let d = (s.position - HOME).length();
                 assert!(
@@ -1589,9 +1660,9 @@ pub(crate) mod tests {
                 );
             }
             for class in StarClass::ALL {
-                let raw = sample_class_raw(id, class);
-                let r2 = sample_class_r2(id, class);
-                let n = displaced_count(id, class) as usize;
+                let raw = sample_class(&StarCatalog::none(), id, class);
+                let r2 = sample_class_r2(shipped(), id, class);
+                let n = displaced_count(shipped(), id, class) as usize;
                 // (ii) the R2 stage is exactly the raw head, bit-identical.
                 assert_eq!(r2.len(), raw.len().saturating_sub(n));
                 assert_eq!(
@@ -1600,7 +1671,7 @@ pub(crate) mod tests {
                     "{id} {class:?}: R2 is not the raw head"
                 );
                 displaced_r2 += raw.len() - r2.len();
-                let merged = sample_class(id, class);
+                let merged = sample_class(shipped(), id, class);
                 suppressed_r1 += r2.len() - merged.len();
                 if n > 0 && class == StarClass::M && r2_leaf.is_none() {
                     r2_leaf = Some((id, class));
@@ -1616,11 +1687,11 @@ pub(crate) mod tests {
         let (leaf, class) = r2_leaf.expect("a leaf with faint real M dwarfs exists within 30 pc");
         // star_at agrees with the merged stream by address index, and refuses
         // the displaced tail and the outshone interior with the typed rule.
-        let raw = sample_class_raw(leaf, class);
-        let r2 = sample_class_r2(leaf, class);
-        let merged = sample_class(leaf, class);
+        let raw = sample_class(&StarCatalog::none(), leaf, class);
+        let r2 = sample_class_r2(shipped(), leaf, class);
+        let merged = sample_class(shipped(), leaf, class);
         for s in &merged {
-            assert_eq!(&star_at(s.address).unwrap(), s);
+            assert_eq!(&star_at(shipped(), s.address).unwrap(), s);
         }
         for i in r2.len() as u32..raw.len() as u32 {
             let a = StarAddress {
@@ -1630,7 +1701,7 @@ pub(crate) mod tests {
                 companion: false,
             };
             assert!(matches!(
-                star_at(a),
+                star_at(shipped(), a),
                 Err(GalaxyError::Suppressed {
                     rule: Suppression::Displaced,
                     ..
@@ -1643,15 +1714,18 @@ pub(crate) mod tests {
             index: raw.len() as u32,
             companion: false,
         };
-        assert!(matches!(star_at(past), Err(GalaxyError::NoSuchStar { .. })));
+        assert!(matches!(
+            star_at(shipped(), past),
+            Err(GalaxyError::NoSuchStar { .. })
+        ));
         // An outshone star: find one anywhere within 30 pc.
         let mut found_outshone = false;
         'leaves: for id in leaves_within(HOME, 30.0) {
             for class in StarClass::ALL {
-                for s in sample_class_r2(id, class) {
-                    if outshines(&s) {
+                for s in sample_class_r2(shipped(), id, class) {
+                    if outshines(shipped(), &s) {
                         assert!(matches!(
-                            star_at(s.address),
+                            star_at(shipped(), s.address),
                             Err(GalaxyError::Suppressed {
                                 rule: Suppression::Outshone,
                                 ..
@@ -1666,16 +1740,17 @@ pub(crate) mod tests {
         assert!(found_outshone);
         // A catalog address is the other resolver's.
         let home = SectorId::from_position(HOME).unwrap();
-        let pop = sample_sector(home);
+        let pop = sample_sector(shipped(), home);
         assert!(!pop.catalog.is_empty(), "HOME's leaf holds real stars");
         assert!(matches!(
-            star_at(pop.catalog[0].address),
+            star_at(shipped(), pop.catalog[0].address),
             Err(GalaxyError::WrongKind { .. })
         ));
         // The catalog field is the leaf index verbatim.
         assert_eq!(
             pop.catalog,
-            catalog_stars_in(home)
+            shipped()
+                .stars_in(home)
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>()
@@ -1694,7 +1769,7 @@ pub(crate) mod tests {
                 r.range(-half, half),
             );
             let id = SectorId::from_position(p).unwrap();
-            for s in sample_sector(id).stars {
+            for s in sample_sector(shipped(), id).stars {
                 seen += 1;
                 assert!(
                     s.star.metallicity > -1.4 && s.star.metallicity < 0.6,
@@ -1705,7 +1780,7 @@ pub(crate) mod tests {
         }
         // The galactic-centre leaf is the metal-rich extreme.
         let centre = SectorId::from_position(DVec3::new(4.0, 4.0, 4.0)).unwrap();
-        let p = sample_sector(centre);
+        let p = sample_sector(shipped(), centre);
         assert!(
             p.stars.len() > 200,
             "centre leaf holds {} systems",
@@ -1722,7 +1797,7 @@ pub(crate) mod tests {
     #[ignore = "report-only: prints the HOME leaf population"]
     fn report_home_leaf() {
         let home = SectorId::from_position(HOME).unwrap();
-        let p = sample_sector(home);
+        let p = sample_sector(shipped(), home);
         println!("HOME leaf {home}: {} systems", p.stars.len());
         for s in &p.stars {
             println!(
@@ -1745,7 +1820,7 @@ pub(crate) mod tests {
         let centre = SectorId::from_position(DVec3::new(4.0, 4.0, 4.0)).unwrap();
         println!(
             "galactic-centre leaf: {} systems",
-            sample_sector(centre).stars.len()
+            sample_sector(shipped(), centre).stars.len()
         );
     }
 }

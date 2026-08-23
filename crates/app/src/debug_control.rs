@@ -81,8 +81,19 @@ pub enum DebugCommand {
         /// exposed for scripted before/after captures. Absent ⇒ unchanged.
         #[serde(default)]
         splat: Option<bool>,
+        /// The star-sky overlay (WI 1138): the `F8` toggle, exposed for
+        /// scripted captures. Absent ⇒ unchanged.
+        #[serde(default)]
+        sky: Option<bool>,
     },
 }
+
+/// The star-sky "what is that star?" overlay state (WI 1138): `F8` in a sky
+/// scene and the bus's `SetOverlay { sky }`. Lives here so the command
+/// applies in every scene (a scene without the sky plugin just holds the
+/// flag).
+#[derive(Resource, Default)]
+pub struct StarSkyOverlay(pub bool);
 
 /// The active scene's body frame for body-relative camera placement: `(center_world, radius)`
 /// in metres. `None` ⇒ no controllable camera this scene (camera commands no-op).
@@ -207,6 +218,7 @@ pub fn apply_debug_commands(
     mut overlay: ResMut<DebugOverlayState>,
     mut view: ResMut<BiomeViewState>,
     mut splat_state: ResMut<SplatState>,
+    mut sky_overlay: ResMut<StarSkyOverlay>,
     mut q: Query<(&mut Transform, &mut WorldPlacement), With<DebugControllable>>,
 ) {
     let mut camera = q.single_mut().ok();
@@ -217,6 +229,7 @@ pub fn apply_debug_commands(
             lod,
             biome_view,
             splat,
+            sky,
         } = cmd
         {
             if let Some(v) = lod {
@@ -228,6 +241,9 @@ pub fn apply_debug_commands(
             }
             if let Some(v) = splat {
                 splat_state.0 = *v;
+            }
+            if let Some(v) = sky {
+                sky_overlay.0 = *v;
             }
             continue;
         }
@@ -308,6 +324,7 @@ impl Plugin for DebugControlPlugin {
             .init_resource::<DebugOverlayState>()
             .init_resource::<BiomeViewState>()
             .init_resource::<SplatState>()
+            .init_resource::<StarSkyOverlay>()
             .init_resource::<DebugCameraState>()
             .add_systems(Update, (apply_debug_commands, publish_camera_pose).chain());
     }
@@ -345,6 +362,7 @@ mod tests {
                 lod: Some(true),
                 biome_view: Some("dominant".into()),
                 splat: None,
+                sky: None,
             },
         ];
         for c in cmds {
@@ -363,7 +381,8 @@ mod tests {
             DebugCommand::SetOverlay {
                 lod: Some(true),
                 biome_view: None,
-                splat: None
+                splat: None,
+                sky: None
             }
         );
         let c: DebugCommand = serde_json::from_str(r#"{"set_overlay":{}}"#).unwrap();
@@ -372,7 +391,8 @@ mod tests {
             DebugCommand::SetOverlay {
                 lod: None,
                 biome_view: None,
-                splat: None
+                splat: None,
+                sky: None
             }
         );
         let c: DebugCommand =
@@ -382,7 +402,8 @@ mod tests {
             DebugCommand::SetOverlay {
                 lod: None,
                 biome_view: Some("temperature".into()),
-                splat: None
+                splat: None,
+                sky: None
             }
         );
         // Unknown view names parse as data and are ignored at apply time.

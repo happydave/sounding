@@ -16,4 +16,6 @@
             Tank: "fuel_tank_medium",
         },
     ),
+    // The real-star sky (WI 1138): content/catalogs/hyg.ron.
+    star_catalog: "hyg",
 )

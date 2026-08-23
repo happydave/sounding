@@ -1,0 +1,11 @@
+output_version: 2
+catalog: HYG 4.4 hyg 5f3849b7f7ff06da 11594
+spec: face 64 mag 6.5 sprites 32
+face:+x cc8777b004a0da32
+face:-x 1777234661840430
+face:+y 3a4a7b751adc3df1
+face:-y d36f8ad9deece2e1
+face:+z adfdf0d2ea2e8335
+face:-z 2607e52911dcdb38
+sprites bc360c11fabc03c3
+counts rasterised 8888 sprites 32 edge-crossing 141

@@ -13,18 +13,30 @@
 //! - `star <star-address> [--out FILE]` — the addressed star as a one-record
 //!   fixed star pack (stdout or `--out`), ready for `generate-system`.
 //!
+//! Every verb takes `--catalog FILE|none` (WI 1138, [`crate::catalog_arg`]):
+//! the star catalog document the galaxy context is built from — the
+//! shipped `content/catalogs/hyg.ron` by default, loud when missing.
+//!
 //! Exit codes: 0 success, 1 typed failure / IO, 2 usage.
 
+use crate::catalog_arg::{self, CatalogArg};
 use sounding_sim::galaxy::{
     merge_report, sample_sector, star_at, star_pack_text, DVec3, SectorId, StarAddress, StarKind,
     HOME,
 };
-use sounding_sim::galaxy_hyg::{catalog_star, catalog_star_pack_text};
+use sounding_sim::galaxy_hyg::{catalog_star_pack_text, StarCatalog};
 use sounding_sim::galaxy_sky::{absolute_v_magnitude, atlas_pgm, sky_catalog, system_absolute_v};
 use sounding_sim::system_emit::AU_M;
 use std::path::PathBuf;
 
-/// Parsed `galaxy` arguments.
+/// A parsed `galaxy` command: the verb plus the catalog choice.
+#[derive(Debug, PartialEq)]
+pub struct GalaxyCommand {
+    pub catalog: CatalogArg,
+    pub verb: GalaxyArgs,
+}
+
+/// Parsed `galaxy` verb arguments.
 #[derive(Debug, PartialEq)]
 pub enum GalaxyArgs {
     Sector {
@@ -42,11 +54,34 @@ pub enum GalaxyArgs {
     },
 }
 
-pub const USAGE: &str = "usage: sounding galaxy sector <address>\n       sounding galaxy sky [--observer X,Y,Z] [--mag M] [--top N] [--atlas FILE]\n       sounding galaxy star <star-address> [--out FILE]";
+pub const USAGE: &str = "usage: sounding galaxy sector <address> [--catalog FILE|none]\n       sounding galaxy sky [--observer X,Y,Z] [--mag M] [--top N] [--atlas FILE] [--catalog FILE|none]\n       sounding galaxy star <star-address> [--out FILE] [--catalog FILE|none]";
 
 /// Parse the arguments after `galaxy`. Pure (unit-tested); unknown flags,
-/// missing values and duplicate positionals are usage errors.
-pub fn parse_args(args: &[String]) -> Result<GalaxyArgs, String> {
+/// missing values and duplicate positionals are usage errors. `--catalog`
+/// may appear anywhere after the verb.
+pub fn parse_args(args: &[String]) -> Result<GalaxyCommand, String> {
+    // Lift `--catalog VALUE` out first (shared across the verbs).
+    let mut catalog = CatalogArg::Default;
+    let mut rest: Vec<String> = Vec::with_capacity(args.len());
+    let mut seen = false;
+    let mut it0 = args.iter();
+    while let Some(a) = it0.next() {
+        if a == "--catalog" {
+            let v = it0.next().ok_or("--catalog requires FILE or `none`")?;
+            if seen {
+                return Err("--catalog given twice".into());
+            }
+            seen = true;
+            catalog = catalog_arg::parse_value(v);
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let verb = parse_verb(&rest)?;
+    Ok(GalaxyCommand { catalog, verb })
+}
+
+fn parse_verb(args: &[String]) -> Result<GalaxyArgs, String> {
     let mut it = args.iter();
     let verb = it.next().ok_or_else(|| "missing verb".to_string())?;
     match verb.as_str() {
@@ -154,7 +189,14 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match parsed {
+    let cat: StarCatalog = match catalog_arg::load(&parsed.catalog) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match parsed.verb {
         GalaxyArgs::Sector { address } => {
             let sector = match sector_of(&address) {
                 Ok(s) => s,
@@ -163,9 +205,10 @@ pub fn run(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let pop = sample_sector(sector);
+            let pop = sample_sector(&cat, sector);
             let (min, side) = sector.bounds();
-            let report = merge_report(sector);
+            let report = merge_report(&cat, sector);
+            println!("star catalog: {}", cat.identity());
             println!(
                 "sector {sector}: {} procedural systems + {} catalog stars; bounds min ({:.1}, {:.1}, {:.1}) pc, side {side} pc",
                 pop.stars.len(),
@@ -238,23 +281,22 @@ pub fn run(args: &[String]) -> i32 {
             let obs = observer
                 .map(|o| DVec3::new(o[0], o[1], o[2]))
                 .unwrap_or(HOME);
-            let cat = sky_catalog(obs, mag, usize::MAX, None);
+            let sky = sky_catalog(&cat, obs, mag, usize::MAX, None);
             println!(
-                "sky from ({:.1}, {:.1}, {:.1}) pc to V ≤ {mag}: {} entries",
+                "sky from ({:.1}, {:.1}, {:.1}) pc to V ≤ {mag}: {} entries (star catalog: {})",
                 obs.x,
                 obs.y,
                 obs.z,
-                cat.len()
+                sky.len(),
+                cat.identity()
             );
-            let real = cat
+            let real = sky
                 .iter()
                 .filter(|e| e.address.kind == StarKind::Catalog)
                 .count();
-            println!("  {real} real (HYG) + {} procedural", cat.len() - real);
-            for e in cat.iter().take(top) {
-                let name = catalog_star(e.address)
-                    .map(|c| c.label())
-                    .unwrap_or_default();
+            println!("  {real} real (HYG) + {} procedural", sky.len() - real);
+            for e in sky.iter().take(top) {
+                let name = cat.star(e.address).map(|c| c.label()).unwrap_or_default();
                 println!(
                     "  V {:>6.2}  T {:>6.0} K  dir ({:+.4}, {:+.4}, {:+.4})  {}  {name}",
                     e.magnitude,
@@ -266,7 +308,7 @@ pub fn run(args: &[String]) -> i32 {
                 );
             }
             if let Some(path) = atlas {
-                let bytes = atlas_pgm(&cat);
+                let bytes = atlas_pgm(&sky, &cat.identity());
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
                         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -292,9 +334,9 @@ pub fn run(args: &[String]) -> i32 {
                 }
             };
             if addr.kind == StarKind::Catalog {
-                return catalog_star_verb(addr, out);
+                return catalog_star_verb(&cat, addr, out);
             }
-            let star = match star_at(addr) {
+            let star = match star_at(&cat, addr) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("{e}");
@@ -336,8 +378,8 @@ pub fn run(args: &[String]) -> i32 {
 /// `galaxy star` on a catalog address (WI 1137 plan G.1): print the
 /// record; with `--out`, the main-sequence recipe pack or exit 1 with the
 /// eligibility reason.
-fn catalog_star_verb(addr: StarAddress, out: Option<PathBuf>) -> i32 {
-    let c = match catalog_star(addr) {
+fn catalog_star_verb(cat: &StarCatalog, addr: StarAddress, out: Option<PathBuf>) -> i32 {
+    let c = match cat.star(addr) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
@@ -408,16 +450,20 @@ mod tests {
         s.iter().map(|s| s.to_string()).collect()
     }
 
+    fn verb(s: &[&str]) -> GalaxyArgs {
+        parse_args(&args(s)).unwrap().verb
+    }
+
     #[test]
     fn parses_the_documented_grammar() {
         assert_eq!(
-            parse_args(&args(&["sector", "g:610000000041/m_dwarf/0"])).unwrap(),
+            verb(&["sector", "g:610000000041/m_dwarf/0"]),
             GalaxyArgs::Sector {
                 address: "g:610000000041/m_dwarf/0".into()
             }
         );
         assert_eq!(
-            parse_args(&args(&["sky"])).unwrap(),
+            verb(&["sky"]),
             GalaxyArgs::Sky {
                 observer: None,
                 mag: 6.5,
@@ -425,8 +471,36 @@ mod tests {
                 atlas: None
             }
         );
+        // `--catalog` anywhere after the verb; default when absent.
+        assert_eq!(
+            parse_args(&args(&["sky"])).unwrap().catalog,
+            CatalogArg::Default
+        );
+        assert_eq!(
+            parse_args(&args(&["sky", "--catalog", "none", "--mag", "7"])).unwrap(),
+            GalaxyCommand {
+                catalog: CatalogArg::None,
+                verb: GalaxyArgs::Sky {
+                    observer: None,
+                    mag: 7.0,
+                    top: 20,
+                    atlas: None
+                }
+            }
+        );
         assert_eq!(
             parse_args(&args(&[
+                "--catalog",
+                "x.ron",
+                "sector",
+                "g:610000000041/m_dwarf/0"
+            ]))
+            .unwrap()
+            .catalog,
+            CatalogArg::File(PathBuf::from("x.ron"))
+        );
+        assert_eq!(
+            verb(&[
                 "sky",
                 "--observer",
                 "1,2,3",
@@ -436,8 +510,7 @@ mod tests {
                 "5",
                 "--atlas",
                 "a.pgm"
-            ]))
-            .unwrap(),
+            ]),
             GalaxyArgs::Sky {
                 observer: Some([1.0, 2.0, 3.0]),
                 mag: 9.0,
@@ -446,13 +519,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_args(&args(&[
-                "star",
-                "g:610000000041/f_star/0",
-                "--out",
-                "s.ron"
-            ]))
-            .unwrap(),
+            verb(&["star", "g:610000000041/f_star/0", "--out", "s.ron"]),
             GalaxyArgs::Star {
                 address: "g:610000000041/f_star/0".into(),
                 out: Some(PathBuf::from("s.ron"))
@@ -472,21 +539,44 @@ mod tests {
             vec!["sky", "--bogus"],
             vec!["star"],
             vec!["star", "a", "--out"],
+            vec!["sky", "--catalog"],
+            vec!["sky", "--catalog", "none", "--catalog", "none"],
         ] {
             assert!(parse_args(&args(&bad)).is_err(), "{bad:?}");
         }
         assert_eq!(run(&args(&["nope"])), 2);
-        assert_eq!(run(&args(&["star", "g:bad"])), 1);
-        assert_eq!(run(&args(&["sector", "zzz"])), 1);
+        assert_eq!(run(&args(&["star", "g:bad", "--catalog", "none"])), 1);
+        assert_eq!(run(&args(&["sector", "zzz", "--catalog", "none"])), 1);
+        // The default document does not resolve from the crate dir (tests'
+        // CWD) — loud, exit 1 (WI 1138 plan C.2); an explicit missing path too.
+        assert_eq!(run(&args(&["sky", "--top", "1"])), 1);
+        assert_eq!(
+            run(&args(&[
+                "sky",
+                "--top",
+                "1",
+                "--catalog",
+                "nope/missing.ron"
+            ])),
+            1
+        );
+        // `--catalog none`: the procedural sky lists, a catalog address refuses.
+        assert_eq!(run(&args(&["sky", "--top", "1", "--catalog", "none"])), 0);
+        let shipped = crate::catalog_arg::tests::shipped_path();
+        let shipped_s = shipped.to_str().unwrap();
         // A catalog address: Sirius prints (sky-only recipe refusal is not an
-        // error without --out); an unknown HYG id is.
-        let sirius = sounding_sim::galaxy_hyg::embedded_hyg_pack()
+        // error without --out); an unknown HYG id is; and with `none` it is.
+        let sirius = StarCatalog::load_file(&shipped, "hyg")
+            .unwrap()
+            .pack()
+            .unwrap()
             .get(32263)
             .unwrap()
             .address
             .to_string();
-        assert_eq!(run(&args(&["star", &sirius])), 0);
+        assert_eq!(run(&args(&["star", &sirius, "--catalog", shipped_s])), 0);
+        assert_eq!(run(&args(&["star", &sirius, "--catalog", "none"])), 1);
         let unknown = format!("g:{}/hyg/4000000000", &sirius[2..14]);
-        assert_eq!(run(&args(&["star", &unknown])), 1);
+        assert_eq!(run(&args(&["star", &unknown, "--catalog", shipped_s])), 1);
     }
 }

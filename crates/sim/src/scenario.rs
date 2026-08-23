@@ -23,6 +23,7 @@ use crate::body_asset::BodyAsset;
 use crate::body_library;
 use crate::content::{Catalog, ContentError, DeviceClass, DeviceSpec, OverridePhase, Record};
 use crate::frame::FrameId;
+use crate::galaxy_hyg::{StarCatalog, StarCatalogError};
 use crate::library::{self, LibraryError};
 use crate::mission::{parse_mission, Mission, MissionError, Offer};
 use crate::system::{CompileError, Placement, System};
@@ -84,6 +85,12 @@ pub struct ScenarioDoc {
     /// Opaque narrative payload (the lore store arrives at WI 554).
     #[serde(default)]
     pub lore: Option<String>,
+    /// The real-star catalog document, by id (`content/catalogs/<id>.ron`,
+    /// WI 1138): the sky's HYG layer and the document a kept System's
+    /// catalog-address star must resolve in. Absent ⇒ the procedural-only
+    /// galaxy (WI 1129's population).
+    #[serde(default)]
+    pub star_catalog: Option<String>,
 }
 
 /// The scenario's world: consumed by reference from world-building.
@@ -168,6 +175,9 @@ pub enum ScenarioError {
     Content(ContentError),
     /// The referenced system does not exist in the system library.
     UnknownSystem { slug: String },
+    /// The referenced star catalog document exists but could not be read or
+    /// did not validate (a missing one is [`ScenarioError::MissingDocument`]).
+    StarCatalog { id: String, error: String },
     /// The system references body assets the body library cannot supply.
     Compile(CompileError),
     /// The placed compile refused (WI 944): a stellar reference did not
@@ -225,6 +235,9 @@ impl fmt::Display for ScenarioError {
                  a scenario ships Patch or Scenario sets"
             ),
             ScenarioError::Content(e) => write!(f, "content composition failed: {e}"),
+            ScenarioError::StarCatalog { id, error } => {
+                write!(f, "star catalog `{id}`: {error}")
+            }
             ScenarioError::UnknownSystem { slug } => {
                 write!(f, "system `{slug}` not found in the system library")
             }
@@ -342,6 +355,9 @@ pub struct Scenario {
     pub lore: Option<String>,
     /// Resolved mission definitions, in the scenario's declared order (WI 551).
     pub missions: Vec<Mission>,
+    /// The star catalog context (WI 1138): the loaded document named by
+    /// `star_catalog:`, or `none`.
+    pub star_catalog: StarCatalog,
 }
 
 impl Scenario {
@@ -534,8 +550,22 @@ pub fn load_doc_resumed(
     // system takes the identical `System::compile` path inside it (zero
     // views, bit-identical universe); a system with a stellar primary
     // additionally yields the placed-body views.
+    // The star catalog context (WI 1138): the named document or `none`.
+    let star_catalog = match &doc.star_catalog {
+        None => StarCatalog::none(),
+        Some(id) => StarCatalog::load(&roots.content, id).map_err(|e| match e {
+            StarCatalogError::Missing { .. } => ScenarioError::MissingDocument {
+                kind: "star catalog",
+                id: id.clone(),
+            },
+            other => ScenarioError::StarCatalog {
+                id: id.clone(),
+                error: other.to_string(),
+            },
+        })?,
+    };
     let placed_compile = |system: &System, assets: &[BodyAsset], catalog: &Catalog| {
-        crate::placed::compile_system(system, assets, catalog).map_err(|e| match e {
+        crate::placed::compile_system(system, assets, catalog, &star_catalog).map_err(|e| match e {
             // Structural failures keep their historical spelling.
             crate::placed::PlacedError::Compile(c) => ScenarioError::Compile(c),
             other => ScenarioError::Placed(other),
@@ -652,6 +682,7 @@ pub fn load_doc_resumed(
             bindings: doc.start.bindings,
             lore: doc.lore,
             missions,
+            star_catalog,
         },
         body_drift,
     ))
