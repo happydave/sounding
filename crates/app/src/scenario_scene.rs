@@ -312,6 +312,8 @@ fn spawn_visuals(
             ..default()
         },
         Transform::from_rotation(Quat::from_rotation_x(-0.5) * Quat::from_rotation_y(0.6)),
+        // Sun rig (WI 1200): `N` / bus `SetSun` bring out the stars.
+        crate::sun_rig::SceneSun,
     ));
 
     commands.spawn((

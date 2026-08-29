@@ -68,6 +68,15 @@ pub enum DebugCommand {
     },
     /// Resolve a named reproducible framing (see [`resolve_named`]).
     NamedPose(String),
+    /// Move the scene sun (WI 1200): elevation degrees above the horizon
+    /// (negative ⇒ below — night), azimuth degrees (0 = `+X`, increasing
+    /// toward `+Z`). Applied by `crate::sun_rig` to every tagged scene sun;
+    /// lenient no-op in scenes without one (the `SetOverlay` posture).
+    SetSun {
+        elevation_deg: f64,
+        #[serde(default)]
+        azimuth_deg: f64,
+    },
     /// Set debug overlays; `None` fields are left unchanged.
     SetOverlay {
         #[serde(default)]
@@ -289,6 +298,9 @@ pub fn apply_debug_commands(
                     tf.rotation = rot;
                 }
             }
+            // Sun commands are consumed by `crate::sun_rig::apply_sun` (its own
+            // reader on the same message); nothing camera-side to do here.
+            DebugCommand::SetSun { .. } => {}
             DebugCommand::SetOverlay { .. } => unreachable!("handled above"),
         }
     }

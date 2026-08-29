@@ -196,6 +196,8 @@ fn setup(
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.6, 0.5, 0.0)),
+        // Sun rig (WI 1200): the light moves; the airless *sprites* must not.
+        crate::sun_rig::SceneSun,
     ));
 
     // Chase camera: floating-origin anchor + HDR + per-body atmosphere.

@@ -508,7 +508,8 @@ fn setup(
         ..default()
     };
 
-    // Sun (raw pre-scattering sunlight, the atmosphere's input).
+    // Sun (raw pre-scattering sunlight, the atmosphere's input). Tagged for
+    // the sun rig (WI 1200): `N` / bus `SetSun` reach night.
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
@@ -516,6 +517,7 @@ fn setup(
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.5, 0.6, 0.0)),
+        crate::sun_rig::SceneSun,
     ));
 
     // HDR free-fly camera, floating-origin anchor. Starts at orbital altitude

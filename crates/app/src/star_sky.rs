@@ -32,16 +32,22 @@
 //! extinction is where that changes.
 
 use crate::debug_control::StarSkyOverlay;
+use crate::star_optics::{
+    ray_optics, sprite_seed, twinkle, twinkle_amplitude, veil, zenith_tau_mean, ShellGeometry,
+};
+use crate::sun_rig::SunState;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::ClearColorConfig;
 use bevy::core_pipeline::Skybox;
 use bevy::image::{Image, ImageSampler};
 use bevy::math::DVec3;
+use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
 };
 use bevy::window::PrimaryWindow;
+use serde::Serialize;
 use sounding_sim::galaxy::StarKind;
 use sounding_sim::galaxy_hyg::StarCatalog;
 use sounding_sim::galaxy_sky::sky_catalog;
@@ -116,7 +122,10 @@ impl StarSkySpec {
 #[derive(Component)]
 pub struct StarSkyCamera;
 
-/// One live sprite star: its render-frame direction and apparent radius.
+/// One live sprite star: its render-frame direction and apparent radius,
+/// plus what the optics pass (WI 1200) needs — the spawn-time material
+/// colour to scale from, a stable twinkle seed, and the last factor written
+/// (so unchanged frames skip the material touch).
 #[derive(Component)]
 pub struct SkySprite {
     pub direction: Vec3,
@@ -126,6 +135,12 @@ pub struct SkySprite {
     pub address: String,
     pub label: String,
     pub real: bool,
+    /// Scene-linear material colour as spawned (`rgb × intensity × brightness`).
+    pub base: Vec3,
+    /// Per-sprite scintillation seed (FNV-1a of the address).
+    pub seed: u64,
+    /// The optics factor last written to the material (starts at 1).
+    pub last_factor: Vec3,
 }
 
 /// The overlay text node.
@@ -156,8 +171,34 @@ struct StarSkyCubemap {
     brightness: f32,
 }
 
+/// Per-frame sky-optics snapshot (WI 1200): what the atmosphere is doing to
+/// the sprites right now — read by the F8 overlay and served by `GET /sky`.
+#[derive(Resource, Default, Clone, Serialize)]
+pub struct SkyOptics {
+    /// The sky camera carries an `Atmosphere` (false ⇒ airless: factors 1).
+    pub atmosphere: bool,
+    /// The sprite nearest the view centre, with its numbers.
+    pub nearest: Option<NearestOptics>,
+}
+
+/// The nearest-to-centre sprite's optics record (the `[agent]` readback).
+#[derive(Clone, Serialize)]
+pub struct NearestOptics {
+    pub label: String,
+    pub magnitude: f32,
+    pub off_deg: f32,
+    /// Per-channel atmospheric transmittance along its ray.
+    pub transmittance: [f32; 3],
+    /// Daylight-washout visibility (1 = night).
+    pub veil: f32,
+    /// Scintillation amplitude.
+    pub twinkle_amplitude: f32,
+    /// The net per-channel factor applied to the sprite material.
+    pub factor: [f32; 3],
+}
+
 /// Published state (the overlay, the bus, the log).
-#[derive(Resource, Default, Clone)]
+#[derive(Resource, Default, Clone, Serialize)]
 pub struct StarSkyState {
     pub ready: bool,
     pub error: Option<String>,
@@ -178,19 +219,22 @@ pub struct StarSkyPlugin;
 
 impl Plugin for StarSkyPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<StarSkyState>().add_systems(
-            Update,
-            (
-                black_before_the_sky,
-                start_bake.run_if(resource_added::<StarSkySpec>),
-                poll_bake.run_if(resource_exists::<BakeInFlight>),
-                attach_skybox.run_if(resource_exists::<StarSkyCubemap>),
-                place_sprites,
-                toggle_overlay,
-                update_overlay,
-            )
-                .chain(),
-        );
+        app.init_resource::<StarSkyState>()
+            .init_resource::<SkyOptics>()
+            .add_systems(
+                Update,
+                (
+                    black_before_the_sky,
+                    start_bake.run_if(resource_added::<StarSkySpec>),
+                    poll_bake.run_if(resource_exists::<BakeInFlight>),
+                    attach_skybox.run_if(resource_exists::<StarSkyCubemap>),
+                    place_sprites,
+                    apply_sprite_optics,
+                    toggle_overlay,
+                    update_overlay,
+                )
+                    .chain(),
+            );
     }
 }
 
@@ -325,12 +369,14 @@ fn poll_bake(
 
     for s in &result.bake.sprites {
         let k = sprite_intensity(s.magnitude) as f32 * SPRITE_BRIGHTNESS;
+        let base = Vec3::new(
+            s.rgb[0] as f32 * k,
+            s.rgb[1] as f32 * k,
+            s.rgb[2] as f32 * k,
+        );
+        let address = s.address.to_string();
         let material = materials.add(StandardMaterial {
-            base_color: Color::linear_rgb(
-                s.rgb[0] as f32 * k,
-                s.rgb[1] as f32 * k,
-                s.rgb[2] as f32 * k,
-            ),
+            base_color: Color::linear_rgb(base.x, base.y, base.z),
             base_color_texture: Some(psf_image.clone()),
             unlit: true,
             alpha_mode: AlphaMode::Add,
@@ -346,9 +392,12 @@ fn poll_bake(
                 radius_px: sprite_radius_px(s.magnitude) as f32,
                 magnitude: s.magnitude as f32,
                 temperature: s.temperature as f32,
-                address: s.address.to_string(),
+                seed: sprite_seed(&address),
+                address,
                 label: s.label.clone(),
                 real: s.address.kind == StarKind::Catalog,
+                base,
+                last_factor: Vec3::ONE,
             },
         ));
     }
@@ -428,6 +477,117 @@ fn place_sprites(
     }
 }
 
+/// The material-write threshold: a factor that moved less than this (max
+/// channel) since the last write is not re-uploaded. The sun crawls slowly;
+/// twinkle deliberately beats this at meaningful amplitude (plan B2).
+const FACTOR_EPSILON: f32 = 1.0 / 512.0;
+
+/// Applies the atmosphere to every sprite (WI 1200, plan B2): colour ×
+/// `transmittance × veil × twinkle`, computed by the CPU mirror
+/// (`crate::star_optics`) from the camera's own `Atmosphere` + medium (plan
+/// I3). Airless cameras (no `Atmosphere` component) leave the sprites at
+/// their spawned colour — slice-7 behavior exactly (plan I2). Also publishes
+/// the nearest-to-centre sprite's numbers ([`SkyOptics`]) for the overlay
+/// and `GET /sky`.
+fn apply_sprite_optics(
+    time: Res<Time>,
+    sun: Res<SunState>,
+    mut optics: ResMut<SkyOptics>,
+    media: Res<Assets<ScatteringMedium>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    cam: Query<
+        (
+            &GlobalTransform,
+            Option<&Atmosphere>,
+            Option<&AtmosphereSettings>,
+        ),
+        With<StarSkyCamera>,
+    >,
+    mut sprites: Query<(&mut SkySprite, &MeshMaterial3d<StandardMaterial>)>,
+) {
+    let Ok((cam_tf, atmosphere, settings)) = cam.single() else {
+        return;
+    };
+    let fwd = *cam_tf.forward();
+    let mut best: Option<(f32, NearestOptics)> = None;
+    fn consider(best: &mut Option<(f32, NearestOptics)>, d: f32, n: NearestOptics) {
+        if best.as_ref().is_none_or(|(b, _)| d > *b) {
+            *best = Some((d, n));
+        }
+    }
+    let Some(atmo) = atmosphere else {
+        // Airless: sprites stay at spawn colour; report factors of 1.
+        for (sp, _) in &sprites {
+            let d = sp.direction.dot(fwd);
+            consider(
+                &mut best,
+                d,
+                NearestOptics {
+                    label: sp.label.clone(),
+                    magnitude: sp.magnitude,
+                    off_deg: d.clamp(-1.0, 1.0).acos().to_degrees(),
+                    transmittance: [1.0; 3],
+                    veil: 1.0,
+                    twinkle_amplitude: 0.0,
+                    factor: [1.0; 3],
+                },
+            );
+        }
+        optics.atmosphere = false;
+        optics.nearest = best.map(|(_, n)| n);
+        return;
+    };
+    let scale = settings.map(|s| s.scene_units_to_m).unwrap_or(1.0) as f64;
+    let geo = ShellGeometry::new(
+        atmo.bottom_radius,
+        atmo.top_radius,
+        cam_tf.translation().y as f64 * scale,
+    );
+    let Some(medium) = media.get(&atmo.medium) else {
+        return; // medium asset not ready yet; next frame
+    };
+    let zenith = zenith_tau_mean(&geo, medium);
+    // No sun rig in an atmosphere scene ⇒ don't guess a daylight veil.
+    let sun_sin = if sun.available {
+        sun.elevation_deg.to_radians().sin() as f32
+    } else {
+        -1.0
+    };
+    let t_now = time.elapsed_secs();
+    for (mut sp, mat) in &mut sprites {
+        let (t_rgb, x) = ray_optics(&geo, medium, sp.direction, zenith);
+        let lum = 0.2126 * sp.base.x + 0.7152 * sp.base.y + 0.0722 * sp.base.z;
+        let v = veil(sun_sin, (t_rgb.x + t_rgb.y + t_rgb.z) / 3.0, lum);
+        // Invisible stars don't twinkle (plan B1).
+        let amp = if v > 0.02 { twinkle_amplitude(x) } else { 0.0 };
+        let w = twinkle(sp.seed, t_now, amp);
+        let factor = t_rgb * (v * w);
+        let d = sp.direction.dot(fwd);
+        consider(
+            &mut best,
+            d,
+            NearestOptics {
+                label: sp.label.clone(),
+                magnitude: sp.magnitude,
+                off_deg: d.clamp(-1.0, 1.0).acos().to_degrees(),
+                transmittance: t_rgb.to_array(),
+                veil: v,
+                twinkle_amplitude: amp,
+                factor: factor.to_array(),
+            },
+        );
+        if (factor - sp.last_factor).abs().max_element() >= FACTOR_EPSILON {
+            if let Some(m) = materials.get_mut(&mat.0) {
+                let c = sp.base * factor;
+                m.base_color = Color::linear_rgb(c.x, c.y, c.z);
+                sp.last_factor = factor;
+            }
+        }
+    }
+    optics.atmosphere = true;
+    optics.nearest = best.map(|(_, n)| n);
+}
+
 /// F8 toggles the overlay (the bus `set_overlay { sky }` sets it too).
 fn toggle_overlay(keys: Res<ButtonInput<KeyCode>>, mut overlay: ResMut<StarSkyOverlay>) {
     if keys.just_pressed(KeyCode::F8) {
@@ -441,6 +601,8 @@ fn update_overlay(
     mut commands: Commands,
     overlay: Res<StarSkyOverlay>,
     state: Res<StarSkyState>,
+    optics: Res<SkyOptics>,
+    sun: Res<SunState>,
     spec: Option<Res<StarSkySpec>>,
     cam: Query<&GlobalTransform, With<StarSkyCamera>>,
     sprites: Query<&SkySprite>,
@@ -517,6 +679,30 @@ fn update_overlay(
                 off_deg
             ));
         }
+    }
+    // The optics readback (WI 1200): the numbers the atmosphere applies.
+    if sun.available {
+        s.push_str(&format!(
+            "sun: elevation {:+.1}°  azimuth {:.0}°  [{:?}]  light ×{:.2}\n",
+            sun.elevation_deg, sun.azimuth_deg, sun.preset, sun.horizon_factor
+        ));
+    } else {
+        s.push_str("sun: no rig in this scene\n");
+    }
+    if !optics.atmosphere {
+        s.push_str("optics: airless — sprites untouched\n");
+    } else if let Some(n) = &optics.nearest {
+        s.push_str(&format!(
+            "optics: T ({:.2} {:.2} {:.2})  veil {:.2}  twinkle ±{:.2}  → factor ({:.2} {:.2} {:.2})\n",
+            n.transmittance[0],
+            n.transmittance[1],
+            n.transmittance[2],
+            n.veil,
+            n.twinkle_amplitude,
+            n.factor[0],
+            n.factor[1],
+            n.factor[2]
+        ));
     }
     **t = s;
 }

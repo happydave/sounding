@@ -14,9 +14,12 @@
 use crate::debug_control::{DebugCameraState, DebugCommand};
 use crate::input_inject::InputCommand;
 use crate::replay::ReplayCommand;
+use crate::star_sky::{SkyOptics, StarSkyState};
+use crate::sun_rig::SunState;
 use bevy::diagnostic::DiagnosticsStore;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+use serde::Serialize;
 use sounding_sim::command::Command;
 use sounding_sim::diagnostics::ENERGY_DRIFT;
 use sounding_sim::sim::{CentralBody, Craft, SimClock};
@@ -75,6 +78,12 @@ struct BusDebugRx(Mutex<Receiver<DebugCommand>>);
 #[derive(Resource)]
 struct BusCamera(Arc<Mutex<String>>);
 
+/// The latest star-sky + sun + optics snapshot JSON (WI 1200), written by
+/// Bevy (`publish_sky`) and served at `GET /sky` — the numeric readback the
+/// slice-8 `[agent]` inspections quote.
+#[derive(Resource)]
+struct BusSky(Arc<Mutex<String>>);
+
 /// Bridge from an active scene to the bus publisher (WI 569): the latest active-craft
 /// autonomy snapshot. A scene that owns a `FlightCraft` (e.g. `-- play`, `-- autopilot`)
 /// writes it each frame; `publish_telemetry` attaches it. `None` ⇒ orbit-only telemetry.
@@ -121,6 +130,7 @@ impl Plugin for BusPlugin {
         #[cfg(not(feature = "dev"))]
         let input_tx: Option<Sender<InputCommand>> = None;
         let camera = Arc::new(Mutex::new("{\"available\":false}".to_owned()));
+        let sky = Arc::new(Mutex::new("{\"available\":false}".to_owned()));
         // An absolute path next to the working directory, so the (same-machine) MCP can read it back.
         let shot_path = std::env::current_dir()
             .unwrap_or_default()
@@ -133,10 +143,11 @@ impl Plugin for BusPlugin {
                 let shared = telemetry.clone();
                 let path = shot_path.clone();
                 let cam = camera.clone();
+                let sk = sky.clone();
                 let itx = input_tx;
                 thread::spawn(move || {
                     serve(
-                        server, shared, tx, shot_tx, replay_tx, debug_tx, itx, cam, path,
+                        server, shared, tx, shot_tx, replay_tx, debug_tx, itx, cam, sk, path,
                     )
                 });
                 info!("bus: listening on http://127.0.0.1:{}", self.port);
@@ -154,6 +165,7 @@ impl Plugin for BusPlugin {
             .insert_resource(BusReplayRx(Mutex::new(replay_rx)))
             .insert_resource(BusDebugRx(Mutex::new(debug_rx)))
             .insert_resource(BusCamera(camera))
+            .insert_resource(BusSky(sky))
             .init_resource::<ActiveFlight>()
             .init_resource::<GroundedRover>()
             .init_resource::<DiveThermal>()
@@ -167,6 +179,7 @@ impl Plugin for BusPlugin {
                     drain_replays,
                     drain_debug,
                     publish_camera,
+                    publish_sky,
                 ),
             );
 
@@ -194,6 +207,7 @@ fn serve(
     debug_tx: Sender<DebugCommand>,
     input_tx: Option<Sender<InputCommand>>,
     camera: Arc<Mutex<String>>,
+    sky: Arc<Mutex<String>>,
     shot_path: String,
 ) {
     for mut request in server.incoming_requests() {
@@ -212,6 +226,7 @@ fn serve(
             &debug_tx,
             input_tx.as_ref(),
             &camera,
+            &sky,
             &shot_path,
         );
         let _ = request.respond(Response::from_string(payload).with_status_code(status));
@@ -231,6 +246,7 @@ fn handle_request(
     debug_tx: &Sender<DebugCommand>,
     input_tx: Option<&Sender<InputCommand>>,
     camera: &Mutex<String>,
+    sky: &Mutex<String>,
     shot_path: &str,
 ) -> (u16, String) {
     match (method, url) {
@@ -286,6 +302,12 @@ fn handle_request(
             // The latest published debug-camera pose (or `{"available":false}`).
             let pose = camera.lock().unwrap();
             (200, pose.clone())
+        }
+        ("GET", "/sky") => {
+            // The latest star-sky + sun + optics snapshot (WI 1200), or the
+            // `{"available":false}` placeholder before any publish.
+            let snap = sky.lock().unwrap();
+            (200, snap.clone())
         }
         // Input injection (WI 830): dev builds only — without the feature no sender
         // exists and the route falls through to 404. Key/button names are validated
@@ -421,6 +443,39 @@ fn publish_camera(bus: Res<BusCamera>, state: Res<DebugCameraState>) {
     }
 }
 
+/// The `GET /sky` payload (WI 1200): bake state + sun + nearest-sprite
+/// optics, one JSON object.
+#[derive(Serialize)]
+struct SkyReport<'a> {
+    available: bool,
+    state: &'a StarSkyState,
+    sun: &'a SunState,
+    optics: &'a SkyOptics,
+}
+
+/// Publishes the star-sky snapshot for `GET /sky` (WI 1200). The sky
+/// resources exist only in scenes running `StarSkyPlugin`; elsewhere the
+/// bind-time placeholder stays.
+fn publish_sky(
+    bus: Res<BusSky>,
+    state: Option<Res<StarSkyState>>,
+    sun: Option<Res<SunState>>,
+    optics: Option<Res<SkyOptics>>,
+) {
+    let (Some(state), Some(sun), Some(optics)) = (state, sun, optics) else {
+        return;
+    };
+    let report = SkyReport {
+        available: true,
+        state: &state,
+        sun: &sun,
+        optics: &optics,
+    };
+    if let (Ok(json), Ok(mut slot)) = (serde_json::to_string(&report), bus.0.lock()) {
+        *slot = json;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,6 +497,7 @@ mod tests {
         let (rtx, _rrx) = mpsc::channel();
         let (dtx, _drx) = mpsc::channel();
         let camera = Mutex::new(r#"{"available":false}"#.to_owned());
+        let sky = Mutex::new(String::new());
         handle_request(
             method,
             url,
@@ -453,6 +509,7 @@ mod tests {
             &dtx,
             None,
             &camera,
+            &sky,
             "/tmp/shot.png",
         )
     }
@@ -471,6 +528,7 @@ mod tests {
         let (dtx, _drx) = mpsc::channel();
         let (itx, irx) = mpsc::channel();
         let camera = Mutex::new(r#"{"available":false}"#.to_owned());
+        let sky = Mutex::new(String::new());
         let (status, payload) = handle_request(
             method,
             url,
@@ -482,6 +540,7 @@ mod tests {
             &dtx,
             Some(&itx),
             &camera,
+            &sky,
             "/tmp/shot.png",
         );
         (status, payload, irx)
@@ -536,6 +595,7 @@ mod tests {
         let (rtx, _rrx) = mpsc::channel();
         let (dtx, _drx) = mpsc::channel();
         let camera = Mutex::new(String::new());
+        let sky = Mutex::new(String::new());
         let (status, body) = handle_request(
             "GET",
             "/screenshot",
@@ -547,6 +607,7 @@ mod tests {
             &dtx,
             None,
             &camera,
+            &sky,
             "/tmp/shot.png",
         );
         assert_eq!(status, 200);
@@ -557,6 +618,34 @@ mod tests {
     }
 
     #[test]
+    fn get_sky_returns_the_published_snapshot() {
+        // WI 1200: the route serves whatever `publish_sky` last wrote.
+        let telemetry = ring(&[]);
+        let (tx, _rx) = mpsc::channel();
+        let (stx, _srx) = mpsc::channel();
+        let (rtx, _rrx) = mpsc::channel();
+        let (dtx, _drx) = mpsc::channel();
+        let camera = Mutex::new(String::new());
+        let sky = Mutex::new(r#"{"available":true,"sun":{"elevation_deg":-25.0}}"#.to_owned());
+        let (status, body) = handle_request(
+            "GET",
+            "/sky",
+            "",
+            &telemetry,
+            &tx,
+            &stx,
+            &rtx,
+            &dtx,
+            None,
+            &camera,
+            &sky,
+            "/tmp/shot.png",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"available":true,"sun":{"elevation_deg":-25.0}}"#);
+    }
+
+    #[test]
     fn post_valid_command_is_accepted_and_forwarded() {
         let telemetry = ring(&[]);
         let (tx, rx) = mpsc::channel();
@@ -564,6 +653,7 @@ mod tests {
         let (rtx, _rrx) = mpsc::channel();
         let (dtx, _drx) = mpsc::channel();
         let camera = Mutex::new(String::new());
+        let sky = Mutex::new(String::new());
         let (status, _) = handle_request(
             "POST",
             "/command",
@@ -575,6 +665,7 @@ mod tests {
             &dtx,
             None,
             &camera,
+            &sky,
             "/tmp/shot.png",
         );
         assert_eq!(status, 200);
@@ -589,6 +680,7 @@ mod tests {
         let (rtx, rrx) = mpsc::channel();
         let (dtx, _drx) = mpsc::channel();
         let camera = Mutex::new(String::new());
+        let sky = Mutex::new(String::new());
         let (status, _) = handle_request(
             "POST",
             "/replay",
@@ -600,6 +692,7 @@ mod tests {
             &dtx,
             None,
             &camera,
+            &sky,
             "/tmp/shot.png",
         );
         assert_eq!(status, 200);
@@ -614,6 +707,7 @@ mod tests {
         let (rtx, _rrx) = mpsc::channel();
         let (dtx, drx) = mpsc::channel();
         let camera = Mutex::new(r#"{"available":true}"#.to_owned());
+        let sky = Mutex::new(String::new());
         // POST /camera → a DebugCommand on the debug channel.
         let (status, _) = handle_request(
             "POST",
@@ -626,6 +720,7 @@ mod tests {
             &dtx,
             None,
             &camera,
+            &sky,
             "/tmp/shot.png",
         );
         assert_eq!(status, 200);
@@ -645,6 +740,7 @@ mod tests {
             &dtx,
             None,
             &camera,
+            &sky,
             "/tmp/shot.png",
         );
         assert_eq!(status, 200);
@@ -669,6 +765,7 @@ mod tests {
             &dtx,
             None,
             &camera,
+            &sky,
             "/tmp/shot.png",
         );
         assert_eq!(status, 200);

@@ -78,7 +78,9 @@ mod scene_cam;
 mod scene_water;
 mod skins_scene;
 mod sparkline;
+mod star_optics;
 mod star_sky;
+mod sun_rig;
 mod surface_scene;
 mod surface_stream;
 mod terrain_mesh_scene;
@@ -235,6 +237,7 @@ fn main() {
         .add_plugins(bus::BusPlugin::default())
         .add_plugins(replay::ReplayPlugin)
         .add_plugins(debug_control::DebugControlPlugin)
+        .add_plugins(sun_rig::SunRigPlugin)
         // Multiplayer net adapter (WI 857): dormant unless SOUNDING_SERVER/
         // SOUNDING_INVITE/SOUNDING_PLAYER are set — single-player is untouched.
         .add_plugins(net::NetPlugin);
