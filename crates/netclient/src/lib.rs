@@ -3,7 +3,7 @@
 //! publish/fetch, and the ghost store — shared by the windowed app's adapter
 //! plugin and the WI 858 headless resident participant.
 //!
-//! Wire contract: `sounding_server`'s `router.rs` module docs (protocol v1).
+//! Wire contract: `sounding_server`'s `router.rs` module docs (protocol v2).
 //! Design: `tickets/docs/projects/sounding/multiplayer/design.md`.
 //!
 //! Three layers, deliberately separable:
@@ -30,7 +30,7 @@ use serde::Deserialize;
 use sounding_sim::vessel::{MotionState, VesselRecord};
 
 /// The protocol version this client speaks (must match the server's).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Connection + identity configuration for one session.
 #[derive(Clone, Debug)]
@@ -130,6 +130,57 @@ struct ErrorBody {
     error: String,
 }
 
+#[derive(Deserialize)]
+struct SubspaceResp {
+    subspace_id: String,
+}
+
+/// A successful join's target (WI 1201): the subspace and the derived time +
+/// rate the client must catch up to.
+#[derive(Clone, Debug, Deserialize)]
+pub struct JoinInfo {
+    pub subspace_id: String,
+    pub universe_time: f64,
+    pub rate: f64,
+}
+
+/// One registry subspace row (protocol v2).
+#[derive(Clone, Debug, Deserialize)]
+pub struct SubspaceView {
+    pub id: String,
+    #[serde(default)]
+    pub universe_time: Option<f64>,
+    #[serde(default)]
+    pub rate: Option<f64>,
+    pub members: Vec<MemberView>,
+}
+
+/// A subspace member (WI 1201).
+#[derive(Clone, Debug, Deserialize)]
+pub struct MemberView {
+    pub session_id: String,
+    pub player: String,
+}
+
+/// One registry session row (protocol v2).
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionView {
+    pub id: String,
+    pub player: String,
+    pub subspace_id: String,
+    #[serde(default)]
+    pub universe_time: Option<f64>,
+    #[serde(default)]
+    pub rate: Option<f64>,
+}
+
+/// The subspace-shaped registry (WI 1201, protocol v2).
+#[derive(Clone, Debug, Deserialize)]
+pub struct RegistryView {
+    pub subspaces: Vec<SubspaceView>,
+    pub sessions: Vec<SessionView>,
+}
+
 /// True iff every motion/stamp value in the record is finite (the pre-encode
 /// guard — see [`NetError::NonFiniteRecord`]).
 pub fn record_is_finite(record: &VesselRecord) -> bool {
@@ -148,7 +199,7 @@ pub fn record_is_finite(record: &VesselRecord) -> bool {
     motion && record.stamp.is_finite()
 }
 
-/// Thin blocking protocol-v1 client: one HTTP request per call. Use from a
+/// Thin blocking protocol-v2 client: one HTTP request per call. Use from a
 /// worker thread ([`SyncHandle`]) — never from a frame path.
 pub struct NetClient {
     agent: ureq::Agent,
@@ -260,6 +311,32 @@ impl NetClient {
         let body = serde_json::json!({ "op": "claim", "vessel_id": vessel_id }).to_string();
         self.call("POST", "/locks", Some(token), Some(body))
             .map(|_| ())
+    }
+
+    /// `POST /subspace` detach (WI 1201) — leave into a fresh subspace
+    /// carrying the current derived time at the same rate. Returns the new
+    /// subspace id.
+    pub fn detach(&self, token: &str) -> Result<String, NetError> {
+        let body = serde_json::json!({ "op": "detach" }).to_string();
+        let text = self.call("POST", "/subspace", Some(token), Some(body))?;
+        let resp: SubspaceResp =
+            serde_json::from_str(&text).map_err(|e| NetError::Transport(e.to_string()))?;
+        Ok(resp.subspace_id)
+    }
+
+    /// `POST /subspace` join (WI 1201) — sync-forward membership move. The
+    /// response carries the target's derived universe time + rate: what the
+    /// caller must catch its local clock up to (WI 1203's job).
+    pub fn join(&self, token: &str, subspace_id: &str) -> Result<JoinInfo, NetError> {
+        let body = serde_json::json!({ "op": "join", "subspace_id": subspace_id }).to_string();
+        let text = self.call("POST", "/subspace", Some(token), Some(body))?;
+        serde_json::from_str(&text).map_err(|e| NetError::Transport(e.to_string()))
+    }
+
+    /// `GET /registry` — the subspace-shaped registry (protocol v2).
+    pub fn registry(&self, token: &str) -> Result<RegistryView, NetError> {
+        let text = self.call("GET", "/registry", Some(token), None)?;
+        serde_json::from_str(&text).map_err(|e| NetError::Transport(e.to_string()))
     }
 
     /// `GET /records?since=N` — the cursor diff (tombstones included).

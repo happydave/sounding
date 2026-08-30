@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap};
 
 /// The protocol version checked at handshake. Bump on any wire-visible change
 /// to the operations or their shapes (the versioned-public-contract NFR).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Server configuration (transport-independent parts).
 #[derive(Clone, Debug)]
@@ -68,6 +68,21 @@ impl Anchor {
     }
 }
 
+/// A first-class subspace (WI 1201, M2a): one shared time-stream. Created as
+/// a singleton at handshake (fresh-session-per-attempt composes: new attempt ⇒
+/// new session ⇒ new subspace); grown by joins; shrunk by detaches and lease
+/// expiry; dropped the moment it empties (bounded registry). Runtime-only —
+/// like sessions and locks, subspaces do not survive a server restart.
+#[derive(Clone, Debug)]
+pub struct Subspace {
+    /// Public subspace id (UUID).
+    pub id: String,
+    /// The R1 time anchor, once any member reports one.
+    pub anchor: Option<Anchor>,
+    /// Public session ids of the members (insertion order).
+    pub members: Vec<String>,
+}
+
 /// A connected session (a lease). The `id` is public (it names authority in
 /// records and the registry); the `token` is the secret bearer credential and
 /// never appears in records, registry entries, or saves.
@@ -79,8 +94,9 @@ pub struct Session {
     pub player: String,
     /// Server-monotonic seconds of the last authenticated activity.
     pub last_seen: f64,
-    /// The session's subspace anchor, once reported.
-    pub anchor: Option<Anchor>,
+    /// The id of the subspace this session occupies (always present: a
+    /// handshake creates a singleton subspace).
+    pub subspace: String,
 }
 
 /// A stored record with its change sequence (the cursor unit).
@@ -116,8 +132,19 @@ pub enum StoreError {
     AlreadyHeld,
     /// Claim/transfer causality guard: claimant time < record stamp.
     ClaimBehindRecord { claimant_time: f64, stamp: f64 },
-    /// Claim/transfer: the claimant has reported no anchor yet.
+    /// Claim/transfer/join: the session's subspace has no anchor yet.
     NoAnchor,
+    /// Subspace op on an unknown subspace id.
+    UnknownSubspace,
+    /// Anchor report changing the rate inside a multi-member subspace: warp is
+    /// divergence, and divergence is detach (WI 1201).
+    DetachFirst { current: f64, reported: f64 },
+    /// Join causality guard: the target subspace is behind the requester
+    /// (sync-forward only — you may only join a subspace at or ahead of you).
+    JoinBehindTarget {
+        requester_time: f64,
+        target_time: f64,
+    },
     /// Lock op on a vessel the store does not hold.
     UnknownVessel,
     /// Transfer target is not a live session.
@@ -153,6 +180,16 @@ impl StoreError {
                 "claim rejected by the causality guard: claimant time {claimant_time} is behind the record stamp {stamp} — sync forward first"
             ),
             StoreError::NoAnchor => "claimant has reported no subspace anchor".into(),
+            StoreError::UnknownSubspace => "no such subspace".into(),
+            StoreError::DetachFirst { current, reported } => format!(
+                "rate change ({current} -> {reported}) inside a shared subspace: detach first"
+            ),
+            StoreError::JoinBehindTarget {
+                requester_time,
+                target_time,
+            } => format!(
+                "join rejected: target subspace time {target_time} is behind the requester's {requester_time} — sync-forward only"
+            ),
             StoreError::UnknownVessel => "no such vessel".into(),
             StoreError::UnknownTarget => "transfer target is not a live session".into(),
         }
@@ -166,6 +203,8 @@ pub struct UniverseStore {
     content: Option<String>,
     /// Live sessions, keyed by secret token.
     sessions: HashMap<String, Session>,
+    /// Live subspaces, keyed by id (BTreeMap: deterministic listings).
+    subspaces: BTreeMap<String, Subspace>,
     /// Newest record per vessel id (BTreeMap: deterministic iteration/saves).
     records: BTreeMap<String, StoredRecord>,
     /// Monotonic change cursor; advances only on an accepted record write.
@@ -180,6 +219,7 @@ impl UniverseStore {
             config,
             content,
             sessions: HashMap::new(),
+            subspaces: BTreeMap::new(),
             records: BTreeMap::new(),
             cursor: 0,
         }
@@ -221,6 +261,18 @@ impl UniverseStore {
         for token in expired {
             if let Some(session) = self.sessions.remove(&token) {
                 self.release_all_locks(&session.id);
+                self.leave_subspace(&session.subspace.clone(), &session.id);
+            }
+        }
+    }
+
+    /// Removes a session from a subspace's member list, dropping the subspace
+    /// the moment it empties (I4: bounded registry, no leak).
+    fn leave_subspace(&mut self, subspace_id: &str, session_id: &str) {
+        if let Some(sub) = self.subspaces.get_mut(subspace_id) {
+            sub.members.retain(|m| m != session_id);
+            if sub.members.is_empty() {
+                self.subspaces.remove(subspace_id);
             }
         }
     }
@@ -265,13 +317,22 @@ impl UniverseStore {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let token = uuid::Uuid::new_v4().to_string();
+        let subspace_id = uuid::Uuid::new_v4().to_string();
+        self.subspaces.insert(
+            subspace_id.clone(),
+            Subspace {
+                id: subspace_id.clone(),
+                anchor: None,
+                members: vec![id.clone()],
+            },
+        );
         self.sessions.insert(
             token.clone(),
             Session {
                 id: id.clone(),
                 player: player.to_string(),
                 last_seen: now,
-                anchor: None,
+                subspace: subspace_id,
             },
         );
         Ok((id, token))
@@ -289,6 +350,7 @@ impl UniverseStore {
             // Expired but not yet swept: sweep it now (locks release, R5).
             let session = self.sessions.remove(token).expect("present");
             self.release_all_locks(&session.id);
+            self.leave_subspace(&session.subspace.clone(), &session.id);
             return Err(StoreError::Unauthorized);
         }
         let s = self.sessions.get_mut(token).expect("present");
@@ -298,7 +360,10 @@ impl UniverseStore {
 
     /// Reports the session's subspace anchor (R1): at handshake-time zero
     /// knowledge, then on every warp/pause change. Reported universe time must
-    /// be non-decreasing (causality: sync-backward does not exist).
+    /// be non-decreasing (causality: sync-backward does not exist). Since
+    /// WI 1201 the anchor belongs to the session's **subspace**; a report that
+    /// changes the rate inside a multi-member subspace is rejected
+    /// (`DetachFirst`) — warp is divergence, and divergence is detach.
     pub fn report_anchor(
         &mut self,
         now: f64,
@@ -307,8 +372,23 @@ impl UniverseStore {
         rate: f64,
     ) -> Result<(), StoreError> {
         self.auth(now, token)?;
-        let session = self.sessions.get_mut(token).expect("just authed");
-        if let Some(prev) = session.anchor {
+        let subspace_id = self
+            .sessions
+            .get(token)
+            .expect("just authed")
+            .subspace
+            .clone();
+        let sub = self
+            .subspaces
+            .get_mut(&subspace_id)
+            .expect("session subspace exists");
+        if let Some(prev) = sub.anchor {
+            if sub.members.len() > 1 && rate != prev.rate {
+                return Err(StoreError::DetachFirst {
+                    current: prev.rate,
+                    reported: rate,
+                });
+            }
             if universe_time < prev.universe_time {
                 return Err(StoreError::BackwardSync {
                     reported: universe_time,
@@ -316,7 +396,7 @@ impl UniverseStore {
                 });
             }
         }
-        session.anchor = Some(Anchor {
+        sub.anchor = Some(Anchor {
             universe_time,
             wall: now,
             rate,
@@ -324,17 +404,136 @@ impl UniverseStore {
         Ok(())
     }
 
+    /// Detaches the session into a fresh subspace (WI 1201): the new subspace
+    /// carries the old one's **current derived time** at the same rate (time
+    /// is continuous across a detach — detaching does not move the clock).
+    /// Legal from a singleton too (fresh id, same times) so a client detaches
+    /// on warp without caring about membership. Returns the new subspace id.
+    pub fn detach(&mut self, now: f64, token: &str) -> Result<String, StoreError> {
+        let session_id = self.auth(now, token)?;
+        let old_id = self
+            .sessions
+            .get(token)
+            .expect("just authed")
+            .subspace
+            .clone();
+        let carried = self
+            .subspaces
+            .get(&old_id)
+            .and_then(|sub| sub.anchor)
+            .map(|a| Anchor {
+                universe_time: a.current_time(now),
+                wall: now,
+                rate: a.rate,
+            });
+        self.leave_subspace(&old_id, &session_id);
+        let new_id = uuid::Uuid::new_v4().to_string();
+        self.subspaces.insert(
+            new_id.clone(),
+            Subspace {
+                id: new_id.clone(),
+                anchor: carried,
+                members: vec![session_id.clone()],
+            },
+        );
+        self.sessions.get_mut(token).expect("present").subspace = new_id.clone();
+        Ok(new_id)
+    }
+
+    /// Joins the target subspace (WI 1201): membership movement plus the
+    /// causality validation only — the requester's clock catch-up is client
+    /// work (the store never simulates). Sync-forward only: the target's
+    /// derived time must be at or ahead of the requester's. Joining one's own
+    /// subspace is an idempotent success. Returns the target's
+    /// `(subspace id, derived universe time, rate)` — what the client must
+    /// catch up to.
+    pub fn join(
+        &mut self,
+        now: f64,
+        token: &str,
+        subspace_id: &str,
+    ) -> Result<(String, f64, f64), StoreError> {
+        let session_id = self.auth(now, token)?;
+        let own_id = self
+            .sessions
+            .get(token)
+            .expect("just authed")
+            .subspace
+            .clone();
+        let own_anchor = self
+            .subspaces
+            .get(&own_id)
+            .and_then(|sub| sub.anchor)
+            .ok_or(StoreError::NoAnchor)?;
+        let target = self
+            .subspaces
+            .get(subspace_id)
+            .ok_or(StoreError::UnknownSubspace)?;
+        let target_anchor = target.anchor.ok_or(StoreError::NoAnchor)?;
+        let (requester_time, target_time) = (
+            own_anchor.current_time(now),
+            target_anchor.current_time(now),
+        );
+        if subspace_id == own_id {
+            return Ok((own_id, requester_time, own_anchor.rate));
+        }
+        if target_time < requester_time {
+            return Err(StoreError::JoinBehindTarget {
+                requester_time,
+                target_time,
+            });
+        }
+        self.leave_subspace(&own_id, &session_id);
+        self.subspaces
+            .get_mut(subspace_id)
+            .expect("checked above")
+            .members
+            .push(session_id);
+        self.sessions.get_mut(token).expect("present").subspace = subspace_id.to_string();
+        Ok((subspace_id.to_string(), target_time, target_anchor.rate))
+    }
+
+    /// The subspace listing with derived current times (R1), id order.
+    pub fn subspaces(&self, now: f64) -> Vec<(Subspace, Option<f64>)> {
+        self.subspaces
+            .values()
+            .map(|sub| (sub.clone(), sub.anchor.map(|a| a.current_time(now))))
+            .collect()
+    }
+
+    /// Live subspace count (status endpoint).
+    pub fn subspace_count(&self) -> usize {
+        self.subspaces.len()
+    }
+
+    /// A session's derived current universe time via its subspace's anchor.
+    fn session_time(&self, token: &str, now: f64) -> Option<f64> {
+        let session = self.sessions.get(token)?;
+        self.subspaces
+            .get(&session.subspace)?
+            .anchor
+            .map(|a| a.current_time(now))
+    }
+
     /// Explicit lease renewal (a no-op beyond the `auth` it performs).
     pub fn heartbeat(&mut self, now: f64, token: &str) -> Result<(), StoreError> {
         self.auth(now, token).map(|_| ())
     }
 
-    /// The registry: every live session with its derived current time (R1).
+    /// The registry: every live session with its derived current time (R1),
+    /// via its subspace's anchor since WI 1201.
     pub fn registry(&self, now: f64) -> Vec<(Session, Option<f64>)> {
         let mut out: Vec<(Session, Option<f64>)> = self
             .sessions
             .values()
-            .map(|s| (s.clone(), s.anchor.map(|a| a.current_time(now))))
+            .map(|s| {
+                let t = self
+                    .subspaces
+                    .get(&s.subspace)
+                    .and_then(|sub| sub.anchor)
+                    .map(|a| a.current_time(now));
+                (s.clone(), t)
+            })
             .collect();
         out.sort_by(|a, b| a.0.id.cmp(&b.0.id));
         out
@@ -450,12 +649,7 @@ impl UniverseStore {
     /// no one edits a vessel's past; sync forward first).
     pub fn claim(&mut self, now: f64, token: &str, vessel_id: &str) -> Result<(), StoreError> {
         let session_id = self.auth(now, token)?;
-        let claimant_time = self
-            .sessions
-            .get(token)
-            .and_then(|s| s.anchor)
-            .map(|a| a.current_time(now))
-            .ok_or(StoreError::NoAnchor)?;
+        let claimant_time = self.session_time(token, now).ok_or(StoreError::NoAnchor)?;
         let stored = self
             .records
             .get_mut(vessel_id)
@@ -491,8 +685,10 @@ impl UniverseStore {
             .values()
             .find(|s| s.id == to_session)
             .ok_or(StoreError::UnknownTarget)?;
-        let target_time = target
-            .anchor
+        let target_time = self
+            .subspaces
+            .get(&target.subspace)
+            .and_then(|sub| sub.anchor)
             .map(|a| a.current_time(now))
             .ok_or(StoreError::NoAnchor)?;
         let stored = self
@@ -579,6 +775,171 @@ mod tests {
                 craft,
             ),
         )
+    }
+
+    #[test]
+    fn handshake_creates_singleton_subspaces() {
+        // WI 1201 B1: one fresh subspace per session; M1-shaped usage is the
+        // singleton special case.
+        let mut store = UniverseStore::new(config());
+        let (a_id, _) = open_session(&mut store, 0.0, "alice");
+        let (b_id, _) = open_session(&mut store, 0.0, "bob");
+        assert_eq!(store.subspace_count(), 2);
+        let subs = store.subspaces(0.0);
+        let members: Vec<&str> = subs
+            .iter()
+            .flat_map(|(sub, _)| sub.members.iter().map(String::as_str))
+            .collect();
+        assert!(members.contains(&a_id.as_str()) && members.contains(&b_id.as_str()));
+        assert!(subs
+            .iter()
+            .all(|(sub, t)| sub.members.len() == 1 && t.is_none()));
+    }
+
+    #[test]
+    fn detach_carries_current_time_and_drops_the_empty_subspace() {
+        // WI 1201 B3: time is continuous across a detach; the old singleton
+        // subspace is dropped (bounded registry).
+        let mut store = UniverseStore::new(config());
+        let (_, token) = open_session(&mut store, 0.0, "alice");
+        store.report_anchor(10.0, &token, 1000.0, 2.0).unwrap();
+        let new_id = store.detach(20.0, &token).expect("detach");
+        assert_eq!(store.subspace_count(), 1, "old singleton dropped");
+        let subs = store.subspaces(20.0);
+        assert_eq!(subs[0].0.id, new_id);
+        // Derived time carried: 1000 + 2·(20−10) = 1020, still rate 2.
+        assert_eq!(subs[0].1, Some(1020.0));
+        assert_eq!(subs[0].0.anchor.unwrap().rate, 2.0);
+        // Anchorless detach is legal too (fresh id, no anchor).
+        let (_, t2) = open_session(&mut store, 20.0, "bob");
+        let fresh = store.detach(21.0, &t2).expect("anchorless detach");
+        assert!(store
+            .subspaces(21.0)
+            .iter()
+            .any(|(s, t)| s.id == fresh && t.is_none()));
+    }
+
+    #[test]
+    fn join_moves_membership_forward_only() {
+        // WI 1201 B4: sync-forward join; backward typed-rejected; idempotent
+        // self-join; unknown target 404-class; anchorless requester rejected.
+        let mut store = UniverseStore::new(config());
+        let (a_id, a_token) = open_session(&mut store, 0.0, "alice");
+        let (b_id, b_token) = open_session(&mut store, 0.0, "bob");
+        store.report_anchor(0.0, &a_token, 5000.0, 1.0).unwrap();
+        store.report_anchor(0.0, &b_token, 1000.0, 1.0).unwrap();
+        let a_sub = store.registry(0.0)[0].0.subspace.clone();
+        let (a_sub, b_sub) = {
+            let reg = store.registry(0.0);
+            let find = |id: &str| {
+                reg.iter()
+                    .find(|(s, _)| s.id == id)
+                    .map(|(s, _)| s.subspace.clone())
+                    .unwrap()
+            };
+            let _ = a_sub;
+            (find(&a_id), find(&b_id))
+        };
+        // Behind-target join rejected: Alice (5000) → Bob's subspace (1000).
+        let err = store.join(1.0, &a_token, &b_sub).unwrap_err();
+        assert!(matches!(err, StoreError::JoinBehindTarget { .. }));
+        assert!(err.msg().contains("sync-forward"));
+        // Forward join lands: Bob (1000) → Alice's subspace (5000).
+        let (joined, t, rate) = store.join(1.0, &b_token, &a_sub).expect("forward join");
+        assert_eq!(joined, a_sub);
+        assert_eq!(t, 5001.0); // 5000 + 1·1
+        assert_eq!(rate, 1.0);
+        assert_eq!(store.subspace_count(), 1, "Bob's emptied subspace dropped");
+        assert_eq!(store.subspaces(1.0)[0].0.members.len(), 2);
+        // Self-join is an idempotent success.
+        let (again, _, _) = store.join(2.0, &b_token, &a_sub).expect("self-join");
+        assert_eq!(again, a_sub);
+        assert_eq!(store.subspaces(2.0)[0].0.members.len(), 2);
+        // Unknown subspace.
+        assert_eq!(
+            store.join(2.0, &b_token, "nope").unwrap_err(),
+            StoreError::UnknownSubspace
+        );
+        // Anchorless requester cannot validate forwardness.
+        let (_, c_token) = open_session(&mut store, 2.0, "carol");
+        assert_eq!(
+            store.join(2.0, &c_token, &a_sub).unwrap_err(),
+            StoreError::NoAnchor
+        );
+    }
+
+    #[test]
+    fn shared_subspace_rejects_rate_change_until_detach() {
+        // WI 1201 B2: warp is divergence, and divergence is detach.
+        let mut store = UniverseStore::new(config());
+        let (_, a_token) = open_session(&mut store, 0.0, "alice");
+        let (_, b_token) = open_session(&mut store, 0.0, "bob");
+        store.report_anchor(0.0, &a_token, 1000.0, 1.0).unwrap();
+        store.report_anchor(0.0, &b_token, 500.0, 1.0).unwrap();
+        let a_sub = store.registry(0.0)[0].0.subspace.clone();
+        let a_sub = {
+            let reg = store.registry(0.0);
+            let _ = a_sub;
+            reg.iter()
+                .find(|(s, _)| s.player == "alice")
+                .unwrap()
+                .0
+                .subspace
+                .clone()
+        };
+        store.join(1.0, &b_token, &a_sub).expect("join forward");
+        // Same-rate forward re-anchor stays legal (drift correction)...
+        store
+            .report_anchor(2.0, &b_token, 1010.0, 1.0)
+            .expect("same rate");
+        // ...but a rate change inside the shared subspace is DetachFirst.
+        let err = store
+            .report_anchor(3.0, &b_token, 1020.0, 100.0)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            StoreError::DetachFirst {
+                current: 1.0,
+                reported: 100.0
+            }
+        );
+        assert!(err.msg().contains("detach first"));
+        // After detaching, the same report is legal.
+        store.detach(4.0, &b_token).expect("detach");
+        store
+            .report_anchor(5.0, &b_token, 1020.0, 100.0)
+            .expect("post-detach warp");
+    }
+
+    #[test]
+    fn lease_expiry_prunes_subspace_membership() {
+        // WI 1201 B6: expiry composes — shared subspaces keep survivors,
+        // emptied singletons drop.
+        let mut store = UniverseStore::new(config());
+        let (_, a_token) = open_session(&mut store, 0.0, "alice");
+        let (b_id, b_token) = open_session(&mut store, 0.0, "bob");
+        let (_, c_token) = open_session(&mut store, 0.0, "carol");
+        store.report_anchor(0.0, &a_token, 100.0, 1.0).unwrap();
+        store.report_anchor(0.0, &b_token, 50.0, 1.0).unwrap();
+        let a_sub = {
+            let reg = store.registry(0.0);
+            reg.iter()
+                .find(|(s, _)| s.player == "alice")
+                .unwrap()
+                .0
+                .subspace
+                .clone()
+        };
+        store.join(1.0, &b_token, &a_sub).expect("join");
+        assert_eq!(store.subspace_count(), 2); // shared + carol's singleton
+                                               // Alice and Carol idle out; Bob stays active.
+        store.heartbeat(15.0, &b_token).unwrap();
+        store.sweep(40.0);
+        assert_eq!(store.subspace_count(), 1, "carol's singleton dropped");
+        let subs = store.subspaces(40.0);
+        assert_eq!(subs[0].0.id, a_sub, "the shared subspace survives");
+        assert_eq!(subs[0].0.members, vec![b_id], "only the survivor remains");
+        let _ = c_token;
     }
 
     #[test]
