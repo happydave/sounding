@@ -367,6 +367,7 @@ fn publish_telemetry(
     thermal: Res<DiveThermal>,
     scenario: Option<Res<sounding_sim::director::ScenarioFlight>>,
     peers: Option<Res<crate::net::NetPeers>>,
+    net_subspaces: Option<Res<crate::net::NetSubspaces>>,
     mut frame: Local<u32>,
 ) {
     let orbit = craft.single().ok().map(|c| c.orbit);
@@ -393,6 +394,10 @@ fn publish_telemetry(
     // (WI 857) — the data-side ghosts, verifiable over the MCP bridge.
     if let Some(p) = peers.as_ref().and_then(|p| p.0.clone()) {
         snapshot = snapshot.with_peers(p);
+    }
+    // The subspaces block (WI 1202), beside peers.
+    if let Some(rows) = net_subspaces.as_ref().and_then(|s| s.0.clone()) {
+        snapshot = snapshot.with_subspaces(rows);
     }
     // Decimate the per-frame publish into the bounded history ring (WI 644) so it spans several
     // seconds without an oversized payload; the newest entry is always `GET /telemetry`.

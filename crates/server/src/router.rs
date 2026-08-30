@@ -22,7 +22,8 @@
 //!   server's "now" (WI 1201: subspaces are first-class; a session's time is
 //!   its subspace's).
 //! - `POST /subspace` `{op: "detach"}` → `{subspace_id}` — leave into a fresh
-//!   subspace carrying the current derived time at the same rate. `{op:
+//!   **unanchored** subspace; the client's next anchor declares its clock
+//!   (revised in WI 1202 — a derived-time carry made warp anchors bounce). `{op:
 //!   "join", subspace_id}` → `{subspace_id, universe_time, rate}` (the time
 //!   the client must catch up to). Rejections: 404 unknown subspace, 409
 //!   behind-target (sync-forward only) / no anchor. Self-join is an

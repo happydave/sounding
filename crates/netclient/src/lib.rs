@@ -313,9 +313,9 @@ impl NetClient {
             .map(|_| ())
     }
 
-    /// `POST /subspace` detach (WI 1201) — leave into a fresh subspace
-    /// carrying the current derived time at the same rate. Returns the new
-    /// subspace id.
+    /// `POST /subspace` detach (WI 1201) — leave into a fresh **unanchored**
+    /// subspace (the caller's next `anchor` declares the new time-stream).
+    /// Returns the new subspace id.
     pub fn detach(&self, token: &str) -> Result<String, NetError> {
         let body = serde_json::json!({ "op": "detach" }).to_string();
         let text = self.call("POST", "/subspace", Some(token), Some(body))?;

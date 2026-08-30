@@ -16,7 +16,9 @@
 //! the fix republished `live: true` (the record then deliberately goes stale —
 //! no motion streaming, per design); Recovery ⇒ landed fix (`live: false`) or
 //! a `Fate::Destroyed` tombstone (R2) at the impact point; warp/pause change ⇒
-//! an R1 anchor report (`universe_time = flight.elapsed`). A scenario spawn
+//! **detach into a fresh subspace, then** the R1 anchor at the new rate
+//! (WI 1202: divergence is detach — never a bare rate-change anchor, which a
+//! shared subspace rejects `DetachFirst`). A scenario spawn
 //! opens a **fresh net session** (new session + vessel id): `elapsed` restarts
 //! at zero per attempt, and a new attempt is genuinely a new subspace (the
 //! plan-review coherence rule).
@@ -35,7 +37,7 @@ use sounding_sim::frame::{FrameId, WorldPos};
 use sounding_sim::persist::CraftSubgraph;
 use sounding_sim::session::{Outcome, Phase};
 use sounding_sim::sim::SimClock;
-use sounding_sim::telemetry::PeerTelemetry;
+use sounding_sim::telemetry::{PeerTelemetry, SubspaceTelemetry};
 use sounding_sim::vessel::{mint_vessel_id, Fate, VesselRecord};
 use std::sync::Mutex;
 
@@ -69,6 +71,11 @@ struct NetLink {
 #[derive(Resource, Default)]
 pub struct NetPeers(pub Option<Vec<PeerTelemetry>>);
 
+/// Bus bridge: the subspaces block (WI 1202) — the worker's latest registry
+/// snapshot mapped to telemetry rows, absent while dormant/disconnected.
+#[derive(Resource, Default)]
+pub struct NetSubspaces(pub Option<Vec<SubspaceTelemetry>>);
+
 /// Marker + identity for a spawned ghost root (teardown tags the root only).
 #[derive(Component)]
 struct NetGhost {
@@ -88,6 +95,7 @@ pub struct NetPlugin;
 impl Plugin for NetPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<NetPeers>();
+        app.init_resource::<NetSubspaces>();
         let (server_url, invite_token, player) = match (
             std::env::var("SOUNDING_SERVER"),
             std::env::var("SOUNDING_INVITE"),
@@ -115,6 +123,28 @@ impl Plugin for NetPlugin {
                 .chain(),
         );
     }
+}
+
+/// Maps the worker's registry snapshot to telemetry rows (pure — WI 1202):
+/// `ahead_s` = derived time − local time at the fetch instant; `ours` by the
+/// worker's own subspace id.
+fn subspace_rows(
+    registry: &sounding_netclient::RegistryView,
+    own: Option<&str>,
+    local_time: f64,
+) -> Vec<SubspaceTelemetry> {
+    registry
+        .subspaces
+        .iter()
+        .map(|sub| SubspaceTelemetry {
+            subspace_id: sub.id.clone(),
+            universe_time: sub.universe_time,
+            rate: sub.rate,
+            ahead_s: sub.universe_time.map(|t| t - local_time),
+            members: sub.members.iter().map(|m| m.player.clone()).collect(),
+            ours: own == Some(sub.id.as_str()),
+        })
+        .collect()
 }
 
 /// The canonical content-identity string for the loaded scenario: id + name.
@@ -248,19 +278,25 @@ fn net_track(
     clock: Res<SimClock>,
     settings: Res<NetSettings>,
     mut peers: ResMut<NetPeers>,
+    mut subspaces: ResMut<NetSubspaces>,
 ) {
     let t = flight.elapsed;
     let link = &mut *link;
     let handle = link.handle.lock().expect("net worker");
 
     // Local (subspace) time + materialization advance, every frame.
-    let (views, connected) = {
+    let (views, connected, subspace_rows_now) = {
         let mut shared = handle.shared.lock().expect("net shared");
         shared.local_time = t;
         shared.ghosts.advance(t);
+        let rows = shared
+            .registry
+            .as_ref()
+            .map(|reg| subspace_rows(reg, shared.subspace_id.as_deref(), t));
         (
             shared.ghosts.visible(t),
             matches!(shared.status, SyncStatus::Connected { .. }),
+            rows,
         )
     };
 
@@ -297,9 +333,12 @@ fn net_track(
         link.last_phase = phase;
     }
 
-    // Warp/pause changes → anchor re-report (R1).
+    // Warp/pause changes are time-stream divergence (WI 1202): detach into a
+    // fresh subspace, *then* anchor the new rate — never a bare rate-change
+    // anchor (which a shared subspace would reject `DetachFirst`).
     let rate = if clock.paused { 0.0 } else { clock.warp };
     if rate != link.last_rate {
+        handle.send(SyncCommand::Detach);
         handle.send(SyncCommand::Anchor {
             universe_time: t,
             rate,
@@ -307,6 +346,9 @@ fn net_track(
         link.last_rate = rate;
     }
     drop(handle);
+
+    // The subspaces bridge (WI 1202; absent while disconnected/unfetched).
+    subspaces.0 = if connected { subspace_rows_now } else { None };
 
     // The peers bridge (data-side ghosts; absent while disconnected).
     peers.0 = connected.then(|| {
@@ -514,6 +556,38 @@ mod tests {
     use super::*;
     use bevy::math::DVec3;
     use sounding_sim::voxel::VoxelCraft;
+
+    /// WI 1202: the registry snapshot → telemetry rows mapping (pure).
+    #[test]
+    fn subspace_rows_map_ahead_and_ours() {
+        use sounding_netclient::{MemberView, RegistryView, SubspaceView};
+        let reg = RegistryView {
+            subspaces: vec![
+                SubspaceView {
+                    id: "a".into(),
+                    universe_time: Some(1500.0),
+                    rate: Some(100.0),
+                    members: vec![MemberView {
+                        session_id: "s1".into(),
+                        player: "alice".into(),
+                    }],
+                },
+                SubspaceView {
+                    id: "b".into(),
+                    universe_time: None,
+                    rate: None,
+                    members: vec![],
+                },
+            ],
+            sessions: vec![],
+        };
+        let rows = subspace_rows(&reg, Some("a"), 1000.0);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].ours && !rows[1].ours);
+        assert_eq!(rows[0].ahead_s, Some(500.0));
+        assert_eq!(rows[0].members, vec!["alice".to_string()]);
+        assert_eq!(rows[1].ahead_s, None, "anchorless: never a guess");
+    }
 
     // The pure B3 mapping: flight parts → the record we publish.
     #[test]

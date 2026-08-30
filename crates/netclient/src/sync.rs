@@ -13,7 +13,7 @@
 //! subspace time ghosts materialize against).
 
 use crate::ghost::GhostStore;
-use crate::{NetClient, NetConfig, NetError, SessionInfo};
+use crate::{NetClient, NetConfig, NetError, RegistryView, SessionInfo};
 use sounding_sim::vessel::VesselRecord;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,12 @@ pub enum SyncCommand {
     Publish(Box<VesselRecord>),
     /// Report the subspace anchor (universe time + rate; pause = 0).
     Anchor { universe_time: f64, rate: f64 },
+    /// Detach into a fresh subspace (WI 1202): the local time-stream diverged
+    /// (warp gear or pause change). Sent *before* the accompanying anchor so
+    /// the rate change lands in the fresh singleton, never as a
+    /// `DetachFirst` rejection in a shared subspace. No replay: a
+    /// re-handshake opens a fresh singleton subspace anyway.
+    Detach,
     /// Drop the session and open a fresh one (a new scenario attempt = a new
     /// subspace: new session id, fresh anchor history — the plan-review fix).
     NewSession,
@@ -60,6 +66,12 @@ pub struct SyncShared {
     /// The most recent non-fatal operation failure (e.g. a publish rejection),
     /// for observability — never silent (code-review fix). Cleared on success.
     pub last_error: Option<String>,
+    /// Our current subspace id (WI 1202): from detach responses and the
+    /// registry's own-session row; `None` until known (fresh session).
+    pub subspace_id: Option<String>,
+    /// The latest fetched registry snapshot (WI 1202), refreshed on the fetch
+    /// cadence; stale-but-present across a fetch failure.
+    pub registry: Option<RegistryView>,
 }
 
 /// A running sync worker: command sender + shared state.
@@ -78,6 +90,8 @@ impl SyncHandle {
             ghosts: GhostStore::default(),
             local_time: 0.0,
             last_error: None,
+            subspace_id: None,
+            registry: None,
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         let shared2 = shared.clone();
@@ -138,10 +152,32 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                     next_attempt = Instant::now();
                     if let Ok(mut s) = shared.lock() {
                         s.status = SyncStatus::Connecting(None);
+                        s.subspace_id = None;
+                        s.registry = None;
+                    }
+                }
+                Ok(SyncCommand::Detach) => {
+                    // Only meaningful while live: a fresh handshake lands in a
+                    // fresh singleton subspace anyway (WI 1201 semantics).
+                    if let Some(l) = &live {
+                        match client.detach(&l.session.session_token) {
+                            Ok(id) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.subspace_id = Some(id);
+                                    s.last_error = None;
+                                }
+                            }
+                            Err(e) => drop_on_auth_error(Err(e), &mut live, &shared),
+                        }
                     }
                 }
                 Ok(SyncCommand::Publish(record)) => {
-                    current_record = Some((*record).clone());
+                    // The *server* stamps `record.subspace` (like `authority`)
+                    // — authoritative and race-free; nothing to do here
+                    // (WI 1202 decision, after a client-side stamp raced the
+                    // first registry fetch).
+                    let record = *record;
+                    current_record = Some(record.clone());
                     if let Some(l) = &live {
                         drop_on_auth_error(
                             client
@@ -202,6 +238,10 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                         s.status = SyncStatus::Connected {
                             session_id: session.session_id.clone(),
                         };
+                        // Fresh session ⇒ fresh singleton subspace; the id
+                        // arrives with the first registry fetch.
+                        s.subspace_id = None;
+                        s.registry = None;
                     }
                     live = Some(Live {
                         session,
@@ -242,6 +282,22 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                             for record in records {
                                 s.ghosts.ingest(record, t);
                             }
+                        }
+                        // The registry rides the same cadence (WI 1202): the
+                        // subspace picture for telemetry + our own row's id.
+                        // Failure is non-fatal — the stale snapshot persists.
+                        match client.registry(&l.session.session_token) {
+                            Ok(view) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.subspace_id = view
+                                        .sessions
+                                        .iter()
+                                        .find(|row| row.id == l.session.session_id)
+                                        .map(|row| row.subspace_id.clone());
+                                    s.registry = Some(view);
+                                }
+                            }
+                            Err(e) => drop_on_auth_error(Err(e), &mut live, &shared),
                         }
                     }
                     Err(e) => drop_on_auth_error(Err(e), &mut live, &shared),

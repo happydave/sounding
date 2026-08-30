@@ -404,11 +404,15 @@ impl UniverseStore {
         Ok(())
     }
 
-    /// Detaches the session into a fresh subspace (WI 1201): the new subspace
-    /// carries the old one's **current derived time** at the same rate (time
-    /// is continuous across a detach — detaching does not move the clock).
-    /// Legal from a singleton too (fresh id, same times) so a client detaches
-    /// on warp without caring about membership. Returns the new subspace id.
+    /// Detaches the session into a fresh, **unanchored** subspace (WI 1201;
+    /// revised in WI 1202): the client's next anchor report declares the new
+    /// time-stream — the server never invents a time claim on the client's
+    /// behalf. (The first cut carried the old anchor's *derived* time forward,
+    /// which made the detach-then-anchor flow — a warp — bounce as
+    /// `BackwardSync` whenever the client's clock lagged the server's
+    /// extrapolation by even a frame; live-proven in the WI 1202 B5 check.)
+    /// Legal from a singleton too, so a client detaches on warp without
+    /// caring about membership. Returns the new subspace id.
     pub fn detach(&mut self, now: f64, token: &str) -> Result<String, StoreError> {
         let session_id = self.auth(now, token)?;
         let old_id = self
@@ -417,22 +421,13 @@ impl UniverseStore {
             .expect("just authed")
             .subspace
             .clone();
-        let carried = self
-            .subspaces
-            .get(&old_id)
-            .and_then(|sub| sub.anchor)
-            .map(|a| Anchor {
-                universe_time: a.current_time(now),
-                wall: now,
-                rate: a.rate,
-            });
         self.leave_subspace(&old_id, &session_id);
         let new_id = uuid::Uuid::new_v4().to_string();
         self.subspaces.insert(
             new_id.clone(),
             Subspace {
                 id: new_id.clone(),
-                anchor: carried,
+                anchor: None,
                 members: vec![session_id.clone()],
             },
         );
@@ -587,13 +582,24 @@ impl UniverseStore {
                 });
             }
         }
-        // The server owns the authority field: a tombstone releases (R2),
-        // anything else records the writing session as holder.
-        record.authority = if record.is_tombstone() {
-            None
+        // The server owns the authority and subspace fields (WI 856 / WI 1202):
+        // a tombstone releases both (R2); anything else records the writing
+        // session as holder and stamps the subspace it occupies — the server
+        // knows both authoritatively, so clients never guess (and an early
+        // publish, before the client has even fetched its own subspace id,
+        // is stamped correctly).
+        let (authority, subspace) = if record.is_tombstone() {
+            (None, None)
         } else {
-            Some(session_id)
+            let subspace = self
+                .sessions
+                .get(token)
+                .map(|s| s.subspace.clone())
+                .expect("just authed");
+            (Some(session_id), Some(subspace))
         };
+        record.authority = authority;
+        record.subspace = subspace;
         self.cursor += 1;
         let seq = self.cursor;
         self.records
@@ -778,6 +784,36 @@ mod tests {
     }
 
     #[test]
+    fn published_records_carry_the_publishers_subspace() {
+        // WI 1202: the server stamps the subspace like it stamps authority —
+        // authoritative, race-free (an early publish before the client ever
+        // fetched its own id is still stamped), released by a tombstone.
+        let mut store = UniverseStore::new(config());
+        let (_, token) = open_session(&mut store, 0.0, "alice");
+        let record = sample_record(10.0);
+        let vessel_id = record.vessel_id.clone();
+        store.publish(0.0, &token, record).unwrap();
+        let own_subspace = store.registry(0.0)[0].0.subspace.clone();
+        let (records, _) = store.fetch_since(0.0, &token, 0).unwrap();
+        assert_eq!(records[0].subspace.as_deref(), Some(own_subspace.as_str()));
+        // After a detach, the next publish carries the fresh subspace.
+        let fresh = store.detach(1.0, &token).unwrap();
+        let mut update = sample_record(20.0);
+        update.vessel_id = vessel_id.clone();
+        store.publish(1.0, &token, update).unwrap();
+        let (records, _) = store.fetch_since(1.0, &token, 0).unwrap();
+        assert_eq!(records[0].subspace.as_deref(), Some(fresh.as_str()));
+        // A tombstone releases the subspace along with authority.
+        let mut tomb = sample_record(30.0);
+        tomb.vessel_id = vessel_id;
+        tomb.fate = Some(Fate::Destroyed);
+        store.publish(2.0, &token, tomb).unwrap();
+        let (records, _) = store.fetch_since(2.0, &token, 0).unwrap();
+        assert!(records[0].is_tombstone());
+        assert_eq!(records[0].subspace, None);
+    }
+
+    #[test]
     fn handshake_creates_singleton_subspaces() {
         // WI 1201 B1: one fresh subspace per session; M1-shaped usage is the
         // singleton special case.
@@ -797,9 +833,11 @@ mod tests {
     }
 
     #[test]
-    fn detach_carries_current_time_and_drops_the_empty_subspace() {
-        // WI 1201 B3: time is continuous across a detach; the old singleton
-        // subspace is dropped (bounded registry).
+    fn detach_yields_an_unanchored_fresh_subspace_and_drops_the_empty_one() {
+        // WI 1201 B3, revised WI 1202: the fresh subspace is unanchored — the
+        // client's next report declares its clock (the server never invents a
+        // time claim), so the detach-then-anchor warp flow is always legal
+        // even when the client's clock lags the server's extrapolation.
         let mut store = UniverseStore::new(config());
         let (_, token) = open_session(&mut store, 0.0, "alice");
         store.report_anchor(10.0, &token, 1000.0, 2.0).unwrap();
@@ -807,9 +845,14 @@ mod tests {
         assert_eq!(store.subspace_count(), 1, "old singleton dropped");
         let subs = store.subspaces(20.0);
         assert_eq!(subs[0].0.id, new_id);
-        // Derived time carried: 1000 + 2·(20−10) = 1020, still rate 2.
-        assert_eq!(subs[0].1, Some(1020.0));
-        assert_eq!(subs[0].0.anchor.unwrap().rate, 2.0);
+        assert!(subs[0].0.anchor.is_none(), "fresh subspace is unanchored");
+        // The warp flow: an anchor marginally *behind* the old stream's
+        // extrapolation (the client's real clock) is legal in the fresh
+        // subspace — the exact case the derived-time carry broke (B5).
+        store
+            .report_anchor(20.5, &token, 1019.0, 100.0)
+            .expect("post-detach warp anchor, slightly behind the old derivation");
+        assert_eq!(store.subspaces(20.5)[0].1, Some(1019.0));
         // Anchorless detach is legal too (fresh id, no anchor).
         let (_, t2) = open_session(&mut store, 20.0, "bob");
         let fresh = store.detach(21.0, &t2).expect("anchorless detach");
