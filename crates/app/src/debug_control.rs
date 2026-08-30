@@ -77,6 +77,10 @@ pub enum DebugCommand {
         #[serde(default)]
         azimuth_deg: f64,
     },
+    /// Sync-forward join the named subspace (WI 1203): applied by
+    /// `crate::net`'s adapter (its own reader); lenient no-op in scenes
+    /// without a net link. The `[agent]` instrument for the M2 join flow.
+    JoinSubspace { subspace_id: String },
     /// Set debug overlays; `None` fields are left unchanged.
     SetOverlay {
         #[serde(default)]
@@ -301,6 +305,8 @@ pub fn apply_debug_commands(
             // Sun commands are consumed by `crate::sun_rig::apply_sun` (its own
             // reader on the same message); nothing camera-side to do here.
             DebugCommand::SetSun { .. } => {}
+            // Join commands are consumed by `crate::net` (WI 1203).
+            DebugCommand::JoinSubspace { .. } => {}
             DebugCommand::SetOverlay { .. } => unreachable!("handled above"),
         }
     }

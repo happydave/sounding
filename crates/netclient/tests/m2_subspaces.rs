@@ -322,3 +322,254 @@ fn ghosts_survive_cross_subspace_rates() {
     bob.shutdown();
     handle.shutdown();
 }
+
+/// WI 1203 B2: the worker join op — a forward join's info lands in
+/// `join_result` (and moves `subspace_id`); a backward join's legible
+/// rejection lands there with the session staying live.
+#[test]
+fn worker_join_reports_outcome_and_stays_live_on_rejection() {
+    let handle = start(ServerOptions {
+        store: StoreConfig {
+            invite_token: "invite".into(),
+            content_identity: None,
+            lease_ttl: 30.0,
+        },
+        ..Default::default()
+    })
+    .expect("server");
+    let url = format!("http://{}", handle.addr);
+    let fast = |player: &str| {
+        let mut c = config(&url, player);
+        c.fetch_period = 0.05;
+        c
+    };
+    let ahead = SyncHandle::start(fast("ahead"));
+    let behind = SyncHandle::start(fast("behind"));
+    ahead.send(SyncCommand::Anchor {
+        universe_time: 5000.0,
+        rate: 1.0,
+    });
+    behind.send(SyncCommand::Anchor {
+        universe_time: 100.0,
+        rate: 1.0,
+    });
+
+    let wait_id = |w: &SyncHandle| -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(id) = w.shared.lock().unwrap().subspace_id.clone() {
+                return id;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for id");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let ahead_sub = wait_id(&ahead);
+    let behind_sub = wait_id(&behind);
+
+    let take_result = |w: &SyncHandle| -> Result<sounding_netclient::JoinInfo, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(r) = w.shared.lock().unwrap().join_result.take() {
+                return r;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for join result"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Forward join: behind → ahead. Info carries the catch-up target.
+    behind.send(SyncCommand::Join {
+        subspace_id: ahead_sub.clone(),
+    });
+    let info = take_result(&behind).expect("forward join");
+    assert_eq!(info.subspace_id, ahead_sub);
+    assert!(info.universe_time >= 5000.0);
+    assert_eq!(info.rate, 1.0);
+    assert_eq!(
+        behind.shared.lock().unwrap().subspace_id.as_deref(),
+        Some(ahead_sub.as_str())
+    );
+
+    // Backward join: ahead → behind's (now-gone-or-behind) subspace. The
+    // rejection is legible and the session stays live.
+    ahead.send(SyncCommand::Join {
+        subspace_id: behind_sub.clone(),
+    });
+    let err = take_result(&ahead).expect_err("backward join refused");
+    assert!(
+        err.contains("sync-forward") || err.contains("no such subspace"),
+        "legible: {err}"
+    );
+    assert!(matches!(
+        ahead.shared.lock().unwrap().status,
+        sounding_netclient::SyncStatus::Connected { .. }
+    ));
+
+    ahead.shutdown();
+    behind.shutdown();
+    handle.shutdown();
+}
+
+/// WI 1203 B6 — **the M2 milestone proof**, clause by clause (design
+/// §Milestone Ladder, "subspaces meet on rails"), composed over the fixture:
+/// warp detaches (also 1201/1202 tests) · the materialization rule handles
+/// ahead/behind peers (also the 1202 ghost test) · sync-forward join with
+/// analytic catch-up (the joiner's clock jump is the caller's re-seed; here
+/// the ghost picture re-materializes at the joined time) · causality guards
+/// enforced (backward join rejected end to end) · late-join convergence
+/// (a fresh session fetches from 0 into the same picture).
+#[test]
+fn m2_subspaces_meet_on_rails() {
+    let handle = start(ServerOptions {
+        store: StoreConfig {
+            invite_token: "invite".into(),
+            content_identity: None,
+            lease_ttl: 30.0,
+        },
+        ..Default::default()
+    })
+    .expect("server");
+    let url = format!("http://{}", handle.addr);
+    let fast = |player: &str| {
+        let mut c = config(&url, player);
+        c.fetch_period = 0.05;
+        c
+    };
+    let record = |vessel_id: &str, name: &str, stamp: f64| {
+        let position = WorldPos::new(FrameId::CENTRAL_BODY, glam::DVec3::new(stamp, 0.0, 0.0));
+        let mut structure = CraftSubgraph::new(vessel_id, name, position, VoxelCraft::new(1.0));
+        structure.vessel_id = Some(vessel_id.to_string());
+        VesselRecord::from_surface(vessel_id, name, "owner", stamp, position, structure)
+    };
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Alice warps ahead (detach = clause 1) and publishes her craft there.
+    let alice = SyncHandle::start(fast("alice"));
+    alice.send(SyncCommand::Anchor {
+        universe_time: 1000.0,
+        rate: 1.0,
+    });
+    wait("alice id", &|| {
+        alice.shared.lock().unwrap().subspace_id.is_some()
+    });
+    alice.send(SyncCommand::Detach);
+    alice.send(SyncCommand::Anchor {
+        universe_time: 1001.0,
+        rate: 100.0,
+    });
+    let av = mint_vessel_id();
+    alice.send(SyncCommand::Publish(Box::new(record(&av, "Ahead", 4000.0))));
+
+    // Bob, behind at t=100: Alice's craft is in his future (clause 2 — the
+    // materialization rule), until he sync-forward joins her subspace
+    // (clause 3): the join hands him the target time; his local clock
+    // re-seeds (the caller's jump, simulated here); the ghost then exists.
+    let bob = SyncHandle::start(fast("bob"));
+    bob.shared.lock().unwrap().local_time = 100.0;
+    bob.send(SyncCommand::Anchor {
+        universe_time: 100.0,
+        rate: 1.0,
+    });
+    wait("bob tracks the vessel", &|| {
+        !bob.shared.lock().unwrap().ghosts.is_empty()
+    });
+    {
+        let mut s = bob.shared.lock().unwrap();
+        s.ghosts.advance(100.0);
+        assert!(
+            s.ghosts.visible(100.0).is_empty(),
+            "clause 2: the future does not exist for a past observer"
+        );
+    }
+    let alice_sub = alice.shared.lock().unwrap().subspace_id.clone().unwrap();
+    bob.send(SyncCommand::Join {
+        subspace_id: alice_sub.clone(),
+    });
+    let info = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(r) = bob.shared.lock().unwrap().join_result.take() {
+                break r.expect("forward join");
+            }
+            assert!(Instant::now() < deadline, "join result");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(info.subspace_id, alice_sub);
+    assert!(info.universe_time >= 1001.0 && info.rate == 100.0);
+    {
+        // The caller's clock jump (ScenarioFlight::sync_forward in the app;
+        // local_time here), then re-materialization at the joined time —
+        // where the joined time is past the record stamp the ghost appears.
+        let mut s = bob.shared.lock().unwrap();
+        let joined_t = info.universe_time.max(4000.0);
+        s.local_time = joined_t;
+        s.ghosts.advance(joined_t);
+        assert_eq!(
+            s.ghosts.visible(joined_t).len(),
+            1,
+            "clause 3: the joined observer materializes the subspace's craft"
+        );
+    }
+
+    // Clause 4: causality — Alice joining back down to a behind subspace is
+    // rejected with the legible message (server-enforced, client-surfaced).
+    let carol = SyncHandle::start(fast("carol"));
+    carol.send(SyncCommand::Anchor {
+        universe_time: 50.0,
+        rate: 1.0,
+    });
+    wait("carol id", &|| {
+        carol.shared.lock().unwrap().subspace_id.is_some()
+    });
+    let carol_sub = carol.shared.lock().unwrap().subspace_id.clone().unwrap();
+    alice.send(SyncCommand::Join {
+        subspace_id: carol_sub,
+    });
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let err = loop {
+            if let Some(r) = alice.shared.lock().unwrap().join_result.take() {
+                break r.expect_err("backward join refused");
+            }
+            assert!(Instant::now() < deadline, "rejection result");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(err.contains("sync-forward"), "legible: {err}");
+    }
+
+    // Clause 5: late join — a fresh session fetches from 0 and converges on
+    // the same picture (the record, the registry's subspaces).
+    let dave = SyncHandle::start(fast("dave"));
+    dave.shared.lock().unwrap().local_time = 5000.0;
+    dave.send(SyncCommand::Anchor {
+        universe_time: 5000.0,
+        rate: 1.0,
+    });
+    wait("late join converges", &|| {
+        let mut s = dave.shared.lock().unwrap();
+        s.ghosts.advance(5000.0);
+        let seen = s.ghosts.visible(5000.0).len() == 1;
+        let reg_ok = s
+            .registry
+            .as_ref()
+            .is_some_and(|r| r.subspaces.iter().any(|sub| sub.id == alice_sub));
+        seen && reg_ok
+    });
+
+    alice.shutdown();
+    bob.shutdown();
+    carol.shutdown();
+    dave.shutdown();
+    handle.shutdown();
+}

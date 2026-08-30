@@ -13,7 +13,7 @@
 //! subspace time ghosts materialize against).
 
 use crate::ghost::GhostStore;
-use crate::{NetClient, NetConfig, NetError, RegistryView, SessionInfo};
+use crate::{JoinInfo, NetClient, NetConfig, NetError, RegistryView, SessionInfo};
 use sounding_sim::vessel::VesselRecord;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,11 @@ pub enum SyncCommand {
     /// `DetachFirst` rejection in a shared subspace. No replay: a
     /// re-handshake opens a fresh singleton subspace anyway.
     Detach,
+    /// Sync-forward join the named subspace (WI 1203): the wire call runs
+    /// here; the outcome — the target's time/rate to catch up to, or the
+    /// server's legible rejection — lands in [`SyncShared::join_result`] for
+    /// the caller to take and apply (the local clock jump is the caller's).
+    Join { subspace_id: String },
     /// Drop the session and open a fresh one (a new scenario attempt = a new
     /// subspace: new session id, fresh anchor history — the plan-review fix).
     NewSession,
@@ -72,6 +77,12 @@ pub struct SyncShared {
     /// The latest fetched registry snapshot (WI 1202), refreshed on the fetch
     /// cadence; stale-but-present across a fetch failure.
     pub registry: Option<RegistryView>,
+    /// The outcome of the most recent [`SyncCommand::Join`] (WI 1203):
+    /// `Ok(JoinInfo)` = membership moved, catch up to its time/rate;
+    /// `Err(message)` = the server's legible rejection (or "not connected").
+    /// **Single-consumer**: the caller `take()`s it — a stale success must
+    /// never re-apply (plan-review note).
+    pub join_result: Option<Result<JoinInfo, String>>,
 }
 
 /// A running sync worker: command sender + shared state.
@@ -92,6 +103,7 @@ impl SyncHandle {
             last_error: None,
             subspace_id: None,
             registry: None,
+            join_result: None,
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         let shared2 = shared.clone();
@@ -154,6 +166,43 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                         s.status = SyncStatus::Connecting(None);
                         s.subspace_id = None;
                         s.registry = None;
+                        s.join_result = None;
+                    }
+                }
+                Ok(SyncCommand::Join { subspace_id }) => {
+                    let outcome = match &live {
+                        Some(l) => match client.join(&l.session.session_token, &subspace_id) {
+                            Ok(info) => Ok(info),
+                            Err(NetError::Server {
+                                status: 401,
+                                message,
+                            }) => {
+                                // Lease loss: drop for re-handshake; the join
+                                // outcome is the disconnection itself.
+                                live = None;
+                                if let Ok(mut s) = shared.lock() {
+                                    s.status = SyncStatus::Connecting(Some(message.clone()));
+                                }
+                                Err(message)
+                            }
+                            Err(NetError::Transport(message)) => {
+                                live = None;
+                                if let Ok(mut s) = shared.lock() {
+                                    s.status = SyncStatus::Connecting(Some(message.clone()));
+                                }
+                                Err(message)
+                            }
+                            Err(NetError::Server { message, .. }) => Err(message),
+                            Err(other) => Err(other.to_string()),
+                        },
+                        None => Err("not connected".to_string()),
+                    };
+                    if let Ok(mut s) = shared.lock() {
+                        if let Ok(info) = &outcome {
+                            s.subspace_id = Some(info.subspace_id.clone());
+                            s.last_error = None;
+                        }
+                        s.join_result = Some(outcome);
                     }
                 }
                 Ok(SyncCommand::Detach) => {

@@ -290,6 +290,23 @@ impl ScenarioFlight {
             lore: self.lore.clone(),
         }
     }
+
+    /// Sync-forward clock jump (WI 1203, multiplayer M2): re-seeds `elapsed`
+    /// **and** the mission poll cursor to `target` — the resume path's
+    /// re-seed, applied forward (director resume: "the clock re-seeds from
+    /// the restored elapsed time (no burst poll)"). Mission latches are
+    /// monotone and untouched; physical state is untouched — callers gate on
+    /// rails states (a parked craft's physics doesn't move). Returns the
+    /// jumped delta, or `None` (no-op) when `target` is not ahead.
+    pub fn sync_forward(&mut self, target: f64) -> Option<f64> {
+        if target <= self.elapsed {
+            return None;
+        }
+        let delta = target - self.elapsed;
+        self.elapsed = target;
+        self.last_poll = target;
+        Some(delta)
+    }
 }
 
 /// Assembles a **Pad-placement** spawn payload into the one-craft chain.
@@ -1281,6 +1298,34 @@ mod tests {
         let flight = app.world().resource::<ScenarioFlight>();
         assert_eq!(flight.missions[0].state, MissionState::Completed);
         assert_eq!(flight.missions[1].state, MissionState::Completed);
+    }
+
+    /// WI 1203 (multiplayer M2): the sync-forward jump re-seeds elapsed and
+    /// the mission poll cursor (no burst poll — the resume precedent),
+    /// refuses backward, and leaves mission latch state untouched.
+    #[test]
+    fn sync_forward_reseeds_elapsed_without_burst_poll() {
+        let mut app = mission_app(vec![]);
+        app.world_mut().write_message(Command::SpawnScenario);
+        app.update();
+        step_sim(&mut app, 1.0);
+        let mut flight = app.world_mut().resource_mut::<ScenarioFlight>();
+        let before = flight.elapsed;
+        assert!(before > 0.5);
+        // Backward / equal: refused, nothing moves.
+        assert_eq!(flight.sync_forward(before - 0.5), None);
+        assert_eq!(flight.sync_forward(before), None);
+        assert_eq!(flight.elapsed, before);
+        // Forward: both fields re-seed; the delta is exact.
+        let delta = flight.sync_forward(5000.0).expect("forward jump");
+        assert!((delta - (5000.0 - before)).abs() < 1e-9);
+        assert_eq!(flight.elapsed, 5000.0);
+        assert_eq!(flight.last_poll, 5000.0, "poll cursor re-seeded — no burst");
+        drop(flight);
+        // The scene keeps stepping sanely from the jumped time.
+        step_sim(&mut app, 0.5);
+        let flight = app.world().resource::<ScenarioFlight>();
+        assert!(flight.elapsed > 5000.0 && flight.elapsed < 5001.5);
     }
 
     /// WI 739 Stage 1: the shipped launch scenario end to end — the craft
