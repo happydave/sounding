@@ -19,12 +19,13 @@
 //!   heartbeat); idle-past-TTL sessions are swept, releasing their locks with
 //!   the last published record standing.
 
-use sounding_sim::vessel::{MotionState, VesselRecord};
+use sounding_sim::vessel::{Fate, MotionState, VesselExport, VesselRecord};
 use std::collections::{BTreeMap, HashMap};
 
 /// The protocol version checked at handshake. Bump on any wire-visible change
 /// to the operations or their shapes (the versioned-public-contract NFR).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// v3 (WI 1221): the FTL export/import ops.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Server configuration (transport-independent parts).
 #[derive(Clone, Debug)]
@@ -149,6 +150,16 @@ pub enum StoreError {
     UnknownVessel,
     /// Transfer target is not a live session.
     UnknownTarget,
+    /// Export causality guard (WI 1221): exporter time < the record stamp.
+    ExportBehindRecord { exporter_time: f64, stamp: f64 },
+    /// Import causality guard (WI 1221): importer time < the arriving stamp.
+    ImportBehindStamp { importer_time: f64, stamp: f64 },
+    /// Import id collision (WI 1221): the vessel exists here and is not a
+    /// superseded departure.
+    ImportCollision,
+    /// Import onto this universe's departure marker with an *older* state
+    /// (WI 1221): the arrival predates the departure — a stale artifact.
+    ImportBehindDeparture { arrival: f64, departed: f64 },
 }
 
 impl StoreError {
@@ -192,6 +203,24 @@ impl StoreError {
             ),
             StoreError::UnknownVessel => "no such vessel".into(),
             StoreError::UnknownTarget => "transfer target is not a live session".into(),
+            StoreError::ExportBehindRecord {
+                exporter_time,
+                stamp,
+            } => format!(
+                "export rejected by the causality guard: exporter time {exporter_time} is behind the record stamp {stamp} — sync forward first"
+            ),
+            StoreError::ImportBehindStamp {
+                importer_time,
+                stamp,
+            } => format!(
+                "import rejected by the causality guard: importer time {importer_time} is behind the arriving record's stamp {stamp} — sync forward first"
+            ),
+            StoreError::ImportCollision => {
+                "import rejected: this vessel id already exists in this universe".into()
+            }
+            StoreError::ImportBehindDeparture { arrival, departed } => format!(
+                "import rejected: the arriving state (stamp {arrival}) predates this universe's departure marker ({departed}) — a stale artifact"
+            ),
         }
     }
 }
@@ -732,6 +761,127 @@ impl UniverseStore {
         let stored = self.records.get_mut(vessel_id).expect("just mutated");
         stored.seq = self.cursor;
         Ok(())
+    }
+
+    /// FTL export (WI 1221): the holding session serializes its vessel out of
+    /// this universe. Returns the portable artifact; the stored row becomes a
+    /// **departure marker** — the same record tombstoned `Departed`, stamped
+    /// at the exporter's derived time, authority/subspace cleared,
+    /// re-sequenced into the diff stream. Behind-observers keep materializing
+    /// the craft until their clocks pass the departure (R2 causality).
+    pub fn export(
+        &mut self,
+        now: f64,
+        token: &str,
+        vessel_id: &str,
+    ) -> Result<VesselExport, StoreError> {
+        let session_id = self.auth(now, token)?;
+        let exporter_time = self.session_time(token, now).ok_or(StoreError::NoAnchor)?;
+        let content = self.content.clone().unwrap_or_default();
+        let stored = self
+            .records
+            .get_mut(vessel_id)
+            .ok_or(StoreError::UnknownVessel)?;
+        if stored.record.is_tombstone() {
+            return Err(StoreError::Tombstoned);
+        }
+        if stored.record.authority.as_deref() != Some(session_id.as_str()) {
+            return Err(StoreError::NotAuthority);
+        }
+        if exporter_time < stored.record.stamp {
+            return Err(StoreError::ExportBehindRecord {
+                exporter_time,
+                stamp: stored.record.stamp,
+            });
+        }
+        let mut record = stored.record.clone();
+        record.authority = None;
+        record.subspace = None;
+        record.live = false;
+        let artifact = VesselExport {
+            protocol_version: PROTOCOL_VERSION,
+            content_identity: content,
+            departed_at: exporter_time,
+            record,
+        };
+        stored.record.authority = None;
+        stored.record.subspace = None;
+        stored.record.live = false;
+        stored.record.fate = Some(Fate::Departed);
+        stored.record.stamp = exporter_time;
+        self.cursor += 1;
+        let stored = self.records.get_mut(vessel_id).expect("just mutated");
+        stored.seq = self.cursor;
+        Ok(artifact)
+    }
+
+    /// FTL import (WI 1221): registers a traveling vessel into this universe,
+    /// id-stable, held by the importing session. Validation: protocol version
+    /// and content identity equal (the handshake discipline applied to the
+    /// artifact), R4 finiteness, importer time ≥ the arriving stamp (no one
+    /// edits a vessel's past), and the id rules — unknown id lands fresh; this
+    /// universe's own `Departed` marker is superseded iff the arrival is
+    /// at-or-after it (the round-trip case); anything else is a collision.
+    pub fn import(
+        &mut self,
+        now: f64,
+        token: &str,
+        artifact: VesselExport,
+    ) -> Result<u64, StoreError> {
+        let session_id = self.auth(now, token)?;
+        let importer_time = self.session_time(token, now).ok_or(StoreError::NoAnchor)?;
+        if artifact.protocol_version != PROTOCOL_VERSION {
+            return Err(StoreError::ProtocolMismatch(
+                artifact.protocol_version,
+                PROTOCOL_VERSION,
+            ));
+        }
+        let content = self.content.clone().unwrap_or_default();
+        if artifact.content_identity != content {
+            return Err(StoreError::ContentMismatch(
+                artifact.content_identity,
+                content,
+            ));
+        }
+        let mut record = artifact.record;
+        if record.is_tombstone() {
+            // A dead vessel does not travel.
+            return Err(StoreError::Tombstoned);
+        }
+        Self::check_finite(&record)?;
+        if !record.stamp.is_finite() || !artifact.departed_at.is_finite() {
+            return Err(StoreError::NonFinite);
+        }
+        if importer_time < record.stamp {
+            return Err(StoreError::ImportBehindStamp {
+                importer_time,
+                stamp: record.stamp,
+            });
+        }
+        if let Some(stored) = self.records.get(&record.vessel_id) {
+            match stored.record.fate {
+                Some(Fate::Departed) if record.stamp >= stored.record.stamp => {}
+                Some(Fate::Departed) => {
+                    return Err(StoreError::ImportBehindDeparture {
+                        arrival: record.stamp,
+                        departed: stored.record.stamp,
+                    });
+                }
+                _ => return Err(StoreError::ImportCollision),
+            }
+        }
+        let subspace = self
+            .sessions
+            .get(token)
+            .map(|s| s.subspace.clone())
+            .expect("just authed");
+        record.authority = Some(session_id);
+        record.subspace = Some(subspace);
+        self.cursor += 1;
+        let seq = self.cursor;
+        self.records
+            .insert(record.vessel_id.clone(), StoredRecord { record, seq });
+        Ok(self.cursor)
     }
 
     /// Introspection counts for the status endpoint.
@@ -1294,6 +1444,140 @@ mod tests {
         let (delta, _) = store.fetch_since(4.0, &b_token, cursor).unwrap();
         assert_eq!(delta.len(), 1, "transfer re-sequenced");
         assert_eq!(delta[0].authority.as_deref(), Some(a_id.as_str()));
+    }
+
+    /// WI 1221: the FTL story at the store level — export mints the artifact
+    /// and leaves a causally-correct departure marker; import registers
+    /// id-stable under the handshake discipline and the causality guard; a
+    /// round trip supersedes the origin's marker; a stale artifact does not.
+    #[test]
+    fn export_and_import_walk_the_ftl_story() {
+        // -- Universe A ------------------------------------------------------
+        let mut a = UniverseStore::new(config());
+        let (_alice_id, alice) = open_session(&mut a, 0.0, "alice");
+        let (_bob_id, bob) = open_session(&mut a, 0.0, "bob");
+        a.report_anchor(0.0, &alice, 2000.0, 1.0).unwrap();
+        let record = sample_record(1000.0);
+        let vessel_id = record.vessel_id.clone();
+        a.publish(0.0, &alice, record).unwrap();
+        let (_, caught_up) = a.fetch_since(0.0, &bob, 0).unwrap();
+
+        // Export guards: unknown vessel, non-holder, no anchor.
+        assert_eq!(
+            a.export(1.0, &alice, "nope").unwrap_err(),
+            StoreError::UnknownVessel
+        );
+        assert_eq!(
+            a.export(1.0, &bob, &vessel_id).unwrap_err(),
+            StoreError::NoAnchor,
+            "bob never anchored"
+        );
+        a.report_anchor(1.0, &bob, 2000.0, 1.0).unwrap();
+        assert_eq!(
+            a.export(1.0, &bob, &vessel_id).unwrap_err(),
+            StoreError::NotAuthority
+        );
+
+        // The export: artifact carries the traveling state; the row becomes a
+        // re-sequenced departure marker.
+        let artifact = a.export(2.0, &alice, &vessel_id).expect("export");
+        assert_eq!(artifact.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(artifact.content_identity, "content-a");
+        assert!(artifact.departed_at >= 2000.0);
+        assert_eq!(artifact.record.vessel_id, vessel_id);
+        assert_eq!(artifact.record.stamp, 1000.0, "the record's own stamp");
+        assert_eq!(artifact.record.authority, None);
+        assert_eq!(artifact.record.subspace, None);
+        assert!(!artifact.record.is_tombstone());
+        let (delta, _) = a.fetch_since(2.0, &bob, caught_up).unwrap();
+        assert_eq!(delta.len(), 1, "departure re-sequenced");
+        assert_eq!(delta[0].fate, Some(Fate::Departed));
+        assert_eq!(delta[0].stamp, artifact.departed_at);
+        assert_eq!(delta[0].authority, None);
+        // Departed is terminal here: no writes, no claims, no re-export.
+        assert_eq!(
+            a.claim(3.0, &bob, &vessel_id).unwrap_err(),
+            StoreError::Tombstoned
+        );
+        assert_eq!(
+            a.export(3.0, &alice, &vessel_id).unwrap_err(),
+            StoreError::Tombstoned
+        );
+
+        // -- Universe B ------------------------------------------------------
+        let mut b = UniverseStore::new(config());
+        let (carol_id, carol) = open_session(&mut b, 0.0, "carol");
+        assert_eq!(
+            b.import(1.0, &carol, artifact.clone()).unwrap_err(),
+            StoreError::NoAnchor
+        );
+        b.report_anchor(1.0, &carol, 500.0, 1.0).unwrap();
+        assert!(matches!(
+            b.import(1.0, &carol, artifact.clone()).unwrap_err(),
+            StoreError::ImportBehindStamp { .. }
+        ));
+        // Artifact validation: version and content are the handshake
+        // discipline applied at the door; a dead vessel does not travel.
+        b.report_anchor(2.0, &carol, 2500.0, 1.0).unwrap();
+        let mut wrong_version = artifact.clone();
+        wrong_version.protocol_version = PROTOCOL_VERSION - 1;
+        assert!(matches!(
+            b.import(2.0, &carol, wrong_version).unwrap_err(),
+            StoreError::ProtocolMismatch(..)
+        ));
+        let mut wrong_content = artifact.clone();
+        wrong_content.content_identity = "content-z".into();
+        assert!(matches!(
+            b.import(2.0, &carol, wrong_content).unwrap_err(),
+            StoreError::ContentMismatch(..)
+        ));
+        let mut dead = artifact.clone();
+        dead.record.fate = Some(Fate::Destroyed);
+        assert_eq!(
+            b.import(2.0, &carol, dead).unwrap_err(),
+            StoreError::Tombstoned
+        );
+
+        // The arrival: id-stable, held by the importer, in her subspace.
+        b.import(3.0, &carol, artifact.clone()).expect("import");
+        let (records, _) = b.fetch_since(3.0, &carol, 0).unwrap();
+        let arrived = records.iter().find(|r| r.vessel_id == vessel_id).unwrap();
+        assert_eq!(arrived.authority.as_deref(), Some(carol_id.as_str()));
+        assert!(arrived.subspace.is_some());
+        assert_eq!(arrived.stamp, 1000.0);
+        assert_eq!(
+            arrived.structure, artifact.record.structure,
+            "the craft subgraph travels intact"
+        );
+        // A second import of the same id is a collision (the row is live).
+        assert_eq!(
+            b.import(4.0, &carol, artifact.clone()).unwrap_err(),
+            StoreError::ImportCollision
+        );
+
+        // -- The round trip --------------------------------------------------
+        // Carol flies on (a later record in B), then departs back to A.
+        let mut update = sample_record(2600.0);
+        update.vessel_id = vessel_id.clone();
+        b.report_anchor(5.0, &carol, 2700.0, 1.0).unwrap();
+        b.publish(5.0, &carol, update).unwrap();
+        let returning = b.export(6.0, &carol, &vessel_id).expect("export back");
+        assert_eq!(returning.record.stamp, 2600.0);
+        // A stale artifact (the original, stamp 1000) cannot re-enter A over
+        // its departure marker (stamped ≥ 2000).
+        let (_dave_id, dave) = open_session(&mut a, 4.0, "dave");
+        a.report_anchor(4.0, &dave, 3000.0, 1.0).unwrap();
+        assert!(matches!(
+            a.import(4.0, &dave, artifact).unwrap_err(),
+            StoreError::ImportBehindDeparture { .. }
+        ));
+        // The genuine return supersedes the marker: the vessel is back, alive,
+        // held by its importer.
+        a.import(5.0, &dave, returning).expect("return import");
+        let (records, _) = a.fetch_since(5.0, &dave, 0).unwrap();
+        let returned = records.iter().find(|r| r.vessel_id == vessel_id).unwrap();
+        assert!(!returned.is_tombstone(), "the departure marker superseded");
+        assert_eq!(returned.stamp, 2600.0);
     }
 
     #[test]

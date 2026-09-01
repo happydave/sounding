@@ -2,7 +2,7 @@
 //! the store — testable without a socket (the app bus's router pattern). The
 //! transport layer owns only sockets, header extraction, and the clock.
 //!
-//! # Wire contract (protocol version 2 — WI 856 base + WI 1201 subspaces)
+//! # Wire contract (protocol v3 — 856 base, 1201 subspaces, 1221 FTL)
 //!
 //! Auth: every route except `POST /handshake` requires the session token in the
 //! `x-session-token` header. All bodies are JSON. Errors are
@@ -41,6 +41,18 @@
 //!   no anchor. A successful lock op **re-sequences** the vessel's record into
 //!   the diff stream (same stamp, new authority), so every client's next
 //!   `GET /records?since=` carries the holder change (WI 1220).
+//! - `POST /export` `{vessel_id}` → the `VesselExport` artifact JSON
+//!   (WI 1221): the holding session serializes its vessel out of this
+//!   universe; the stored row becomes a `Departed` tombstone stamped at the
+//!   exporter's derived time (re-sequenced). Rejections: 404 unknown vessel,
+//!   403 not the authority, 409 tombstoned / no anchor / exporter behind the
+//!   record stamp.
+//! - `POST /import` (body: a `VesselExport` artifact) → `{cursor}` (WI 1221):
+//!   registers the traveling vessel id-stable, held by the importer, in the
+//!   importer's subspace. Rejections: 400 protocol-version mismatch (names
+//!   both), 409 content mismatch / collision / importer behind the arriving
+//!   stamp / arrival behind this universe's departure marker / a tombstoned
+//!   artifact, 422 non-finite.
 //! - `GET /status` → `{protocol_version, sessions, subspaces, vessels, cursor,
 //!   content_identity}` (authenticated — it enumerates the universe).
 
@@ -115,6 +127,11 @@ struct LockReq {
     to_session: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ExportReq {
+    vessel_id: String,
+}
+
 fn error_body(msg: &str) -> String {
     serde_json::json!({ "error": msg }).to_string()
 }
@@ -134,6 +151,10 @@ fn status_for(err: &StoreError) -> u16 {
         | StoreError::ClaimBehindRecord { .. }
         | StoreError::DetachFirst { .. }
         | StoreError::JoinBehindTarget { .. }
+        | StoreError::ExportBehindRecord { .. }
+        | StoreError::ImportBehindStamp { .. }
+        | StoreError::ImportCollision
+        | StoreError::ImportBehindDeparture { .. }
         | StoreError::NoAnchor => 409,
         StoreError::NonFinite => 422,
     }
@@ -344,6 +365,31 @@ pub fn handle_request(
                     };
                     match result {
                         Ok(()) => (200, "{}".to_string()),
+                        Err(e) => reject(e),
+                    }
+                }
+                ("POST", "/export") => {
+                    let req: ExportReq = match serde_json::from_str(body) {
+                        Ok(r) => r,
+                        Err(e) => return (400, error_body(&format!("malformed export: {e}"))),
+                    };
+                    match store.export(now, token, &req.vessel_id) {
+                        Ok(artifact) => {
+                            (200, serde_json::to_string(&artifact).expect("serializable"))
+                        }
+                        Err(e) => reject(e),
+                    }
+                }
+                ("POST", "/import") => {
+                    let artifact: sounding_sim::vessel::VesselExport =
+                        match serde_json::from_str(body) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                return (400, error_body(&format!("malformed artifact: {e}")))
+                            }
+                        };
+                    match store.import(now, token, artifact) {
+                        Ok(cursor) => (200, serde_json::json!({ "cursor": cursor }).to_string()),
                         Err(e) => reject(e),
                     }
                 }

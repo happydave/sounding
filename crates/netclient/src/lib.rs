@@ -3,7 +3,7 @@
 //! publish/fetch, and the ghost store — shared by the windowed app's adapter
 //! plugin and the WI 858 headless resident participant.
 //!
-//! Wire contract: `sounding_server`'s `router.rs` module docs (protocol v2).
+//! Wire contract: `sounding_server`'s `router.rs` module docs (protocol v3).
 //! Design: `tickets/docs/projects/sounding/multiplayer/design.md`.
 //!
 //! Three layers, deliberately separable:
@@ -27,10 +27,11 @@ pub use ghost::{GhostStore, PeerView};
 pub use sync::{SyncCommand, SyncHandle, SyncStatus};
 
 use serde::Deserialize;
-use sounding_sim::vessel::{MotionState, VesselRecord};
+use sounding_sim::vessel::{MotionState, VesselExport, VesselRecord};
 
 /// The protocol version this client speaks (must match the server's).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// v3 (WI 1221): the FTL export/import ops.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Connection + identity configuration for one session.
 #[derive(Clone, Debug)]
@@ -353,6 +354,27 @@ impl NetClient {
         let body = serde_json::json!({ "op": "join", "subspace_id": subspace_id }).to_string();
         let text = self.call("POST", "/subspace", Some(token), Some(body))?;
         serde_json::from_str(&text).map_err(|e| NetError::Transport(e.to_string()))
+    }
+
+    /// `POST /export` (WI 1221) — serializes a held vessel out of the
+    /// universe; returns the portable artifact (write it to a file, carry it
+    /// to another server's `import`). The origin store keeps a `Departed`
+    /// tombstone.
+    pub fn export(&self, token: &str, vessel_id: &str) -> Result<VesselExport, NetError> {
+        let body = serde_json::json!({ "vessel_id": vessel_id }).to_string();
+        let text = self.call("POST", "/export", Some(token), Some(body))?;
+        serde_json::from_str(&text).map_err(|e| NetError::Transport(e.to_string()))
+    }
+
+    /// `POST /import` (WI 1221) — registers a traveling vessel artifact into
+    /// this universe, id-stable, held by this session. Returns the cursor.
+    pub fn import(&self, token: &str, artifact: &VesselExport) -> Result<u64, NetError> {
+        let body =
+            serde_json::to_string(artifact).map_err(|e| NetError::Transport(e.to_string()))?;
+        let text = self.call("POST", "/import", Some(token), Some(body))?;
+        let resp: PublishResp =
+            serde_json::from_str(&text).map_err(|e| NetError::Transport(e.to_string()))?;
+        Ok(resp.cursor)
     }
 
     /// `GET /registry` — the subspace-shaped registry (protocol v2).
