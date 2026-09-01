@@ -278,9 +278,14 @@ impl UniverseStore {
     }
 
     fn release_all_locks(&mut self, session_id: &str) {
+        // Each release re-sequences its record into the diff stream (the
+        // WI 1220 rule — an in-place authority change is invisible to
+        // caught-up clients), same as an explicit release op.
         for stored in self.records.values_mut() {
             if stored.record.authority.as_deref() == Some(session_id) {
                 stored.record.authority = None;
+                self.cursor += 1;
+                stored.seq = self.cursor;
             }
         }
     }
@@ -636,7 +641,10 @@ impl UniverseStore {
             .collect()
     }
 
-    /// Releases a held vessel (holder only). The last record stands.
+    /// Releases a held vessel (holder only). The last record stands, and the
+    /// authority change is **re-sequenced** into the diff stream so every
+    /// client's next fetch carries the new (un)holder (WI 1220 — the live
+    /// probe found in-place lock mutations invisible to the cursor).
     pub fn release(&mut self, now: f64, token: &str, vessel_id: &str) -> Result<(), StoreError> {
         let session_id = self.auth(now, token)?;
         let stored = self
@@ -647,6 +655,9 @@ impl UniverseStore {
             return Err(StoreError::NotAuthority);
         }
         stored.record.authority = None;
+        self.cursor += 1;
+        let stored = self.records.get_mut(vessel_id).expect("just mutated");
+        stored.seq = self.cursor;
         Ok(())
     }
 
@@ -673,6 +684,9 @@ impl UniverseStore {
             });
         }
         stored.record.authority = Some(session_id);
+        self.cursor += 1;
+        let stored = self.records.get_mut(vessel_id).expect("just mutated");
+        stored.seq = self.cursor;
         Ok(())
     }
 
@@ -714,6 +728,9 @@ impl UniverseStore {
             });
         }
         stored.record.authority = Some(to_session.to_string());
+        self.cursor += 1;
+        let stored = self.records.get_mut(vessel_id).expect("just mutated");
+        stored.seq = self.cursor;
         Ok(())
     }
 
@@ -1032,10 +1049,20 @@ mod tests {
         store.heartbeat(40.0, &a_token).expect("alice alive at 40");
         store.heartbeat(50.0, &b_token).expect("bob");
         store.heartbeat(75.0, &b_token).expect("bob");
+        // Bob catches up fully before the expiry (the WI 1220 re-sequencing
+        // assertion below needs a drained cursor).
+        let (_, caught_up) = store.fetch_since(75.0, &b_token, 0).expect("drain");
         // The sweep at t=80 (router entry in real traffic) expires the now-idle
         // Alice (last seen 40, TTL 30): her lock releases, the record stands.
         store.sweep(80.0);
         store.heartbeat(80.0, &b_token).expect("bob alive");
+        // WI 1220: the expiry's release re-sequences the record — a caught-up
+        // client's next diff carries the now-unheld record.
+        let (delta, _) = store
+            .fetch_since(80.0, &b_token, caught_up)
+            .expect("post-expiry diff");
+        assert_eq!(delta.len(), 1, "expiry release re-sequenced");
+        assert_eq!(delta[0].authority, None);
         let (records, _) = store.fetch_since(80.0, &b_token, 0).expect("fetch");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].vessel_id, vessel_id);
@@ -1226,6 +1253,47 @@ mod tests {
             .expect("transfer to synced target");
         let (records, _) = store.fetch_since(6.0, &b_token, 0).unwrap();
         assert_eq!(records[0].authority.as_deref(), Some(b_id.as_str()));
+    }
+
+    /// WI 1220 (live-probe finding): a lock op is a record change — it must
+    /// re-sequence the record into the diff stream, or every already-caught-up
+    /// client keeps the stale holder forever.
+    #[test]
+    fn lock_ops_resequence_into_the_diff_stream() {
+        let mut store = UniverseStore::new(config());
+        let (a_id, a_token) = open_session(&mut store, 0.0, "alice");
+        let (b_id, b_token) = open_session(&mut store, 0.0, "bob");
+        store.report_anchor(0.0, &a_token, 2000.0, 1.0).unwrap();
+        store.report_anchor(0.0, &b_token, 2000.0, 1.0).unwrap();
+
+        let record = sample_record(1000.0);
+        let vessel_id = record.vessel_id.clone();
+        store.publish(0.0, &a_token, record).unwrap();
+
+        // Bob catches up fully; the cursor is drained.
+        let (_, cursor) = store.fetch_since(1.0, &b_token, 0).unwrap();
+        let (empty, cursor) = store.fetch_since(1.0, &b_token, cursor).unwrap();
+        assert!(empty.is_empty(), "caught up");
+
+        // Release: the next diff carries the unheld record (same stamp).
+        store.release(2.0, &a_token, &vessel_id).unwrap();
+        let (delta, cursor) = store.fetch_since(2.0, &b_token, cursor).unwrap();
+        assert_eq!(delta.len(), 1, "release re-sequenced");
+        assert_eq!(delta[0].vessel_id, vessel_id);
+        assert_eq!(delta[0].authority, None);
+        assert_eq!(delta[0].stamp, 1000.0, "the last record stands");
+
+        // Claim: the next diff carries the new holder.
+        store.claim(3.0, &b_token, &vessel_id).unwrap();
+        let (delta, cursor) = store.fetch_since(3.0, &b_token, cursor).unwrap();
+        assert_eq!(delta.len(), 1, "claim re-sequenced");
+        assert_eq!(delta[0].authority.as_deref(), Some(b_id.as_str()));
+
+        // Transfer: likewise.
+        store.transfer(4.0, &b_token, &vessel_id, &a_id).unwrap();
+        let (delta, _) = store.fetch_since(4.0, &b_token, cursor).unwrap();
+        assert_eq!(delta.len(), 1, "transfer re-sequenced");
+        assert_eq!(delta[0].authority.as_deref(), Some(a_id.as_str()));
     }
 
     #[test]

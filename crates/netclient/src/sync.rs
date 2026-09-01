@@ -38,6 +38,18 @@ pub enum SyncCommand {
     /// server's legible rejection — lands in [`SyncShared::join_result`] for
     /// the caller to take and apply (the local clock jump is the caller's).
     Join { subspace_id: String },
+    /// Claim an unheld vessel's authority (WI 1220): the wire call runs here;
+    /// the outcome — granted, or the server's legible rejection (e.g. the
+    /// sync-forward-to-claim guard) — lands in [`SyncShared::lock_result`].
+    Claim { vessel_id: String },
+    /// Release a held vessel's authority (WI 1220); outcome as for `Claim`.
+    Release { vessel_id: String },
+    /// Atomically transfer a held vessel to a named live session (WI 1220);
+    /// outcome as for `Claim`.
+    Transfer {
+        vessel_id: String,
+        to_session: String,
+    },
     /// Drop the session and open a fresh one (a new scenario attempt = a new
     /// subspace: new session id, fresh anchor history — the plan-review fix).
     NewSession,
@@ -83,6 +95,11 @@ pub struct SyncShared {
     /// **Single-consumer**: the caller `take()`s it — a stale success must
     /// never re-apply (plan-review note).
     pub join_result: Option<Result<JoinInfo, String>>,
+    /// The outcome of the most recent lock op (WI 1220 — claim/release/
+    /// transfer): `Ok` = a short completion line ("claimed <vessel>"),
+    /// `Err` = the server's legible rejection (or "not connected").
+    /// **Single-consumer**: the caller `take()`s it, like [`Self::join_result`].
+    pub lock_result: Option<Result<String, String>>,
 }
 
 /// A running sync worker: command sender + shared state.
@@ -104,6 +121,7 @@ impl SyncHandle {
             subspace_id: None,
             registry: None,
             join_result: None,
+            lock_result: None,
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         let shared2 = shared.clone();
@@ -167,6 +185,37 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                         s.subspace_id = None;
                         s.registry = None;
                         s.join_result = None;
+                        s.lock_result = None;
+                    }
+                }
+                Ok(SyncCommand::Claim { vessel_id }) => {
+                    let outcome = run_lock_op(&client, &mut live, &shared, |c, token| {
+                        c.claim(token, &vessel_id)
+                            .map(|()| format!("claimed {vessel_id}"))
+                    });
+                    if let Ok(mut s) = shared.lock() {
+                        s.lock_result = Some(outcome);
+                    }
+                }
+                Ok(SyncCommand::Release { vessel_id }) => {
+                    let outcome = run_lock_op(&client, &mut live, &shared, |c, token| {
+                        c.release(token, &vessel_id)
+                            .map(|()| format!("released {vessel_id}"))
+                    });
+                    if let Ok(mut s) = shared.lock() {
+                        s.lock_result = Some(outcome);
+                    }
+                }
+                Ok(SyncCommand::Transfer {
+                    vessel_id,
+                    to_session,
+                }) => {
+                    let outcome = run_lock_op(&client, &mut live, &shared, |c, token| {
+                        c.transfer(token, &vessel_id, &to_session)
+                            .map(|()| format!("transferred {vessel_id} to {to_session}"))
+                    });
+                    if let Ok(mut s) = shared.lock() {
+                        s.lock_result = Some(outcome);
                     }
                 }
                 Ok(SyncCommand::Join { subspace_id }) => {
@@ -355,6 +404,43 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
         }
 
         std::thread::sleep(tick);
+    }
+}
+
+/// Runs one lock op (WI 1220) with the Join command's failure discipline:
+/// a 401 or transport failure drops the session for re-handshake (the outcome
+/// is the disconnection itself); any other server rejection is returned as the
+/// legible message with the session left live.
+fn run_lock_op(
+    client: &NetClient,
+    live: &mut Option<Live>,
+    shared: &Arc<Mutex<SyncShared>>,
+    op: impl FnOnce(&NetClient, &str) -> Result<String, NetError>,
+) -> Result<String, String> {
+    match live {
+        Some(l) => match op(client, &l.session.session_token) {
+            Ok(done) => Ok(done),
+            Err(NetError::Server {
+                status: 401,
+                message,
+            }) => {
+                *live = None;
+                if let Ok(mut s) = shared.lock() {
+                    s.status = SyncStatus::Connecting(Some(message.clone()));
+                }
+                Err(message)
+            }
+            Err(NetError::Transport(message)) => {
+                *live = None;
+                if let Ok(mut s) = shared.lock() {
+                    s.status = SyncStatus::Connecting(Some(message.clone()));
+                }
+                Err(message)
+            }
+            Err(NetError::Server { message, .. }) => Err(message),
+            Err(other) => Err(other.to_string()),
+        },
+        None => Err("not connected".to_string()),
     }
 }
 

@@ -313,6 +313,28 @@ impl NetClient {
             .map(|_| ())
     }
 
+    /// `POST /locks` release (WI 1220) — gives up a held vessel's authority;
+    /// the last record stands unheld (stale-but-claimable).
+    pub fn release(&self, token: &str, vessel_id: &str) -> Result<(), NetError> {
+        let body = serde_json::json!({ "op": "release", "vessel_id": vessel_id }).to_string();
+        self.call("POST", "/locks", Some(token), Some(body))
+            .map(|_| ())
+    }
+
+    /// `POST /locks` transfer (WI 1220) — atomically hands a held vessel to a
+    /// named live session (the server applies the claim causality guard to the
+    /// target's derived time).
+    pub fn transfer(&self, token: &str, vessel_id: &str, to_session: &str) -> Result<(), NetError> {
+        let body = serde_json::json!({
+            "op": "transfer",
+            "vessel_id": vessel_id,
+            "to_session": to_session,
+        })
+        .to_string();
+        self.call("POST", "/locks", Some(token), Some(body))
+            .map(|_| ())
+    }
+
     /// `POST /subspace` detach (WI 1201) — leave into a fresh **unanchored**
     /// subspace (the caller's next `anchor` declares the new time-stream).
     /// Returns the new subspace id.

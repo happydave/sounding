@@ -38,7 +38,9 @@
 //! - `POST /locks` `{op: "claim"|"release"|"transfer", vessel_id, to_session?}`
 //!   → `{}`. Rejections: 404 unknown vessel/target, 403 not the authority,
 //!   409 already held / tombstoned / behind the record stamp (sync forward) /
-//!   no anchor.
+//!   no anchor. A successful lock op **re-sequences** the vessel's record into
+//!   the diff stream (same stamp, new authority), so every client's next
+//!   `GET /records?since=` carries the holder change (WI 1220).
 //! - `GET /status` → `{protocol_version, sessions, subspaces, vessels, cursor,
 //!   content_identity}` (authenticated — it enumerates the universe).
 

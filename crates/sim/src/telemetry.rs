@@ -97,6 +97,9 @@ pub struct PeerTelemetry {
     pub stamp: f64,
     /// Local seconds since the shown record's stamp (staleness).
     pub stale: f64,
+    /// Holding session id (write authority), if held (WI 1220 — additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
 }
 
 /// One live subspace on the bus (WI 1202): the client-side registry view, so
@@ -897,6 +900,7 @@ mod tests {
             live: true,
             stamp: 120.0,
             stale: 4.5,
+            authority: Some("sess-1".into()),
         }]);
         let json = serde_json::to_string(&snap).unwrap();
         let back: Telemetry = serde_json::from_str(&json).unwrap();
