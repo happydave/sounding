@@ -2,7 +2,7 @@
 //! the store — testable without a socket (the app bus's router pattern). The
 //! transport layer owns only sockets, header extraction, and the clock.
 //!
-//! # Wire contract (protocol version 1 — WI 856; the reference for WI 857/858)
+//! # Wire contract (protocol version 2 — WI 856 base + WI 1201 subspaces)
 //!
 //! Auth: every route except `POST /handshake` requires the session token in the
 //! `x-session-token` header. All bodies are JSON. Errors are
@@ -16,8 +16,18 @@
 //!   paused). 409 on backward sync (reported time behind previously reported).
 //! - `POST /heartbeat` `{}` — explicit lease renewal (any authenticated request
 //!   also renews).
-//! - `GET /registry` → `{sessions: [{id, player, universe_time?, rate?}]}` with
-//!   `universe_time` derived from the anchor at the server's "now".
+//! - `GET /registry` → `{subspaces: [{id, universe_time?, rate?, members:
+//!   [{session_id, player}]}], sessions: [{id, player, subspace_id,
+//!   universe_time?, rate?}]}` — times derived from the anchors at the
+//!   server's "now" (WI 1201: subspaces are first-class; a session's time is
+//!   its subspace's).
+//! - `POST /subspace` `{op: "detach"}` → `{subspace_id}` — leave into a fresh
+//!   **unanchored** subspace; the client's next anchor declares its clock
+//!   (revised in WI 1202 — a derived-time carry made warp anchors bounce). `{op:
+//!   "join", subspace_id}` → `{subspace_id, universe_time, rate}` (the time
+//!   the client must catch up to). Rejections: 404 unknown subspace, 409
+//!   behind-target (sync-forward only) / no anchor. Self-join is an
+//!   idempotent 200.
 //! - `POST /records` (body: a persist-line `VesselRecord`) → `{cursor}`.
 //!   Rejections: 413 over the size cap, 400 parse, 422 non-finite (defense in
 //!   depth — JSON's grammar cannot carry a non-finite float, so over this
@@ -29,7 +39,7 @@
 //!   → `{}`. Rejections: 404 unknown vessel/target, 403 not the authority,
 //!   409 already held / tombstoned / behind the record stamp (sync forward) /
 //!   no anchor.
-//! - `GET /status` → `{protocol_version, sessions, vessels, cursor,
+//! - `GET /status` → `{protocol_version, sessions, subspaces, vessels, cursor,
 //!   content_identity}` (authenticated — it enumerates the universe).
 
 use crate::store::{StoreError, UniverseStore, PROTOCOL_VERSION};
@@ -65,10 +75,34 @@ struct AnchorReq {
 struct RegistrySession<'a> {
     id: &'a str,
     player: &'a str,
+    subspace_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     universe_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rate: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct RegistryMember<'a> {
+    session_id: &'a str,
+    player: &'a str,
+}
+
+#[derive(Serialize)]
+struct RegistrySubspace<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    universe_time: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate: Option<f64>,
+    members: Vec<RegistryMember<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SubspaceReq {
+    op: String,
+    #[serde(default)]
+    subspace_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -89,12 +123,15 @@ fn status_for(err: &StoreError) -> u16 {
         StoreError::BadInvite | StoreError::Unauthorized => 401,
         StoreError::NotAuthority => 403,
         StoreError::UnknownVessel | StoreError::UnknownTarget => 404,
+        StoreError::UnknownSubspace => 404,
         StoreError::ContentMismatch(..)
         | StoreError::BackwardSync { .. }
         | StoreError::StaleStamp { .. }
         | StoreError::Tombstoned
         | StoreError::AlreadyHeld
         | StoreError::ClaimBehindRecord { .. }
+        | StoreError::DetachFirst { .. }
+        | StoreError::JoinBehindTarget { .. }
         | StoreError::NoAnchor => 409,
         StoreError::NonFinite => 422,
     }
@@ -180,19 +217,82 @@ pub fn handle_request(
                 ("GET", "/registry") => match store.auth(now, token) {
                     Ok(_) => {
                         let sessions = store.registry(now);
-                        let rows: Vec<RegistrySession> = sessions
+                        let subspaces = store.subspaces(now);
+                        let session_rows: Vec<RegistrySession> = sessions
                             .iter()
                             .map(|(s, t)| RegistrySession {
                                 id: &s.id,
                                 player: &s.player,
+                                subspace_id: &s.subspace,
                                 universe_time: *t,
-                                rate: s.anchor.map(|a| a.rate),
+                                rate: subspaces
+                                    .iter()
+                                    .find(|(sub, _)| sub.id == s.subspace)
+                                    .and_then(|(sub, _)| sub.anchor.map(|a| a.rate)),
                             })
                             .collect();
-                        (200, serde_json::json!({ "sessions": rows }).to_string())
+                        let subspace_rows: Vec<RegistrySubspace> = subspaces
+                            .iter()
+                            .map(|(sub, t)| RegistrySubspace {
+                                id: &sub.id,
+                                universe_time: *t,
+                                rate: sub.anchor.map(|a| a.rate),
+                                members: sub
+                                    .members
+                                    .iter()
+                                    .map(|m| RegistryMember {
+                                        session_id: m,
+                                        player: sessions
+                                            .iter()
+                                            .find(|(s, _)| &s.id == m)
+                                            .map(|(s, _)| s.player.as_str())
+                                            .unwrap_or(""),
+                                    })
+                                    .collect(),
+                            })
+                            .collect();
+                        (
+                            200,
+                            serde_json::json!({
+                                "subspaces": subspace_rows,
+                                "sessions": session_rows,
+                            })
+                            .to_string(),
+                        )
                     }
                     Err(e) => reject(e),
                 },
+                ("POST", "/subspace") => {
+                    let req: SubspaceReq = match serde_json::from_str(body) {
+                        Ok(r) => r,
+                        Err(e) => return (400, error_body(&format!("malformed subspace op: {e}"))),
+                    };
+                    match req.op.as_str() {
+                        "detach" => match store.detach(now, token) {
+                            Ok(id) => (200, serde_json::json!({ "subspace_id": id }).to_string()),
+                            Err(e) => reject(e),
+                        },
+                        "join" => match req.subspace_id.as_deref() {
+                            Some(target) => match store.join(now, token, target) {
+                                Ok((id, universe_time, rate)) => (
+                                    200,
+                                    serde_json::json!({
+                                        "subspace_id": id,
+                                        "universe_time": universe_time,
+                                        "rate": rate,
+                                    })
+                                    .to_string(),
+                                ),
+                                Err(e) => reject(e),
+                            },
+                            None => (400, error_body("join requires subspace_id")),
+                        },
+                        other => (
+                            400,
+                            error_body(&format!("unknown subspace op \"{other}\" (detach|join)")),
+                        ),
+                    }
+                }
                 ("POST", "/records") => {
                     let record: VesselRecord = match serde_json::from_str(body) {
                         Ok(r) => r,
@@ -253,6 +353,7 @@ pub fn handle_request(
                             serde_json::json!({
                                 "protocol_version": PROTOCOL_VERSION,
                                 "sessions": sessions,
+                                "subspaces": store.subspace_count(),
                                 "vessels": vessels,
                                 "cursor": cursor,
                                 "content_identity": store.content_identity(),

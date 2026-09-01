@@ -33,6 +33,40 @@ use tiny_http::{Response, Server};
 /// Default port the bus listens on.
 pub const DEFAULT_PORT: u16 = 8787;
 
+/// Effective bus port (WI 1205): a `SOUNDING_BUS_PORT` env value overrides the
+/// constructed port so a second instance on one machine keeps its bus (the
+/// default bind would fail and the instance would continue busless). Returns
+/// the port to bind plus a warning message when the override was unparseable
+/// (pure — the caller logs; env reads stay at the call site so tests need no
+/// process-global state).
+fn resolve_bus_port(explicit: u16, env: Option<&str>) -> (u16, Option<String>) {
+    match env {
+        None => (explicit, None),
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) => (p, None),
+            Err(_) => (
+                explicit,
+                Some(format!(
+                    "bus: SOUNDING_BUS_PORT is not a port ({raw:?}); using {explicit}"
+                )),
+            ),
+        },
+    }
+}
+
+/// Screenshot filename for a bus port (WI 1205): the historical
+/// `sounding-screenshot.png` at the default port (the Sounding-MCP contract),
+/// port-suffixed otherwise so two instances sharing a working directory cannot
+/// clobber each other's captures. Callers read the actual path back from the
+/// `GET /screenshot` response either way.
+fn shot_filename(port: u16) -> String {
+    if port == DEFAULT_PORT {
+        "sounding-screenshot.png".to_owned()
+    } else {
+        format!("sounding-screenshot-{port}.png")
+    }
+}
+
 /// Bounded telemetry history ring (WI 644): the most recent snapshots, oldest-first. `GET /telemetry`
 /// serves the newest; `GET /telemetry/history` serves the whole ring as a JSON array. Capacity ×
 /// decimation sets the window (≈ `HISTORY_CAP / (60 / HISTORY_DECIMATE)` seconds at 60 fps).
@@ -115,6 +149,13 @@ impl Default for BusPlugin {
 
 impl Plugin for BusPlugin {
     fn build(&self, app: &mut App) {
+        let (port, port_warning) = resolve_bus_port(
+            self.port,
+            std::env::var("SOUNDING_BUS_PORT").ok().as_deref(),
+        );
+        if let Some(w) = port_warning {
+            warn!("{w}");
+        }
         let telemetry = Arc::new(Mutex::new(VecDeque::with_capacity(HISTORY_CAP)));
         let (tx, rx) = mpsc::channel::<Command>();
         let (shot_tx, shot_rx) = mpsc::channel::<()>();
@@ -134,11 +175,11 @@ impl Plugin for BusPlugin {
         // An absolute path next to the working directory, so the (same-machine) MCP can read it back.
         let shot_path = std::env::current_dir()
             .unwrap_or_default()
-            .join("sounding-screenshot.png")
+            .join(shot_filename(port))
             .to_string_lossy()
             .into_owned();
 
-        match Server::http(("127.0.0.1", self.port)) {
+        match Server::http(("127.0.0.1", port)) {
             Ok(server) => {
                 let shared = telemetry.clone();
                 let path = shot_path.clone();
@@ -150,11 +191,11 @@ impl Plugin for BusPlugin {
                         server, shared, tx, shot_tx, replay_tx, debug_tx, itx, cam, sk, path,
                     )
                 });
-                info!("bus: listening on http://127.0.0.1:{}", self.port);
+                info!("bus: listening on http://127.0.0.1:{}", port);
             }
             Err(e) => warn!(
                 "bus: failed to bind port {} ({e}); continuing without the bus",
-                self.port
+                port
             ),
         }
 
@@ -367,6 +408,7 @@ fn publish_telemetry(
     thermal: Res<DiveThermal>,
     scenario: Option<Res<sounding_sim::director::ScenarioFlight>>,
     peers: Option<Res<crate::net::NetPeers>>,
+    net_subspaces: Option<Res<crate::net::NetSubspaces>>,
     mut frame: Local<u32>,
 ) {
     let orbit = craft.single().ok().map(|c| c.orbit);
@@ -393,6 +435,10 @@ fn publish_telemetry(
     // (WI 857) — the data-side ghosts, verifiable over the MCP bridge.
     if let Some(p) = peers.as_ref().and_then(|p| p.0.clone()) {
         snapshot = snapshot.with_peers(p);
+    }
+    // The subspaces block (WI 1202), beside peers.
+    if let Some(rows) = net_subspaces.as_ref().and_then(|s| s.0.clone()) {
+        snapshot = snapshot.with_subspaces(rows);
     }
     // Decimate the per-frame publish into the bounded history ring (WI 644) so it spans several
     // seconds without an oversized payload; the newest entry is always `GET /telemetry`.
@@ -824,5 +870,29 @@ mod tests {
         let (status, _, irx) = route_with_input("POST", "/input", "not json");
         assert_eq!(status, 400);
         assert!(irx.try_recv().is_err());
+    }
+
+    // WI 1205: the port override is pure — no env set ⇒ the constructed port;
+    // a parseable override wins; junk falls back with a warning message.
+    #[test]
+    fn bus_port_override_resolves_purely() {
+        assert_eq!(resolve_bus_port(DEFAULT_PORT, None), (DEFAULT_PORT, None));
+        assert_eq!(resolve_bus_port(DEFAULT_PORT, Some("8788")), (8788, None));
+        let (port, warning) = resolve_bus_port(DEFAULT_PORT, Some("junk"));
+        assert_eq!(port, DEFAULT_PORT);
+        assert!(warning
+            .expect("warns on junk")
+            .contains("SOUNDING_BUS_PORT"));
+        let (port, warning) = resolve_bus_port(DEFAULT_PORT, Some("70000"));
+        assert_eq!(port, DEFAULT_PORT);
+        assert!(warning.is_some());
+    }
+
+    // WI 1205: the default port keeps the historical screenshot name (the
+    // Sounding-MCP contract); any other port gets a suffixed, collision-free name.
+    #[test]
+    fn shot_filename_suffixes_only_off_default() {
+        assert_eq!(shot_filename(DEFAULT_PORT), "sounding-screenshot.png");
+        assert_eq!(shot_filename(8788), "sounding-screenshot-8788.png");
     }
 }

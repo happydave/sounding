@@ -72,6 +72,12 @@ pub struct Telemetry {
     /// in single-player / when dormant. Additive/serde-defaulted.
     #[serde(default)]
     pub peers: Option<Vec<PeerTelemetry>>,
+    /// The subspace registry picture (WI 1202): every live subspace with its
+    /// derived time/rate, how far ahead of the local clock it runs, its
+    /// member players, and which one is ours. Present while the net adapter
+    /// is connected. Additive/serde-defaulted.
+    #[serde(default)]
+    pub subspaces: Option<Vec<SubspaceTelemetry>>,
 }
 
 /// One materialized remote vessel on the bus (WI 857): the data-side view of a
@@ -91,6 +97,28 @@ pub struct PeerTelemetry {
     pub stamp: f64,
     /// Local seconds since the shown record's stamp (staleness).
     pub stale: f64,
+}
+
+/// One live subspace on the bus (WI 1202): the client-side registry view, so
+/// M2 scenes are verifiable over the MCP bridge from data, not pixels.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SubspaceTelemetry {
+    /// Subspace id (server-minted).
+    pub subspace_id: String,
+    /// Derived universe time at the last registry fetch, if anchored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universe_time: Option<f64>,
+    /// Time rate (warp factor; 0 = paused), if anchored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
+    /// Seconds this subspace runs ahead of the local clock (negative =
+    /// behind), computed at the fetch instant — approximate by design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead_s: Option<f64>,
+    /// Member player names.
+    pub members: Vec<String>,
+    /// This is the local session's subspace.
+    pub ours: bool,
 }
 
 /// The running scenario's readout on the bus (WI 550): which scenario is loaded and
@@ -446,6 +474,7 @@ impl Telemetry {
             ballast: None,
             scenario: None,
             peers: None,
+            subspaces: None,
         }
     }
 
@@ -510,12 +539,51 @@ impl Telemetry {
         self.peers = Some(peers);
         self
     }
+
+    /// Attach the subspace registry block (WI 1202). Builder-style, mirroring
+    /// the other additive blocks.
+    pub fn with_subspaces(mut self, subspaces: Vec<SubspaceTelemetry>) -> Self {
+        self.subspaces = Some(subspaces);
+        self
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::DVec2;
+
+    /// WI 1202: the subspaces block is additive (absent deserializes to None)
+    /// and round-trips with sparse fields.
+    #[test]
+    fn subspaces_block_is_additive_and_round_trips() {
+        let row = SubspaceTelemetry {
+            subspace_id: "sub-1".into(),
+            universe_time: Some(1500.0),
+            rate: Some(100.0),
+            ahead_s: Some(320.5),
+            members: vec!["alice".into(), "bob".into()],
+            ours: true,
+        };
+        let bare = SubspaceTelemetry {
+            subspace_id: "sub-2".into(),
+            universe_time: None,
+            rate: None,
+            ahead_s: None,
+            members: vec![],
+            ours: false,
+        };
+        let json = serde_json::to_string(&vec![row.clone(), bare.clone()]).unwrap();
+        assert!(!json.contains("universe_time") || json.matches("universe_time").count() == 1);
+        let back: Vec<SubspaceTelemetry> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, vec![row, bare]);
+        // A pre-1202 snapshot (no field) deserializes with None.
+        let old: Telemetry = serde_json::from_str(
+            r#"{"time":1.0,"warp":1.0,"paused":false,"mu":1.0,"craft":null,"energy_drift":null}"#,
+        )
+        .unwrap();
+        assert!(old.subspaces.is_none());
+    }
 
     /// A unit-cell fragment + a body at `pos` with velocity `vel` (WI 671 debris telemetry test).
     fn debris_fragment(pos: DVec3, vel: DVec3) -> (VoxelCraft, ActiveBody) {

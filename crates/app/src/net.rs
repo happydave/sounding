@@ -16,7 +16,9 @@
 //! the fix republished `live: true` (the record then deliberately goes stale —
 //! no motion streaming, per design); Recovery ⇒ landed fix (`live: false`) or
 //! a `Fate::Destroyed` tombstone (R2) at the impact point; warp/pause change ⇒
-//! an R1 anchor report (`universe_time = flight.elapsed`). A scenario spawn
+//! **detach into a fresh subspace, then** the R1 anchor at the new rate
+//! (WI 1202: divergence is detach — never a bare rate-change anchor, which a
+//! shared subspace rejects `DetachFirst`). A scenario spawn
 //! opens a **fresh net session** (new session + vessel id): `elapsed` restarts
 //! at zero per attempt, and a new attempt is genuinely a new subspace (the
 //! plan-review coherence rule).
@@ -27,15 +29,17 @@
 //! no command targeting, no integration. Labels are camera-projected UI text.
 //! Ghost orientation is a recorded M1 limitation (records carry no attitude).
 
+use crate::debug_control::DebugCommand;
 use crate::voxel_skin::{pbr_material_tinted, skin_submeshes, VoxelSkin};
 use bevy::prelude::*;
 use sounding_netclient::{NetConfig, PeerView, SyncCommand, SyncHandle, SyncStatus};
+use sounding_sim::command::Command;
 use sounding_sim::director::ScenarioFlight;
 use sounding_sim::frame::{FrameId, WorldPos};
 use sounding_sim::persist::CraftSubgraph;
 use sounding_sim::session::{Outcome, Phase};
 use sounding_sim::sim::SimClock;
-use sounding_sim::telemetry::PeerTelemetry;
+use sounding_sim::telemetry::{PeerTelemetry, SubspaceTelemetry};
 use sounding_sim::vessel::{mint_vessel_id, Fate, VesselRecord};
 use std::sync::Mutex;
 
@@ -62,12 +66,33 @@ struct NetLink {
     last_phase: Phase,
     /// Last anchor state we reported (warp, paused).
     last_rate: f64,
+    /// Last seen session id (WI 1203 reconnect rider: a change means the
+    /// worker re-handshook — re-anchor at the *current* time, the
+    /// participant's pattern, instead of the worker's stale replay).
+    last_session: Option<String>,
 }
 
 /// Bus bridge: the peers block `publish_telemetry` attaches (WI 857), written
 /// by the adapter each frame while connected.
 #[derive(Resource, Default)]
 pub struct NetPeers(pub Option<Vec<PeerTelemetry>>);
+
+/// Bus bridge: the subspaces block (WI 1202) — the worker's latest registry
+/// snapshot mapped to telemetry rows, absent while dormant/disconnected.
+#[derive(Resource, Default)]
+pub struct NetSubspaces(pub Option<Vec<SubspaceTelemetry>>);
+
+/// The subspace panel's UI state (WI 1203): `F9` visibility + the last join
+/// outcome line (success or the server's legible rejection).
+#[derive(Resource, Default)]
+pub struct SubspaceUi {
+    pub visible: bool,
+    pub notice: String,
+}
+
+/// Marker for the panel's text node.
+#[derive(Component)]
+struct NetSubspacePanel;
 
 /// Marker + identity for a spawned ghost root (teardown tags the root only).
 #[derive(Component)]
@@ -88,6 +113,8 @@ pub struct NetPlugin;
 impl Plugin for NetPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<NetPeers>();
+        app.init_resource::<NetSubspaces>();
+        app.init_resource::<SubspaceUi>();
         let (server_url, invite_token, player) = match (
             std::env::var("SOUNDING_SERVER"),
             std::env::var("SOUNDING_INVITE"),
@@ -111,10 +138,90 @@ impl Plugin for NetPlugin {
                     .run_if(resource_exists::<ScenarioFlight>),
                 net_ghosts.run_if(resource_exists::<NetLink>),
                 net_labels.run_if(resource_exists::<NetLink>),
+                net_subspace_panel.run_if(resource_exists::<NetLink>),
             )
                 .chain(),
         );
     }
+}
+
+/// Picks the join target the `J` key means (pure — WI 1203): the subspace
+/// least ahead of us (smallest strictly-positive `ahead_s`) — the gentlest
+/// forward jump. `None` when nothing is ahead (or rows are absent).
+fn nearest_ahead(rows: &[SubspaceTelemetry]) -> Option<&SubspaceTelemetry> {
+    rows.iter()
+        .filter(|r| !r.ours)
+        .filter_map(|r| r.ahead_s.map(|a| (a, r)))
+        .filter(|(a, _)| *a > 0.0)
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, r)| r)
+}
+
+/// The join gate (pure — WI 1203): joins are rails-scoped — a sub-stepped
+/// active flight cannot jump its clock; a **held-on-pad** craft (the pad not
+/// released — the session is already `Launch` phase while parked, per the
+/// director's own spawn test) and a recovered one can (the resume-precedent
+/// re-seed is pure bookkeeping there).
+fn join_allowed(phase: Phase, pad_released: bool) -> bool {
+    !pad_released || matches!(phase, Phase::Recovery)
+}
+
+/// The panel body (pure — WI 1203): one row per subspace + the outcome line.
+fn panel_text(rows: Option<&Vec<SubspaceTelemetry>>, notice: &str) -> String {
+    let mut s = String::from("SUBSPACES (F9)\n");
+    match rows {
+        None => s.push_str("  (not connected)\n"),
+        Some(rows) if rows.is_empty() => s.push_str("  (none)\n"),
+        Some(rows) => {
+            for r in rows {
+                let time = r
+                    .universe_time
+                    .map(|t| format!("t={t:.0}s"))
+                    .unwrap_or_else(|| "t=?".into());
+                let rate = r
+                    .rate
+                    .map(|x| format!("{x:.0}x"))
+                    .unwrap_or_else(|| "-".into());
+                let ahead = r
+                    .ahead_s
+                    .map(|a| format!("{a:+.0}s"))
+                    .unwrap_or_else(|| "".into());
+                let ours = if r.ours { "  << OURS" } else { "" };
+                s.push_str(&format!(
+                    "  {}  {time}  {rate}  {ahead}  [{}]{ours}\n",
+                    &r.subspace_id[..8.min(r.subspace_id.len())],
+                    r.members.join(", "),
+                ));
+            }
+        }
+    }
+    if !notice.is_empty() {
+        s.push_str(&format!("  {notice}\n"));
+    }
+    s.push_str("  J join nearest-ahead . F9 close");
+    s
+}
+
+/// Maps the worker's registry snapshot to telemetry rows (pure — WI 1202):
+/// `ahead_s` = derived time − local time at the fetch instant; `ours` by the
+/// worker's own subspace id.
+fn subspace_rows(
+    registry: &sounding_netclient::RegistryView,
+    own: Option<&str>,
+    local_time: f64,
+) -> Vec<SubspaceTelemetry> {
+    registry
+        .subspaces
+        .iter()
+        .map(|sub| SubspaceTelemetry {
+            subspace_id: sub.id.clone(),
+            universe_time: sub.universe_time,
+            rate: sub.rate,
+            ahead_s: sub.universe_time.map(|t| t - local_time),
+            members: sub.members.iter().map(|m| m.player.clone()).collect(),
+            ours: own == Some(sub.id.as_str()),
+        })
+        .collect()
 }
 
 /// The canonical content-identity string for the loaded scenario: id + name.
@@ -235,6 +342,7 @@ fn net_start(
                 vessel_id,
                 last_phase: flight.session.phase,
                 last_rate: rate,
+                last_session: None,
             });
         }
     }
@@ -242,27 +350,127 @@ fn net_start(
 
 /// Per-frame tracking: local time + ghost advancement, phase-transition
 /// publishes, warp/pause anchor reports, and the peers bridge.
+#[allow(clippy::too_many_arguments)] // a Bevy system's parameter list (the bus.rs precedent)
 fn net_track(
     mut link: ResMut<NetLink>,
-    flight: Res<ScenarioFlight>,
+    mut flight: ResMut<ScenarioFlight>,
     clock: Res<SimClock>,
     settings: Res<NetSettings>,
     mut peers: ResMut<NetPeers>,
+    mut subspaces: ResMut<NetSubspaces>,
+    mut ui: ResMut<SubspaceUi>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut debug: MessageReader<DebugCommand>,
+    mut sim_commands: MessageWriter<Command>,
 ) {
     let t = flight.elapsed;
     let link = &mut *link;
     let handle = link.handle.lock().expect("net worker");
 
-    // Local (subspace) time + materialization advance, every frame.
-    let (views, connected) = {
+    // Local (subspace) time + materialization advance, every frame; take any
+    // pending join outcome (single-consumer) and note the session for the
+    // reconnect rider.
+    let (views, connected, subspace_rows_now, join_result, session_now) = {
         let mut shared = handle.shared.lock().expect("net shared");
         shared.local_time = t;
         shared.ghosts.advance(t);
+        let rows = shared
+            .registry
+            .as_ref()
+            .map(|reg| subspace_rows(reg, shared.subspace_id.as_deref(), t));
+        let session_now = match &shared.status {
+            SyncStatus::Connected { session_id } => Some(session_id.clone()),
+            _ => None,
+        };
         (
             shared.ghosts.visible(t),
             matches!(shared.status, SyncStatus::Connected { .. }),
+            rows,
+            shared.join_result.take(),
+            session_now,
         )
     };
+
+    // Reconnect rider (WI 1203 B5): a changed session id means the worker
+    // re-handshook and replayed a possibly-stale anchor — re-anchor at the
+    // *current* time (the participant's pattern; always forward-legal in the
+    // fresh singleton subspace).
+    if session_now.is_some() && session_now != link.last_session {
+        let rate = if clock.paused { 0.0 } else { clock.warp };
+        handle.send(SyncCommand::Anchor {
+            universe_time: t,
+            rate,
+        });
+        link.last_session = session_now;
+    }
+
+    // The join affordances (WI 1203 B3): the bus command names a subspace;
+    // the J key means the nearest-ahead one. Rails-scoped.
+    let mut requested: Option<String> = None;
+    for cmd in debug.read() {
+        if let DebugCommand::JoinSubspace { subspace_id } = cmd {
+            requested = Some(subspace_id.clone());
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyJ) {
+        match subspace_rows_now.as_deref().and_then(nearest_ahead) {
+            Some(target) => requested = Some(target.subspace_id.clone()),
+            None => ui.notice = "join: nothing ahead of us".into(),
+        }
+    }
+    if keys.just_pressed(KeyCode::F9) {
+        ui.visible = !ui.visible;
+    }
+    if let Some(target) = requested {
+        if join_allowed(flight.session.phase, flight.pad.released) {
+            ui.notice = format!("join: requested {}…", &target[..8.min(target.len())]);
+            handle.send(SyncCommand::Join {
+                subspace_id: target,
+            });
+        } else {
+            ui.notice = "join: refused locally — land or stay parked (active flight)".into();
+        }
+    }
+
+    // Apply a join outcome (WI 1203): jump the clock (the resume-precedent
+    // re-seed), adopt the target's rate through the command envelope, and
+    // update `last_rate` directly so the join-induced rate change does not
+    // trigger the 1202 divergence detach.
+    match join_result {
+        Some(Ok(info)) => {
+            let jumped = flight.sync_forward(info.universe_time);
+            let t_now = flight.elapsed;
+            if info.rate == 0.0 {
+                sim_commands.write(Command::SetPaused(true));
+            } else {
+                if clock.paused {
+                    sim_commands.write(Command::SetPaused(false));
+                }
+                sim_commands.write(Command::SetWarp(info.rate));
+            }
+            link.last_rate = info.rate;
+            handle.send(SyncCommand::Anchor {
+                universe_time: t_now,
+                rate: info.rate,
+            });
+            ui.notice = match jumped {
+                Some(d) => format!(
+                    "joined {} — jumped +{d:.0}s to t={t_now:.0}s @ {:.0}x",
+                    &info.subspace_id[..8.min(info.subspace_id.len())],
+                    info.rate
+                ),
+                None => format!(
+                    "joined {} (already at its time) @ {:.0}x",
+                    &info.subspace_id[..8.min(info.subspace_id.len())],
+                    info.rate
+                ),
+            };
+        }
+        Some(Err(message)) => {
+            ui.notice = format!("join refused: {message}");
+        }
+        None => {}
+    }
 
     // Phase transitions → state-worthy publishes (the B3 mapping).
     let phase = flight.session.phase;
@@ -297,9 +505,12 @@ fn net_track(
         link.last_phase = phase;
     }
 
-    // Warp/pause changes → anchor re-report (R1).
+    // Warp/pause changes are time-stream divergence (WI 1202): detach into a
+    // fresh subspace, *then* anchor the new rate — never a bare rate-change
+    // anchor (which a shared subspace would reject `DetachFirst`).
     let rate = if clock.paused { 0.0 } else { clock.warp };
     if rate != link.last_rate {
+        handle.send(SyncCommand::Detach);
         handle.send(SyncCommand::Anchor {
             universe_time: t,
             rate,
@@ -307,6 +518,9 @@ fn net_track(
         link.last_rate = rate;
     }
     drop(handle);
+
+    // The subspaces bridge (WI 1202; absent while disconnected/unfetched).
+    subspaces.0 = if connected { subspace_rows_now } else { None };
 
     // The peers bridge (data-side ghosts; absent while disconnected).
     peers.0 = connected.then(|| {
@@ -509,11 +723,142 @@ fn net_labels(
     }
 }
 
+/// The F9 subspace panel (WI 1203): spawns once, mirrors [`SubspaceUi`] +
+/// [`NetSubspaces`] each frame. Top-right, under the telemetry box.
+fn net_subspace_panel(
+    mut commands: Commands,
+    ui: Res<SubspaceUi>,
+    rows: Res<NetSubspaces>,
+    mut panel: Query<(&mut Text, &mut Visibility), With<NetSubspacePanel>>,
+) {
+    let Ok((mut text, mut vis)) = panel.single_mut() else {
+        commands.spawn((
+            Text::new(String::new()),
+            TextFont {
+                font_size: 13.0,
+                ..default()
+            },
+            TextColor(GHOST_TINT),
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(400.0),
+                right: Val::Px(12.0),
+                ..default()
+            },
+            Visibility::Hidden,
+            NetSubspacePanel,
+        ));
+        return;
+    };
+    if !ui.visible {
+        *vis = Visibility::Hidden;
+        return;
+    }
+    *vis = Visibility::Visible;
+    text.0 = panel_text(rows.0.as_ref(), &ui.notice);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bevy::math::DVec3;
     use sounding_sim::voxel::VoxelCraft;
+
+    /// WI 1203: the J-key target pick — nearest strictly-ahead, never ours,
+    /// never a guess on anchorless rows.
+    #[test]
+    fn nearest_ahead_picks_the_gentlest_forward_jump() {
+        let row = |id: &str, ahead: Option<f64>, ours: bool| SubspaceTelemetry {
+            subspace_id: id.into(),
+            universe_time: ahead.map(|a| 1000.0 + a),
+            rate: Some(1.0),
+            ahead_s: ahead,
+            members: vec![],
+            ours,
+        };
+        // Ours and behind rows are never picked; the least-ahead wins.
+        let rows = vec![
+            row("ours", Some(50.0), true),
+            row("behind", Some(-30.0), false),
+            row("far", Some(500.0), false),
+            row("near", Some(20.0), false),
+            row("anchorless", None, false),
+        ];
+        assert_eq!(nearest_ahead(&rows).unwrap().subspace_id, "near");
+        // Nothing ahead ⇒ None.
+        let none = vec![row("ours", Some(1.0), true), row("b", Some(-2.0), false)];
+        assert!(nearest_ahead(&none).is_none());
+        assert!(nearest_ahead(&[]).is_none());
+    }
+
+    /// WI 1203: the rails scope — joins allowed while held on the pad (the
+    /// session is `Launch` phase *before* release — the director's spawn
+    /// test's own assertion, which the first cut of this gate missed and the
+    /// B7 live probe caught) and in recovery; refused once released and
+    /// flying.
+    #[test]
+    fn join_gate_is_rails_scoped() {
+        // Parked: pad held, phase already Launch — allowed.
+        assert!(join_allowed(Phase::Launch, false));
+        assert!(join_allowed(Phase::Build, false));
+        // Released and flying — refused.
+        assert!(!join_allowed(Phase::Launch, true));
+        assert!(!join_allowed(Phase::Flight, true));
+        // Recovered — allowed (rails again).
+        assert!(join_allowed(Phase::Recovery, true));
+    }
+
+    /// WI 1203: the panel body — rows render with ours marked, sparse fields
+    /// degrade, the notice and hint lines appear.
+    #[test]
+    fn panel_text_renders_rows_notice_and_hint() {
+        let rows = vec![SubspaceTelemetry {
+            subspace_id: "abcdef1234".into(),
+            universe_time: Some(1500.0),
+            rate: Some(100.0),
+            ahead_s: Some(320.0),
+            members: vec!["alice".into()],
+            ours: true,
+        }];
+        let s = panel_text(Some(&rows), "joined!");
+        assert!(s.contains("abcdef12") && s.contains("t=1500s") && s.contains("100x"));
+        assert!(s.contains("+320s") && s.contains("[alice]") && s.contains("<< OURS"));
+        assert!(s.contains("joined!") && s.contains("J join nearest-ahead"));
+        let empty = panel_text(None, "");
+        assert!(empty.contains("(not connected)") && !empty.contains("  \n"));
+    }
+
+    /// WI 1202: the registry snapshot → telemetry rows mapping (pure).
+    #[test]
+    fn subspace_rows_map_ahead_and_ours() {
+        use sounding_netclient::{MemberView, RegistryView, SubspaceView};
+        let reg = RegistryView {
+            subspaces: vec![
+                SubspaceView {
+                    id: "a".into(),
+                    universe_time: Some(1500.0),
+                    rate: Some(100.0),
+                    members: vec![MemberView {
+                        session_id: "s1".into(),
+                        player: "alice".into(),
+                    }],
+                },
+                SubspaceView {
+                    id: "b".into(),
+                    universe_time: None,
+                    rate: None,
+                    members: vec![],
+                },
+            ],
+            sessions: vec![],
+        };
+        let rows = subspace_rows(&reg, Some("a"), 1000.0);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].ours && !rows[1].ours);
+        assert_eq!(rows[0].ahead_s, Some(500.0));
+        assert_eq!(rows[0].members, vec!["alice".to_string()]);
+        assert_eq!(rows[1].ahead_s, None, "anchorless: never a guess");
+    }
 
     // The pure B3 mapping: flight parts → the record we publish.
     #[test]
