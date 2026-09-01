@@ -53,8 +53,8 @@ live in the project's `tickets` repository under `docs/projects/sounding/`.
 - Build everything: `cargo build`
 - Run the windowed app: `cargo run -p sounding`
 - Run with dev tooling (Bevy Remote Protocol over HTTP): `cargo run -p sounding --features dev`
-- Run the universe server (multiplayer arc, `multiplayer` branch): `cargo run -p sounding_server -- --invite-token <token>` (`--addr`/`--content`/`--ttl`/`--save` optional; wire contract in `crates/server/src/router.rs` docs — protocol v2 since WI 1201: first-class subspaces with detach/forward-join ops; LAN threat model — no TLS)
-- Join a shared universe (M1, observe-only): set `SOUNDING_SERVER=http://<host>:8790 SOUNDING_INVITE=<token> SOUNDING_PLAYER=<name>` and run any scenario scene (e.g. `cargo run -p sounding -- scenario`); peers appear as labeled translucent ghosts + a `peers` telemetry block; **since WI 1202 (M2b) a warp or pause detaches you into a fresh subspace** (the design's time-stream divergence rule) and a `subspaces` telemetry block reports every live subspace (derived time, rate, how far ahead, members, yours marked). **Since WI 1203 (M2 close) the registry is operable**: `F9` opens the subspace panel (times, rates, how-far-ahead, members, yours marked), `J` sync-forward joins the nearest-ahead subspace, and `POST /debug {"join_subspace":{"subspace_id":…}}` joins a named one — the local clock re-seeds forward (the resume-precedent jump), the target's rate is adopted, ghosts re-materialize at the joined time; joins are rails-scoped (held-on-pad or recovered — an active flight cannot jump its clock) and a backward join is refused loudly end to end. `dev/mp_e2e.py` automates this whole choreography end to end (WI 1205; see Runtime bus). Unset ⇒ single-player, byte-identical
+- Run the universe server (multiplayer arc, `multiplayer` branch): `cargo run -p sounding_server -- --invite-token <token>` (`--addr`/`--content`/`--ttl`/`--save` optional; wire contract in `crates/server/src/router.rs` docs — protocol v3 since WI 1221: v2's first-class subspaces (detach/forward-join, WI 1201) + the FTL seam (`POST /export` serializes a held vessel out of the universe as a portable `VesselExport` artifact leaving a `Departed` marker; `POST /import` registers it id-stable into another server — proven file-level, two live servers); LAN threat model — no TLS)
+- Join a shared universe (M1, observe-only): set `SOUNDING_SERVER=http://<host>:8790 SOUNDING_INVITE=<token> SOUNDING_PLAYER=<name>` and run any scenario scene (e.g. `cargo run -p sounding -- scenario`); peers appear as labeled translucent ghosts + a `peers` telemetry block; **since WI 1202 (M2b) a warp or pause detaches you into a fresh subspace** (the design's time-stream divergence rule) and a `subspaces` telemetry block reports every live subspace (derived time, rate, how far ahead, members, yours marked). **Since WI 1203 (M2 close) the registry is operable**: `F9` opens the subspace panel (times, rates, how-far-ahead, members, yours marked), `J` sync-forward joins the nearest-ahead subspace, and `POST /debug {"join_subspace":{"subspace_id":…}}` joins a named one — the local clock re-seeds forward (the resume-precedent jump), the target's rate is adopted, ghosts re-materialize at the joined time; joins are rails-scoped (held-on-pad or recovered — an active flight cannot jump its clock) and a backward join is refused loudly end to end. `dev/mp_e2e.py` automates this whole choreography end to end (WI 1205; see Runtime bus). **Since WI 1220 (M3a) hand-off is operable**: `POST /debug {"claim_vessel":{"vessel_id":…}}` / `{"release_vessel":…}` / `{"transfer_vessel":{"vessel_id":…,"to_session":…}}` move a vessel's write authority through the server ledger (guard rejections — already held, sync-forward-first, unknown target — land verbatim on the F9 panel notice); the panel's VESSELS section and the `peers` block's additive `authority` field show every holder, and a foreign holder is announced on the ghost label ("held by <player>"). Unset ⇒ single-player, byte-identical
 - Add a headless presence peer (solo testing / CI soak): `cargo run -p sounding_netclient --bin sounding_participant -- --server http://<host>:8790 --invite <token>` — parks a blueprint craft beside the pad as a ghost peer (`--orbit` for a LEO conic; `--for <s>` bounded runs; kill = lease lapse, vessel goes stale-but-claimable)
 - Test the headless core (no display required): `cargo test -p sounding_sim`
 - Quality gates: `cargo fmt --all --check` and `cargo clippy --all-targets`
@@ -155,13 +155,18 @@ A dev-only **MCP bridge** over this bus lives at [`dev/mcp/`](dev/mcp/README.md)
 stdlib-only stdio server exposing `get_telemetry` / `send_command` so an AI assistant can observe and
 steer the running scene. It is registered by the user, never part of the game build.
 
-A **multiplayer e2e harness** lives at [`dev/mp_e2e.py`](dev/mp_e2e.py) (WI 1205): one
-command (`python3 dev/mp_e2e.py`) launches the universe server plus two game instances and
-drives the whole M2 "subspaces meet on rails" choreography over their buses — warp-detach,
-explicit sync-forward join, ghost materialization — asserting each step from telemetry,
-dropping registry snapshots + screenshots into `tmp/mp_e2e/<stamp>/`, and printing a
-per-assertion verdict. `--keep` leaves the windows running so a human can take over
-(`F9` panel, `J` join) — the milestone gate's setup tool, not its replacement.
+A **multiplayer e2e harness** lives at [`dev/mp_e2e.py`](dev/mp_e2e.py) (WI 1205; M3 legs
+WI 1222): one command (`python3 dev/mp_e2e.py`) launches the universe server plus two game
+instances and drives the whole committed-milestone choreography over their buses — M2's
+warp-detach / explicit sync-forward join / ghost materialization, then M3's hand-off
+(release → guarded claim → atomic transfer back, holders asserted from the `peers`
+authority field) and the FTL seam (a ferry protocol session exports a released craft to a
+real file and imports it into a **second universe server**; the origin keeps a `Departed`
+marker and the peer's ghost despawns as its clock passes the departure) — asserting each
+step from telemetry, dropping registry snapshots + screenshots into `tmp/mp_e2e/<stamp>/`,
+and printing a per-assertion verdict (15 assertions). `--keep` leaves the windows running
+so a human can take over (`F9` panel, `J` join) — the milestone gate's setup tool, not its
+replacement.
 
 ## AI companion
 

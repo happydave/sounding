@@ -86,6 +86,32 @@ pub enum Fate {
     Destroyed,
     /// Recovered (deliberately removed from the universe, e.g. mission end).
     Recovered,
+    /// Departed to another universe server (the FTL seam, WI 1221): terminal
+    /// *in the universe that was left* — uniquely among fates, a later
+    /// arrival (re-import at-or-after this stamp) may supersede it.
+    Departed,
+}
+
+/// The FTL export artifact (WI 1221): a vessel record traveling between
+/// universe servers as a portable, versioned envelope — over the wire or
+/// through a file. Shared by `sounding_server` (mint/validate) and
+/// `sounding_netclient` (carry); the record inside rides the persist line's
+/// own versioning.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VesselExport {
+    /// Server protocol version that minted this artifact (equality-checked on
+    /// import, like the handshake).
+    pub protocol_version: u32,
+    /// The exporting universe's content identity (must equal the importing
+    /// universe's — two servers must resolve the same catalog).
+    pub content_identity: String,
+    /// Universe time at which the vessel left its origin universe (the
+    /// departure marker's stamp there).
+    pub departed_at: f64,
+    /// The traveling state: the vessel's last record — identity, structure,
+    /// motion, its own stamp; authority/subspace cleared (they are per-universe
+    /// vocabulary and do not travel).
+    pub record: VesselRecord,
 }
 
 /// The vessel record: identity + ownership + time-stamped semantic state.
@@ -305,5 +331,52 @@ mod tests {
         assert!(rec.is_tombstone());
         let (p, _) = orbit.position_velocity(150.0);
         assert_eq!(rec.position_at(150.0).pos, DVec3::new(p.x, p.y, 0.0));
+    }
+
+    /// WI 1221: `Departed` is an additive fate — terminal like its siblings,
+    /// snake_case on the wire, and invisible to documents that predate it.
+    #[test]
+    fn departed_fate_is_additive_and_terminal() {
+        let mut rec = VesselRecord::from_surface(
+            mint_vessel_id(),
+            "Traveler",
+            "dave",
+            100.0,
+            WorldPos::new(FrameId::CENTRAL_BODY, DVec3::new(0.0, 6.0e6, 0.0)),
+            sample_structure(),
+        );
+        rec.fate = Some(Fate::Departed);
+        assert!(rec.is_tombstone(), "departure is terminal (R2 shape)");
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains("\"departed\""), "snake_case on the wire");
+        let back: VesselRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.fate, Some(Fate::Departed));
+        // An old document (no fate field) still decodes — the additive rule.
+        let old = json.replace(",\"fate\":\"departed\"", "");
+        let back: VesselRecord = serde_json::from_str(&old).unwrap();
+        assert_eq!(back.fate, None);
+    }
+
+    /// WI 1221: the export envelope round-trips exactly (the file-level
+    /// artifact is this JSON).
+    #[test]
+    fn vessel_export_envelope_round_trips() {
+        let rec = VesselRecord::from_surface(
+            mint_vessel_id(),
+            "Traveler",
+            "dave",
+            100.0,
+            WorldPos::new(FrameId::CENTRAL_BODY, DVec3::new(0.0, 6.0e6, 0.0)),
+            sample_structure(),
+        );
+        let export = VesselExport {
+            protocol_version: 3,
+            content_identity: "content-a".into(),
+            departed_at: 120.0,
+            record: rec,
+        };
+        let json = serde_json::to_string(&export).unwrap();
+        let back: VesselExport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, export);
     }
 }

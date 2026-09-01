@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
-"""Multiplayer end-to-end harness (WI 1205): the M2 choreography, one command.
+"""Multiplayer end-to-end harness (WI 1205 + WI 1222): M2+M3, one command.
 
-Launches the universe server plus two windowed game instances, drives the M2
-"subspaces meet on rails" arc over each instance's runtime bus — warp-detach in
-instance A, an explicit sync-forward join from instance B — and asserts
-divergence, convergence, the clock jump, and ghost materialization from
-telemetry. Screenshots and registry snapshots land in an evidence directory;
-the verdict is one line per assertion and a nonzero exit on any failure.
+Launches the universe server plus two windowed game instances and drives the
+whole committed-milestone choreography over each instance's runtime bus:
 
-This automates the *choreography* of the M2 milestone gate; the acceptance
+- M2 "subspaces meet on rails" (A1-A4): warp-detach in instance A, an explicit
+  sync-forward join from instance B — divergence, convergence, the clock jump,
+  and ghost materialization asserted from telemetry.
+- M3 "hand-off" (A5-A6, WI 1222): alpha's vessel released, claimed by bravo,
+  and transferred back — every holder change asserted from the peers block's
+  `authority` field; then the FTL seam — bravo's vessel released, claimed by a
+  plain protocol-v3 "ferry" session, exported to a real file, imported into a
+  **second universe server**; the origin keeps a Departed marker, alpha's
+  ghost of the traveled craft despawns as its clock passes the departure, and
+  the second universe holds the arrival.
+
+Screenshots and registry snapshots land in an evidence directory; the verdict
+is one line per assertion and a nonzero exit on any failure.
+
+This automates the *choreography* of the milestone gates; the acceptance
 judgment stays human. Run with --keep to leave everything up afterwards and
 take over the windows yourself (F9 = subspace panel, J = join nearest-ahead).
 
@@ -73,6 +83,36 @@ def wait_for(desc, fn, timeout, interval=0.5):
     raise TimeoutError(f"timed out after {timeout:.0f}s waiting for {desc}{suffix}")
 
 
+class Ferry:
+    """A plain protocol-v3 session on one universe server (WI 1222): the
+    harness itself as a protocol actor for legs no game instance drives —
+    claiming a released vessel and walking it through the FTL seam."""
+
+    def __init__(self, port, player, token, content):
+        self.port = port
+        resp = json.loads(http(port, "/handshake", {
+            "protocol_version": 3,
+            "invite_token": token,
+            "player": player,
+            "content_identity": content,
+        }))
+        self.token = resp["session_token"]
+        self.session_id = resp["session_id"]
+
+    def call(self, path, payload=None):
+        url = f"http://127.0.0.1:{self.port}{path}"
+        data = None
+        if payload is not None:
+            data = payload.encode() if isinstance(payload, str) else json.dumps(payload).encode()
+        req = urllib.request.Request(url, data=data,
+                                     headers={"x-session-token": self.token})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return resp.read().decode()
+
+    def records(self):
+        return json.loads(self.call("/records?since=0")).get("records", [])
+
+
 class Harness:
     def __init__(self, args):
         self.args = args
@@ -127,6 +167,15 @@ class Harness:
         for r in self.subspaces(port):
             if r.get("subspace_id") == subspace_id:
                 return r
+        return None
+
+    def peers(self, port):
+        return self.telemetry(port).get("peers") or []
+
+    def peer(self, port, vessel_id):
+        for p in self.peers(port):
+            if p.get("vessel_id") == vessel_id:
+                return p
         return None
 
     def snapshot(self, label, ports):
@@ -288,12 +337,116 @@ class Harness:
         self.snapshot("a4-joined", ports)
         self.screenshot("alpha", a.bus_a)
         self.screenshot("bravo", a.bus_b)
+
+        # The instances' handshake content identity (the ferry must match it).
+        content = "scenario:play:Play — fly by hand"
+
+        print("== A5 hand-off: alpha's vessel released, claimed by bravo, returned ==")
+        # Each side ghosts only the *other's* vessel, so holders are read from
+        # the opposite instance's peers block (WI 1220's authority field).
+        alpha_view = wait_for(
+            "alpha's held vessel in bravo's peers",
+            lambda: next((p for p in self.peers(a.bus_b)
+                          if p.get("player") == "alpha" and p.get("authority")), None),
+            a.timeout,
+        )
+        bravo_view = wait_for(
+            "bravo's held vessel in alpha's peers",
+            lambda: next((p for p in self.peers(a.bus_a)
+                          if p.get("player") == "bravo" and p.get("authority")), None),
+            a.timeout,
+        )
+        vessel, alpha_sess = alpha_view["vessel_id"], alpha_view["authority"]
+        bravo_vessel, bravo_sess = bravo_view["vessel_id"], bravo_view["authority"]
+        # Sequence on authority state, never on notices (the WI 1220 slot is
+        # last-wins per frame).
+        http(a.bus_a, "/debug", {"release_vessel": {"vessel_id": vessel}})
+        wait_for("release lands (unheld in bravo's view)",
+                 lambda: (p := self.peer(a.bus_b, vessel)) and p.get("authority") is None
+                 and True, a.timeout)
+        self.check("hand-off release visible", True,
+                   f"{vessel[:8]} unheld on the wire (was {alpha_sess[:8]})")
+        http(a.bus_b, "/debug", {"claim_vessel": {"vessel_id": vessel}})
+        claimed = wait_for("bravo holds alpha's vessel",
+                           lambda: (p := self.peer(a.bus_b, vessel)) and
+                           p.get("authority") == bravo_sess and p, a.timeout)
+        self.check("hand-off claim moves authority",
+                   claimed["authority"] == bravo_sess,
+                   f"holder {alpha_sess[:8]} -> {bravo_sess[:8]} (bravo)")
+        http(a.bus_b, "/debug",
+             {"transfer_vessel": {"vessel_id": vessel, "to_session": alpha_sess}})
+        wait_for("transfer returns the vessel to alpha",
+                 lambda: (p := self.peer(a.bus_b, vessel)) and
+                 p.get("authority") == alpha_sess and True, a.timeout)
+        self.check("hand-off transfer returns authority", True,
+                   f"holder back to {alpha_sess[:8]} (alpha) — atomic, guard-checked")
+        self.snapshot("a5-handoff", ports)
+
+        print("== A6 the FTL seam: bravo's vessel departs to a second universe ==")
+        self.spawn("server2", [
+            "cargo", "run", "-p", "sounding_server", "--",
+            "--invite-token", a.token, "--addr", f"127.0.0.1:{a.server2_port}",
+        ])
+        wait_for("server2 HTTP", lambda: listening(a.server2_port), a.timeout)
+        # Bravo releases its own craft; the ferry claims it on server 1.
+        http(a.bus_b, "/debug", {"release_vessel": {"vessel_id": bravo_vessel}})
+        wait_for("bravo's vessel unheld (alpha's view)",
+                 lambda: (p := self.peer(a.bus_a, bravo_vessel)) and
+                 p.get("authority") is None and True, a.timeout)
+        ferry = Ferry(a.server_port, "ferry", a.token, content)
+        # Anchor the ferry just ahead of the instances' shared time so the
+        # departure stamp sits seconds in front of alpha's clock (keeps the
+        # despawn wait short and the anchor forward-legal).
+        now_t = (self.ours(a.bus_a) or {}).get("universe_time") or 0.0
+        ferry.call("/anchor", {"universe_time": now_t + 5.0, "rate": 1.0})
+        ferry.call("/locks", {"op": "claim", "vessel_id": bravo_vessel})
+        artifact = json.loads(ferry.call("/export", {"vessel_id": bravo_vessel}))
+        depart = artifact.get("departed_at", 0.0)
+        path = self.out / "ftl-artifact.json"
+        path.write_text(json.dumps(artifact))
+        carried = json.loads(path.read_text())
+        self.check("ftl artifact rides a file",
+                   carried == artifact and carried["record"]["vessel_id"] == bravo_vessel,
+                   f"{path.name} round-trips (departed_at={depart:.0f}s)")
+        marker = wait_for(
+            "departure marker on server 1",
+            lambda: next((r for r in ferry.records()
+                          if r["vessel_id"] == bravo_vessel
+                          and r.get("fate") == "departed"), None),
+            a.timeout,
+        )
+        self.check("ftl departure marker", marker.get("authority") is None,
+                   f"fate=departed, unheld, stamped {marker.get('stamp', 0):.0f}s")
+        gone = wait_for(
+            "alpha's ghost of the traveled craft despawns past the departure",
+            lambda: self.peer(a.bus_a, bravo_vessel) is None,
+            a.timeout,
+        )
+        self.check("ftl ghost despawns past departure", gone is True or gone,
+                   "alpha's peers row dropped once its clock passed the stamp")
+        ferry2 = Ferry(a.server2_port, "ferry2", a.token, content)
+        ferry2.call("/anchor", {"universe_time": depart + 10.0, "rate": 1.0})
+        ferry2.call("/import", json.dumps(carried))
+        arrived = wait_for(
+            "arrival held in universe 2",
+            lambda: next((r for r in ferry2.records()
+                          if r["vessel_id"] == bravo_vessel
+                          and r.get("authority") == ferry2.session_id), None),
+            a.timeout,
+        )
+        self.check("ftl arrival in universe 2",
+                   arrived.get("name") == carried["record"]["name"],
+                   f"{arrived.get('name')!r} id-stable, held by ferry2")
+        self.snapshot("a6-ftl", ports)
+        self.screenshot("alpha-post-ftl", a.bus_a)
         return self.verdict()
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--server-port", type=int, default=8791)
+    ap.add_argument("--server2-port", type=int, default=8792,
+                    help="the second universe server (the A6 FTL destination)")
     ap.add_argument("--bus-a", type=int, default=8788)
     ap.add_argument("--bus-b", type=int, default=8789)
     ap.add_argument("--token", default="mp-e2e")

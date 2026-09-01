@@ -82,6 +82,12 @@ pub struct NetPeers(pub Option<Vec<PeerTelemetry>>);
 #[derive(Resource, Default)]
 pub struct NetSubspaces(pub Option<Vec<SubspaceTelemetry>>);
 
+/// The registry's session-id → player-name map (WI 1220): how a holding
+/// session renders legibly on labels and the panel. Refreshed with the
+/// registry snapshot each frame while connected.
+#[derive(Resource, Default)]
+pub struct NetSessionNames(pub Vec<(String, String)>);
+
 /// The subspace panel's UI state (WI 1203): `F9` visibility + the last join
 /// outcome line (success or the server's legible rejection).
 #[derive(Resource, Default)]
@@ -114,6 +120,7 @@ impl Plugin for NetPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<NetPeers>();
         app.init_resource::<NetSubspaces>();
+        app.init_resource::<NetSessionNames>();
         app.init_resource::<SubspaceUi>();
         let (server_url, invite_token, player) = match (
             std::env::var("SOUNDING_SERVER"),
@@ -166,8 +173,51 @@ fn join_allowed(phase: Phase, pad_released: bool) -> bool {
     !pad_released || matches!(phase, Phase::Recovery)
 }
 
-/// The panel body (pure — WI 1203): one row per subspace + the outcome line.
-fn panel_text(rows: Option<&Vec<SubspaceTelemetry>>, notice: &str) -> String {
+/// Renders a holding session legibly (pure — WI 1220): the player name from
+/// the registry map, a short session id when unmapped, "unheld" when none.
+fn holder_display(authority: Option<&str>, names: &[(String, String)]) -> String {
+    match authority {
+        None => "unheld".to_string(),
+        Some(sess) => names
+            .iter()
+            .find(|(id, _)| id == sess)
+            .map(|(_, player)| player.clone())
+            .unwrap_or_else(|| format!("session {}", &sess[..8.min(sess.len())])),
+    }
+}
+
+/// The ghost label's hand-off suffix (pure — WI 1220): "held by <player>"
+/// only when the holder is someone other than the vessel's owner (the
+/// interesting case); quiet otherwise.
+fn label_holder_suffix(
+    owner: &str,
+    authority: Option<&str>,
+    names: &[(String, String)],
+) -> Option<String> {
+    let sess = authority?;
+    let display = holder_display(Some(sess), names);
+    (display != owner).then(|| format!("held by {display}"))
+}
+
+/// The panel's vessels section rows (pure — WI 1220): one line per visible
+/// ghost — name, owner, holder.
+fn vessel_lines(peers: &[PeerTelemetry], names: &[(String, String)]) -> Vec<String> {
+    peers
+        .iter()
+        .map(|p| {
+            format!(
+                "  {} · {} · {}",
+                p.name,
+                p.player,
+                holder_display(p.authority.as_deref(), names)
+            )
+        })
+        .collect()
+}
+
+/// The panel body (pure — WI 1203; WI 1220 adds the vessels section): one row
+/// per subspace, one per visible vessel, + the outcome line.
+fn panel_text(rows: Option<&Vec<SubspaceTelemetry>>, vessels: &[String], notice: &str) -> String {
     let mut s = String::from("SUBSPACES (F9)\n");
     match rows {
         None => s.push_str("  (not connected)\n"),
@@ -193,6 +243,13 @@ fn panel_text(rows: Option<&Vec<SubspaceTelemetry>>, notice: &str) -> String {
                     r.members.join(", "),
                 ));
             }
+        }
+    }
+    if !vessels.is_empty() {
+        s.push_str("VESSELS\n");
+        for line in vessels {
+            s.push_str(line);
+            s.push('\n');
         }
     }
     if !notice.is_empty() {
@@ -358,6 +415,7 @@ fn net_track(
     settings: Res<NetSettings>,
     mut peers: ResMut<NetPeers>,
     mut subspaces: ResMut<NetSubspaces>,
+    mut names: ResMut<NetSessionNames>,
     mut ui: ResMut<SubspaceUi>,
     keys: Res<ButtonInput<KeyCode>>,
     mut debug: MessageReader<DebugCommand>,
@@ -370,7 +428,7 @@ fn net_track(
     // Local (subspace) time + materialization advance, every frame; take any
     // pending join outcome (single-consumer) and note the session for the
     // reconnect rider.
-    let (views, connected, subspace_rows_now, join_result, session_now) = {
+    let (views, connected, subspace_rows_now, join_result, lock_result, session_names, session_now) = {
         let mut shared = handle.shared.lock().expect("net shared");
         shared.local_time = t;
         shared.ghosts.advance(t);
@@ -378,6 +436,16 @@ fn net_track(
             .registry
             .as_ref()
             .map(|reg| subspace_rows(reg, shared.subspace_id.as_deref(), t));
+        let session_names: Vec<(String, String)> = shared
+            .registry
+            .as_ref()
+            .map(|reg| {
+                reg.sessions
+                    .iter()
+                    .map(|s| (s.id.clone(), s.player.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let session_now = match &shared.status {
             SyncStatus::Connected { session_id } => Some(session_id.clone()),
             _ => None,
@@ -387,9 +455,12 @@ fn net_track(
             matches!(shared.status, SyncStatus::Connected { .. }),
             rows,
             shared.join_result.take(),
+            shared.lock_result.take(),
+            session_names,
             session_now,
         )
     };
+    names.0 = session_names;
 
     // Reconnect rider (WI 1203 B5): a changed session id means the worker
     // re-handshook and replayed a possibly-stale anchor — re-anchor at the
@@ -408,8 +479,35 @@ fn net_track(
     // the J key means the nearest-ahead one. Rails-scoped.
     let mut requested: Option<String> = None;
     for cmd in debug.read() {
-        if let DebugCommand::JoinSubspace { subspace_id } = cmd {
-            requested = Some(subspace_id.clone());
+        match cmd {
+            DebugCommand::JoinSubspace { subspace_id } => {
+                requested = Some(subspace_id.clone());
+            }
+            // The hand-off ops (WI 1220): fire-and-report — the worker runs
+            // the wire call; the outcome lands in `lock_result` next frames.
+            DebugCommand::ClaimVessel { vessel_id } => {
+                ui.notice = format!("claim: requested {vessel_id}…");
+                handle.send(SyncCommand::Claim {
+                    vessel_id: vessel_id.clone(),
+                });
+            }
+            DebugCommand::ReleaseVessel { vessel_id } => {
+                ui.notice = format!("release: requested {vessel_id}…");
+                handle.send(SyncCommand::Release {
+                    vessel_id: vessel_id.clone(),
+                });
+            }
+            DebugCommand::TransferVessel {
+                vessel_id,
+                to_session,
+            } => {
+                ui.notice = format!("transfer: requested {vessel_id} → {to_session}…");
+                handle.send(SyncCommand::Transfer {
+                    vessel_id: vessel_id.clone(),
+                    to_session: to_session.clone(),
+                });
+            }
+            _ => {}
         }
     }
     if keys.just_pressed(KeyCode::KeyJ) {
@@ -469,6 +567,14 @@ fn net_track(
         Some(Err(message)) => {
             ui.notice = format!("join refused: {message}");
         }
+        None => {}
+    }
+
+    // A lock-op outcome (WI 1220): success and rejection are both one legible
+    // notice line (the server's message rides through verbatim on rejection).
+    match lock_result {
+        Some(Ok(done)) => ui.notice = done,
+        Some(Err(message)) => ui.notice = format!("lock op refused: {message}"),
         None => {}
     }
 
@@ -533,6 +639,7 @@ fn net_track(
                 live: p.record.live,
                 stamp: p.record.stamp,
                 stale: p.stale,
+                authority: p.record.authority.clone(),
             })
             .collect()
     });
@@ -677,6 +784,7 @@ fn spawn_ghost(
 /// (name · player · live/parked · staleness).
 fn net_labels(
     link: Res<NetLink>,
+    names: Res<NetSessionNames>,
     flight: Option<Res<ScenarioFlight>>,
     camera: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     ghosts: Query<(&NetGhost, &GlobalTransform)>,
@@ -717,6 +825,15 @@ fn net_labels(
                     "parked".to_string()
                 };
                 text.0 = format!("{} · {} · {state}", view.record.name, view.record.owner);
+                // The hand-off suffix (WI 1220): only when held by a
+                // non-owner — the interesting case.
+                if let Some(suffix) = label_holder_suffix(
+                    &view.record.owner,
+                    view.record.authority.as_deref(),
+                    &names.0,
+                ) {
+                    text.0.push_str(&format!(" · {suffix}"));
+                }
             }
             Err(_) => *visibility = Visibility::Hidden,
         }
@@ -729,6 +846,8 @@ fn net_subspace_panel(
     mut commands: Commands,
     ui: Res<SubspaceUi>,
     rows: Res<NetSubspaces>,
+    peers: Res<NetPeers>,
+    names: Res<NetSessionNames>,
     mut panel: Query<(&mut Text, &mut Visibility), With<NetSubspacePanel>>,
 ) {
     let Ok((mut text, mut vis)) = panel.single_mut() else {
@@ -755,7 +874,12 @@ fn net_subspace_panel(
         return;
     }
     *vis = Visibility::Visible;
-    text.0 = panel_text(rows.0.as_ref(), &ui.notice);
+    let vessels = peers
+        .0
+        .as_deref()
+        .map(|p| vessel_lines(p, &names.0))
+        .unwrap_or_default();
+    text.0 = panel_text(rows.0.as_ref(), &vessels, &ui.notice);
 }
 
 #[cfg(test)]
@@ -820,12 +944,66 @@ mod tests {
             members: vec!["alice".into()],
             ours: true,
         }];
-        let s = panel_text(Some(&rows), "joined!");
+        let s = panel_text(Some(&rows), &[], "joined!");
         assert!(s.contains("abcdef12") && s.contains("t=1500s") && s.contains("100x"));
         assert!(s.contains("+320s") && s.contains("[alice]") && s.contains("<< OURS"));
         assert!(s.contains("joined!") && s.contains("J join nearest-ahead"));
-        let empty = panel_text(None, "");
+        assert!(!s.contains("VESSELS"), "no vessels section when empty");
+        let empty = panel_text(None, &[], "");
         assert!(empty.contains("(not connected)") && !empty.contains("  \n"));
+    }
+
+    /// WI 1220: holder rendering — player name via the registry map, short
+    /// session id unmapped, "unheld" when authority is absent.
+    #[test]
+    fn holder_display_maps_names_and_degrades() {
+        let names = vec![("sess-1234567890".to_string(), "bob".to_string())];
+        assert_eq!(holder_display(Some("sess-1234567890"), &names), "bob");
+        assert_eq!(
+            holder_display(Some("sess-unknown-xyz"), &names),
+            "session sess-unk"
+        );
+        assert_eq!(holder_display(None, &names), "unheld");
+    }
+
+    /// WI 1220: the label suffix appears only for a non-owner holder.
+    #[test]
+    fn label_suffix_only_for_foreign_holders() {
+        let names = vec![
+            ("s-alice".to_string(), "alice".to_string()),
+            ("s-bob".to_string(), "bob".to_string()),
+        ];
+        // Held by the owner: quiet.
+        assert_eq!(label_holder_suffix("alice", Some("s-alice"), &names), None);
+        // Held by someone else: announced.
+        assert_eq!(
+            label_holder_suffix("alice", Some("s-bob"), &names),
+            Some("held by bob".to_string())
+        );
+        // Unheld: quiet.
+        assert_eq!(label_holder_suffix("alice", None, &names), None);
+    }
+
+    /// WI 1220: the panel's vessels section — one line per ghost with the
+    /// holder rendered, and the section header only when rows exist.
+    #[test]
+    fn panel_vessels_section_renders_holders() {
+        let names = vec![("s-bob".to_string(), "bob".to_string())];
+        let peers = vec![PeerTelemetry {
+            vessel_id: "v-1".into(),
+            name: "Ranger".into(),
+            player: "alice".into(),
+            live: false,
+            stamp: 10.0,
+            stale: 0.0,
+            authority: Some("s-bob".into()),
+        }];
+        let lines = vessel_lines(&peers, &names);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("Ranger") && lines[0].contains("alice"));
+        assert!(lines[0].contains("bob"));
+        let s = panel_text(None, &lines, "");
+        assert!(s.contains("VESSELS") && s.contains("Ranger"));
     }
 
     /// WI 1202: the registry snapshot → telemetry rows mapping (pure).

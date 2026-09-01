@@ -81,6 +81,19 @@ pub enum DebugCommand {
     /// `crate::net`'s adapter (its own reader); lenient no-op in scenes
     /// without a net link. The `[agent]` instrument for the M2 join flow.
     JoinSubspace { subspace_id: String },
+    /// Claim an unheld vessel's authority (WI 1220): applied by `crate::net`
+    /// (its own reader); lenient no-op without a net link. With
+    /// `ReleaseVessel`/`TransferVessel`, the `[agent]` instrument for the M3
+    /// hand-off flow.
+    ClaimVessel { vessel_id: String },
+    /// Release a held vessel's authority (WI 1220; posture as `ClaimVessel`).
+    ReleaseVessel { vessel_id: String },
+    /// Atomically transfer a held vessel to a named live session (WI 1220;
+    /// posture as `ClaimVessel`).
+    TransferVessel {
+        vessel_id: String,
+        to_session: String,
+    },
     /// Set debug overlays; `None` fields are left unchanged.
     SetOverlay {
         #[serde(default)]
@@ -305,8 +318,11 @@ pub fn apply_debug_commands(
             // Sun commands are consumed by `crate::sun_rig::apply_sun` (its own
             // reader on the same message); nothing camera-side to do here.
             DebugCommand::SetSun { .. } => {}
-            // Join commands are consumed by `crate::net` (WI 1203).
+            // Join + lock commands are consumed by `crate::net` (WI 1203/1220).
             DebugCommand::JoinSubspace { .. } => {}
+            DebugCommand::ClaimVessel { .. }
+            | DebugCommand::ReleaseVessel { .. }
+            | DebugCommand::TransferVessel { .. } => {}
             DebugCommand::SetOverlay { .. } => unreachable!("handled above"),
         }
     }
