@@ -364,8 +364,52 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
             let now = Instant::now();
             if now.duration_since(l.last_heartbeat).as_secs_f64() >= config.heartbeat_period {
                 l.last_heartbeat = now;
-                let result = client.heartbeat(&l.session.session_token);
+                let token = l.session.session_token.clone();
+                let result = client.heartbeat(&token);
                 drop_on_auth_error(result, &mut live, &shared);
+                // R1 drift re-anchor (WI 1222, harness finding): the server
+                // *derives* a subspace's time as anchor + rate × wall — a
+                // client whose sim runs below wall speed (a throttled window,
+                // a laggy machine) floats above its own clock and eventually
+                // fails forward-only guards it should pass. Re-reporting the
+                // anchor at the true local time on the heartbeat cadence (the
+                // design's R1 wording) bounds the drift. **Singleton
+                // subspaces only**: re-anchoring a shared subspace would move
+                // every member's derived clock (whose time-stream it is is a
+                // recorded open question for the shared case).
+                if live.is_some() {
+                    let (local_time, singleton) = {
+                        match shared.lock() {
+                            Ok(s) => {
+                                let singleton = match (&s.subspace_id, &s.registry) {
+                                    (Some(id), Some(reg)) => reg
+                                        .subspaces
+                                        .iter()
+                                        .find(|sub| sub.id == *id)
+                                        .is_some_and(|sub| sub.members.len() <= 1),
+                                    _ => false,
+                                };
+                                (s.local_time, singleton)
+                            }
+                            Err(_) => (0.0, false),
+                        }
+                    };
+                    if singleton {
+                        if let Some((reported, rate)) = current_anchor {
+                            // `>=`, not `>`: an equal-time report re-bases the
+                            // server's wall reference (the store accepts it),
+                            // which is exactly what bounds the drift for a
+                            // fully stalled clock too.
+                            if local_time >= reported {
+                                let result = client.anchor(&token, local_time, rate);
+                                if result.is_ok() {
+                                    current_anchor = Some((local_time, rate));
+                                }
+                                drop_on_auth_error(result, &mut live, &shared);
+                            }
+                        }
+                    }
+                }
             }
         }
         if let Some(l) = &mut live {
