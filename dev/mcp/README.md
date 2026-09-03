@@ -50,7 +50,7 @@ Per project convention, registering tooling into your Claude config is left to y
 ```sh
 claude mcp add sounding --scope user \
   --env SOUNDING_BUS_URL=http://127.0.0.1:8787 \
-  -- python3 /home/dave/Documents/projects/project_brown_pants/dev/mcp/sounding_mcp.py
+  -- python3 /home/dave/Documents/projects/sounding/dev/mcp/sounding_mcp.py
 ```
 
 (`--` separates Claude's own flags from the command to run.) Verify with `claude mcp list`.
@@ -61,7 +61,7 @@ claude mcp add sounding --scope user \
 ```sh
 claude mcp add-json sounding --scope user '{
   "command": "python3",
-  "args": ["/home/dave/Documents/projects/project_brown_pants/dev/mcp/sounding_mcp.py"],
+  "args": ["/home/dave/Documents/projects/sounding/dev/mcp/sounding_mcp.py"],
   "env": { "SOUNDING_BUS_URL": "http://127.0.0.1:8787" }
 }'
 ```
@@ -73,7 +73,7 @@ Or edit `~/.claude.json` (or a project `.mcp.json`) by hand — *this* is where 
   "mcpServers": {
     "sounding": {
       "command": "python3",
-      "args": ["/home/dave/Documents/projects/project_brown_pants/dev/mcp/sounding_mcp.py"],
+      "args": ["/home/dave/Documents/projects/sounding/dev/mcp/sounding_mcp.py"],
       "env": { "SOUNDING_BUS_URL": "http://127.0.0.1:8787" }
     }
   }

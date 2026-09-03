@@ -1,6 +1,6 @@
 # Sounding — repo docs
 
-Map of where things live. This repo (`project_brown_pants`) is the **code**; the **planning/backlog**
+Map of where things live. This repo (`sounding`) is the **code**; the **planning/backlog**
 lives in the workflow ticket tree (a separate location), and this folder points to both.
 
 ## In this repo (code-adjacent docs)

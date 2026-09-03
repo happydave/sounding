@@ -1,4 +1,4 @@
-# Sounding (project_brown_pants)
+# Sounding
 
 A KSP-inspired space-flight sandbox in Rust + Bevy, built as an academic exercise.
 This is the **code** repo. The **design and planning** live in the `tickets` repo at
