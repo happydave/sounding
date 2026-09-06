@@ -3,10 +3,12 @@
 //! publish/fetch, and the ghost store — shared by the windowed app's adapter
 //! plugin and the WI 858 headless resident participant.
 //!
-//! Wire contract: `sounding_server`'s `router.rs` module docs (protocol v3).
-//! Design: `tickets/docs/projects/sounding/multiplayer/design.md`.
+//! Wire contract: `sounding_server`'s `router.rs` module docs (protocol v4).
+//! Design: `tickets/docs/projects/sounding/multiplayer/design.md` and the M4
+//! amendment `design-m4.md` (WI 1331: the push channel, engagements,
+//! presences, the adjudicator role).
 //!
-//! Three layers, deliberately separable:
+//! Layers, deliberately separable:
 //! - [`NetClient`] — thin blocking protocol calls (one HTTP request each).
 //! - [`GhostStore`] — the pure materialization state: per remote vessel a
 //!   *shown* record (newest received with stamp ≤ local time) plus an optional
@@ -14,6 +16,9 @@
 //!   future is never shown) and continuity (a behind-observer's view doesn't
 //!   blink out when the owner updates from its future — the newest-per-vessel
 //!   server store would otherwise make the vessel vanish for them).
+//! - [`PresenceStore`] (WI 1331) — the live-motion overlay: per engaged remote
+//!   vessel the newest motion frame, dead-reckoned to local time; never truth.
+//! - [`PushLink`] (WI 1331) — the push socket on its own thread.
 //! - [`SyncHandle`] — the background worker owning **all** blocking I/O:
 //!   handshake → anchor → heartbeat/fetch cadence → queued publishes, with
 //!   backoff + automatic re-handshake on lease loss; state shared through a
@@ -21,17 +26,26 @@
 
 pub mod ghost;
 pub mod participant;
+pub mod presence;
+pub mod push;
 pub mod sync;
 
 pub use ghost::{GhostStore, PeerView};
+pub use presence::{PresenceState, PresenceStore};
+pub use push::PushLink;
 pub use sync::{SyncCommand, SyncHandle, SyncStatus};
 
 use serde::Deserialize;
+use sounding_sim::engagement::{Assignment, EngagementInfo};
 use sounding_sim::vessel::{MotionState, VesselExport, VesselRecord};
 
-/// The protocol version this client speaks (must match the server's).
-/// v3 (WI 1221): the FTL export/import ops.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// The protocol version this client speaks (must be within the server's
+/// accepted range). v4 (WI 1331): the push channel + engagements.
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// The wildcard content identity (WI 1331): a content-less session (the
+/// adjudicator) that fits any universe and never pins one.
+pub const WILDCARD_CONTENT: &str = "*";
 
 /// Connection + identity configuration for one session.
 #[derive(Clone, Debug)]
@@ -107,12 +121,16 @@ pub struct SessionInfo {
     pub session_id: String,
     /// Secret bearer token.
     pub session_token: String,
+    /// The server's push-channel port, when it runs one (WI 1331).
+    pub push_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
 struct HandshakeResp {
     session_id: String,
     session_token: String,
+    #[serde(default)]
+    push_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -145,7 +163,7 @@ pub struct JoinInfo {
     pub rate: f64,
 }
 
-/// One registry subspace row (protocol v2).
+/// One registry subspace row (protocol v2; v4 adds `engagement_id`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct SubspaceView {
     pub id: String,
@@ -154,16 +172,22 @@ pub struct SubspaceView {
     #[serde(default)]
     pub rate: Option<f64>,
     pub members: Vec<MemberView>,
+    /// The engagement living in this subspace, if any (WI 1331).
+    #[serde(default)]
+    pub engagement_id: Option<String>,
 }
 
-/// A subspace member (WI 1201).
+/// A subspace member (WI 1201; v4 adds `drift_s`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct MemberView {
     pub session_id: String,
     pub player: String,
+    /// Seconds behind the subspace's derived clock, if measurable (WI 1331).
+    #[serde(default)]
+    pub drift_s: Option<f64>,
 }
 
-/// One registry session row (protocol v2).
+/// One registry session row (protocol v2; v4 adds `adjudicator`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct SessionView {
     pub id: String,
@@ -173,6 +197,9 @@ pub struct SessionView {
     pub universe_time: Option<f64>,
     #[serde(default)]
     pub rate: Option<f64>,
+    /// Registered as an engagement adjudicator (WI 1331).
+    #[serde(default)]
+    pub adjudicator: bool,
 }
 
 /// The subspace-shaped registry (WI 1201, protocol v2).
@@ -180,6 +207,19 @@ pub struct SessionView {
 pub struct RegistryView {
     pub subspaces: Vec<SubspaceView>,
     pub sessions: Vec<SessionView>,
+}
+
+/// The caller's engagement picture (`GET /engagement`, WI 1331).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct EngagementQueryView {
+    #[serde(default)]
+    pub engagement: Option<EngagementInfo>,
+    #[serde(default)]
+    pub assignment: Option<Assignment>,
+    #[serde(default)]
+    pub refusal: Option<String>,
+    #[serde(default)]
+    pub drift_s: Option<f64>,
 }
 
 /// True iff every motion/stamp value in the record is finite (the pre-encode
@@ -200,7 +240,7 @@ pub fn record_is_finite(record: &VesselRecord) -> bool {
     motion && record.stamp.is_finite()
 }
 
-/// Thin blocking protocol-v2 client: one HTTP request per call. Use from a
+/// Thin blocking protocol client: one HTTP request per call. Use from a
 /// worker thread ([`SyncHandle`]) — never from a frame path.
 pub struct NetClient {
     agent: ureq::Agent,
@@ -276,6 +316,7 @@ impl NetClient {
         Ok(SessionInfo {
             session_id: resp.session_id,
             session_token: resp.session_token,
+            push_port: resp.push_port,
         })
     }
 
@@ -288,7 +329,17 @@ impl NetClient {
 
     /// `POST /heartbeat` — lease renewal.
     pub fn heartbeat(&self, token: &str) -> Result<(), NetError> {
-        self.call("POST", "/heartbeat", Some(token), None)
+        self.heartbeat_at(token, None)
+    }
+
+    /// `POST /heartbeat {local_time}` — lease renewal carrying the local
+    /// (subspace) time, the server's drift basis (WI 1331).
+    pub fn heartbeat_at(&self, token: &str, local_time: Option<f64>) -> Result<(), NetError> {
+        let body = match local_time.filter(|t| t.is_finite()) {
+            Some(t) => serde_json::json!({ "local_time": t }).to_string(),
+            None => "{}".to_string(),
+        };
+        self.call("POST", "/heartbeat", Some(token), Some(body))
             .map(|_| ())
     }
 
@@ -377,7 +428,7 @@ impl NetClient {
         Ok(resp.cursor)
     }
 
-    /// `GET /registry` — the subspace-shaped registry (protocol v2).
+    /// `GET /registry` — the subspace-shaped registry (protocol v2+).
     pub fn registry(&self, token: &str) -> Result<RegistryView, NetError> {
         let text = self.call("GET", "/registry", Some(token), None)?;
         serde_json::from_str(&text).map_err(|e| NetError::Transport(e.to_string()))
@@ -398,5 +449,55 @@ impl NetClient {
         let resp: FetchResp =
             serde_json::from_str(&text).map_err(|e| NetError::Transport(e.to_string()))?;
         Ok((resp.records, resp.cursor))
+    }
+
+    /// `POST /engagement` candidate (WI 1331) — the holder's proximity report
+    /// for `vessel_id`, naming the vessels within the envelope.
+    pub fn candidate(
+        &self,
+        token: &str,
+        vessel_id: &str,
+        near: &[String],
+        explicit: bool,
+    ) -> Result<(), NetError> {
+        let body = serde_json::json!({
+            "op": "candidate",
+            "vessel_id": vessel_id,
+            "near": near,
+            "explicit": explicit,
+        })
+        .to_string();
+        self.call("POST", "/engagement", Some(token), Some(body))
+            .map(|_| ())
+    }
+
+    /// `POST /engagement` leave (WI 1331) — every vessel this session holds
+    /// leaves its engagement.
+    pub fn leave_engagement(&self, token: &str) -> Result<(), NetError> {
+        let body = serde_json::json!({ "op": "leave" }).to_string();
+        self.call("POST", "/engagement", Some(token), Some(body))
+            .map(|_| ())
+    }
+
+    /// `POST /engagement` adjudicate/unadjudicate (WI 1331).
+    pub fn adjudicate(&self, token: &str, on: bool) -> Result<(), NetError> {
+        let op = if on { "adjudicate" } else { "unadjudicate" };
+        let body = serde_json::json!({ "op": op }).to_string();
+        self.call("POST", "/engagement", Some(token), Some(body))
+            .map(|_| ())
+    }
+
+    /// `POST /engagement` dissolve (WI 1331) — the adjudicator ends its
+    /// engagement, naming why.
+    pub fn dissolve(&self, token: &str, reason: &str) -> Result<(), NetError> {
+        let body = serde_json::json!({ "op": "dissolve", "reason": reason }).to_string();
+        self.call("POST", "/engagement", Some(token), Some(body))
+            .map(|_| ())
+    }
+
+    /// `GET /engagement` (WI 1331) — the caller's engagement picture.
+    pub fn engagement(&self, token: &str) -> Result<EngagementQueryView, NetError> {
+        let text = self.call("GET", "/engagement", Some(token), None)?;
+        serde_json::from_str(&text).map_err(|e| NetError::Transport(e.to_string()))
     }
 }

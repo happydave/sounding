@@ -78,6 +78,11 @@ pub struct Telemetry {
     /// is connected. Additive/serde-defaulted.
     #[serde(default)]
     pub subspaces: Option<Vec<SubspaceTelemetry>>,
+    /// The live engagement this client takes part in (WI 1331, M4a): members
+    /// with presence/staleness, adjudicator presence, own drift, the last
+    /// membership event. Present while engaged. Additive/serde-defaulted.
+    #[serde(default)]
+    pub engagement: Option<EngagementTelemetry>,
 }
 
 /// One materialized remote vessel on the bus (WI 857): the data-side view of a
@@ -122,6 +127,65 @@ pub struct SubspaceTelemetry {
     pub members: Vec<String>,
     /// This is the local session's subspace.
     pub ours: bool,
+    /// Per-member drift behind this subspace's derived clock (WI 1331 —
+    /// additive; the WI 1223 measurement made visible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_drift: Option<Vec<MemberDrift>>,
+    /// The engagement living in this subspace, if any (WI 1331 — additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engagement_id: Option<String>,
+}
+
+/// One subspace member's drift on the bus (WI 1331).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MemberDrift {
+    /// Member player name.
+    pub player: String,
+    /// Seconds behind the subspace's derived clock (positive = behind), if
+    /// the server has a report to measure from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_s: Option<f64>,
+}
+
+/// The live engagement on the bus (WI 1331, M4a): the data-side view of the
+/// shared-active-engagement overlay, so M4 scenes are verifiable over the MCP
+/// bridge from data, not pixels.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct EngagementTelemetry {
+    /// Engagement id (server-minted).
+    pub engagement_id: String,
+    /// The subspace it lives in.
+    pub subspace_id: String,
+    /// An adjudicator session is present (always true while it exists — the
+    /// adjudicator's loss dissolves the engagement).
+    pub adjudicator_present: bool,
+    /// Member vessels with their live-presence state.
+    pub members: Vec<EngagementMemberTelemetry>,
+    /// This client's own drift behind the subspace clock, if measurable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_s: Option<f64>,
+    /// The most recent membership event line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<String>,
+}
+
+/// One engagement member on the bus (WI 1331).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct EngagementMemberTelemetry {
+    /// Durable vessel instance id.
+    pub vessel_id: String,
+    /// Holder's player name.
+    pub player: String,
+    /// A live presence (a motion frame) is held for this vessel.
+    pub presence: bool,
+    /// Local seconds since the presence's frame stamp, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_s: Option<f64>,
+    /// The presence's dead-reckoned position `[x, y, z]` (metres, central-body
+    /// frame) at the snapshot time, when one exists — motion is verifiable
+    /// from data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f64; 3]>,
 }
 
 /// The running scenario's readout on the bus (WI 550): which scenario is loaded and
@@ -478,6 +542,7 @@ impl Telemetry {
             scenario: None,
             peers: None,
             subspaces: None,
+            engagement: None,
         }
     }
 
@@ -549,6 +614,13 @@ impl Telemetry {
         self.subspaces = Some(subspaces);
         self
     }
+
+    /// Attach the live-engagement block (WI 1331). Builder-style, mirroring
+    /// the other additive blocks.
+    pub fn with_engagement(mut self, engagement: EngagementTelemetry) -> Self {
+        self.engagement = Some(engagement);
+        self
+    }
 }
 
 #[cfg(test)]
@@ -567,6 +639,8 @@ mod tests {
             ahead_s: Some(320.5),
             members: vec!["alice".into(), "bob".into()],
             ours: true,
+            member_drift: None,
+            engagement_id: None,
         };
         let bare = SubspaceTelemetry {
             subspace_id: "sub-2".into(),
@@ -575,6 +649,8 @@ mod tests {
             ahead_s: None,
             members: vec![],
             ours: false,
+            member_drift: None,
+            engagement_id: None,
         };
         let json = serde_json::to_string(&vec![row.clone(), bare.clone()]).unwrap();
         assert!(!json.contains("universe_time") || json.matches("universe_time").count() == 1);

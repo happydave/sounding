@@ -19,13 +19,24 @@
 //!   heartbeat); idle-past-TTL sessions are swept, releasing their locks with
 //!   the last published record standing.
 
+use crate::engagement::{Candidacy, Engagement, FormationPolicy, FrameSlot, PushStats};
+use sounding_sim::engagement::PushEvent;
 use sounding_sim::vessel::{Fate, MotionState, VesselExport, VesselRecord};
 use std::collections::{BTreeMap, HashMap};
 
 /// The protocol version checked at handshake. Bump on any wire-visible change
 /// to the operations or their shapes (the versioned-public-contract NFR).
-/// v3 (WI 1221): the FTL export/import ops.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// v3 (WI 1221): the FTL export/import ops. v4 (WI 1331): the push channel,
+/// engagements, the adjudicator role, heartbeat-reported time.
+pub const PROTOCOL_VERSION: u32 = 4;
+/// The oldest client version still accepted at handshake (WI 1331): a v3
+/// poll-only client is a legal rails-only citizen that never engages — v4 is
+/// additive over v3 on every shape it shares.
+pub const MIN_PROTOCOL_VERSION: u32 = 3;
+/// The wildcard content identity (WI 1331): accepted against any pinned
+/// identity and never pinning an unpinned store. For sessions with no content
+/// of their own — the adjudicator materializes structure from records.
+pub const WILDCARD_CONTENT: &str = "*";
 
 /// Server configuration (transport-independent parts).
 #[derive(Clone, Debug)]
@@ -98,13 +109,21 @@ pub struct Session {
     /// The id of the subspace this session occupies (always present: a
     /// handshake creates a singleton subspace).
     pub subspace: String,
+    /// The session's most recent reported universe time and the server wall
+    /// it arrived at (anchor reports, heartbeats, accepted frames) — the
+    /// basis of the WI 1223 drift measurement (WI 1331).
+    pub reported: Option<(f64, f64)>,
+    /// Registered as an engagement adjudicator (WI 1331).
+    pub adjudicator: bool,
+    /// The session's fresh proximity candidacy, if any (WI 1331).
+    pub(crate) candidacy: Option<Candidacy>,
 }
 
 /// A stored record with its change sequence (the cursor unit).
 #[derive(Clone, Debug)]
-struct StoredRecord {
-    record: VesselRecord,
-    seq: u64,
+pub(crate) struct StoredRecord {
+    pub(crate) record: VesselRecord,
+    pub(crate) seq: u64,
 }
 
 /// A store operation error: every variant maps to one legible protocol
@@ -160,6 +179,14 @@ pub enum StoreError {
     /// Import onto this universe's departure marker with an *older* state
     /// (WI 1221): the arrival predates the departure — a stale artifact.
     ImportBehindDeparture { arrival: f64, departed: f64 },
+    /// Candidacy for a vessel whose record is not live (WI 1331): only a
+    /// flying craft engages.
+    NotLive,
+    /// Candidacy from a subspace not at rate 1 (WI 1331): engagements run at
+    /// rate 1 — a warping subspace cannot engage.
+    NotRateOne { rate: f64 },
+    /// A dissolve op from a session that is not adjudicating (WI 1331).
+    NotAdjudicator,
 }
 
 impl StoreError {
@@ -221,6 +248,15 @@ impl StoreError {
             StoreError::ImportBehindDeparture { arrival, departed } => format!(
                 "import rejected: the arriving state (stamp {arrival}) predates this universe's departure marker ({departed}) — a stale artifact"
             ),
+            StoreError::NotLive => {
+                "candidacy rejected: the vessel is not flying (record not live)".into()
+            }
+            StoreError::NotRateOne { rate } => format!(
+                "engagements run at rate 1 — a subspace at rate {rate} cannot engage (drop out of warp first)"
+            ),
+            StoreError::NotAdjudicator => {
+                "session is not the adjudicator of an engagement".into()
+            }
         }
     }
 }
@@ -231,13 +267,30 @@ pub struct UniverseStore {
     /// Pinned content identity (from config, or adopted at first handshake).
     content: Option<String>,
     /// Live sessions, keyed by secret token.
-    sessions: HashMap<String, Session>,
+    pub(crate) sessions: HashMap<String, Session>,
     /// Live subspaces, keyed by id (BTreeMap: deterministic listings).
-    subspaces: BTreeMap<String, Subspace>,
+    pub(crate) subspaces: BTreeMap<String, Subspace>,
     /// Newest record per vessel id (BTreeMap: deterministic iteration/saves).
-    records: BTreeMap<String, StoredRecord>,
+    pub(crate) records: BTreeMap<String, StoredRecord>,
     /// Monotonic change cursor; advances only on an accepted record write.
     cursor: u64,
+    // ----- WI 1331 (M4a): ephemeral engagement state; see `engagement.rs` --
+    /// Engagement formation policy (decision record Q1).
+    pub(crate) policy: FormationPolicy,
+    /// Live engagements, keyed by id.
+    pub(crate) engagements: BTreeMap<String, Engagement>,
+    /// Pending formations (subspace id → wall of the last `assign` emission).
+    pub(crate) pending: BTreeMap<String, f64>,
+    /// Newest accepted frame per engaged vessel (dropped on leave/dissolve).
+    pub(crate) frames: HashMap<String, FrameSlot>,
+    /// Membership-event outbox, drained by the transport: (session id, event).
+    pub(crate) events: Vec<(String, PushEvent)>,
+    /// Push-channel counters.
+    pub(crate) push_stats: PushStats,
+    /// Live push connections (reported by the transport hub).
+    pub(crate) push_connections: usize,
+    /// The push listener's port, advertised at handshake.
+    pub(crate) push_port: Option<u16>,
 }
 
 impl UniverseStore {
@@ -251,6 +304,14 @@ impl UniverseStore {
             subspaces: BTreeMap::new(),
             records: BTreeMap::new(),
             cursor: 0,
+            policy: FormationPolicy::Auto,
+            engagements: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            frames: HashMap::new(),
+            events: Vec::new(),
+            push_stats: PushStats::default(),
+            push_connections: 0,
+            push_port: None,
         }
     }
 
@@ -289,6 +350,7 @@ impl UniverseStore {
             .collect();
         for token in expired {
             if let Some(session) = self.sessions.remove(&token) {
+                self.session_left_subspace(&session.id, "lease expired");
                 self.release_all_locks(&session.id);
                 self.leave_subspace(&session.subspace.clone(), &session.id);
             }
@@ -330,7 +392,7 @@ impl UniverseStore {
         player: &str,
         content_identity: &str,
     ) -> Result<(String, String), StoreError> {
-        if protocol_version != PROTOCOL_VERSION {
+        if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol_version) {
             return Err(StoreError::ProtocolMismatch(
                 protocol_version,
                 PROTOCOL_VERSION,
@@ -339,15 +401,19 @@ impl UniverseStore {
         if invite_token != self.config.invite_token {
             return Err(StoreError::BadInvite);
         }
-        match &self.content {
-            Some(expected) if expected != content_identity => {
-                return Err(StoreError::ContentMismatch(
-                    content_identity.to_string(),
-                    expected.clone(),
-                ));
+        // The wildcard (WI 1331) neither checks nor pins: a content-less
+        // session (the adjudicator) fits any universe.
+        if content_identity != WILDCARD_CONTENT {
+            match &self.content {
+                Some(expected) if expected != content_identity => {
+                    return Err(StoreError::ContentMismatch(
+                        content_identity.to_string(),
+                        expected.clone(),
+                    ));
+                }
+                Some(_) => {}
+                None => self.content = Some(content_identity.to_string()),
             }
-            Some(_) => {}
-            None => self.content = Some(content_identity.to_string()),
         }
         let id = uuid::Uuid::new_v4().to_string();
         let token = uuid::Uuid::new_v4().to_string();
@@ -367,6 +433,9 @@ impl UniverseStore {
                 player: player.to_string(),
                 last_seen: now,
                 subspace: subspace_id,
+                reported: None,
+                adjudicator: false,
+                candidacy: None,
             },
         );
         Ok((id, token))
@@ -383,6 +452,7 @@ impl UniverseStore {
         if expired {
             // Expired but not yet swept: sweep it now (locks release, R5).
             let session = self.sessions.remove(token).expect("present");
+            self.session_left_subspace(&session.id, "lease expired");
             self.release_all_locks(&session.id);
             self.leave_subspace(&session.subspace.clone(), &session.id);
             return Err(StoreError::Unauthorized);
@@ -435,6 +505,10 @@ impl UniverseStore {
             wall: now,
             rate,
         });
+        // An anchor report is a reported time (the drift basis, WI 1331).
+        if let Some(s) = self.sessions.get_mut(token) {
+            s.reported = Some((universe_time, now));
+        }
         Ok(())
     }
 
@@ -449,12 +523,17 @@ impl UniverseStore {
     /// caring about membership. Returns the new subspace id.
     pub fn detach(&mut self, now: f64, token: &str) -> Result<String, StoreError> {
         let session_id = self.auth(now, token)?;
-        let old_id = self
-            .sessions
-            .get(token)
-            .expect("just authed")
-            .subspace
-            .clone();
+        // Warp is divergence, divergence is detach — and detach leaves any
+        // engagement (WI 1331).
+        self.session_left_subspace(&session_id, "warped (detached)");
+        Ok(self.move_to_fresh_subspace(token))
+    }
+
+    /// The detach's membership move (no auth, no hooks): leaves the current
+    /// subspace, opens a fresh unanchored singleton, returns its id.
+    fn move_to_fresh_subspace(&mut self, token: &str) -> String {
+        let session_id = self.sessions.get(token).expect("present").id.clone();
+        let old_id = self.sessions.get(token).expect("present").subspace.clone();
         self.leave_subspace(&old_id, &session_id);
         let new_id = uuid::Uuid::new_v4().to_string();
         self.subspaces.insert(
@@ -462,11 +541,26 @@ impl UniverseStore {
             Subspace {
                 id: new_id.clone(),
                 anchor: None,
-                members: vec![session_id.clone()],
+                members: vec![session_id],
             },
         );
-        self.sessions.get_mut(token).expect("present").subspace = new_id.clone();
-        Ok(new_id)
+        let s = self.sessions.get_mut(token).expect("present");
+        s.subspace = new_id.clone();
+        s.reported = None; // a fresh time-stream: the next report declares it
+        new_id
+    }
+
+    /// A server-initiated detach by public session id (WI 1331 demotion): the
+    /// same membership move as [`Self::detach`], without auth or hooks (the
+    /// caller has already removed the member from its engagement). `None` if
+    /// the session is unknown.
+    pub(crate) fn detach_session_id(&mut self, session_id: &str) -> Option<String> {
+        let token = self
+            .sessions
+            .iter()
+            .find(|(_, s)| s.id == session_id)
+            .map(|(t, _)| t.clone())?;
+        Some(self.move_to_fresh_subspace(&token))
     }
 
     /// Joins the target subspace (WI 1201): membership movement plus the
@@ -512,13 +606,18 @@ impl UniverseStore {
                 target_time,
             });
         }
+        self.session_left_subspace(&session_id, "joined another subspace");
         self.leave_subspace(&own_id, &session_id);
         self.subspaces
             .get_mut(subspace_id)
             .expect("checked above")
             .members
             .push(session_id);
-        self.sessions.get_mut(token).expect("present").subspace = subspace_id.to_string();
+        let s = self.sessions.get_mut(token).expect("present");
+        s.subspace = subspace_id.to_string();
+        // A reported time belongs to one time-stream: the joiner reports anew
+        // (its clock jumps forward client-side) before any drift is measured.
+        s.reported = None;
         Ok((subspace_id.to_string(), target_time, target_anchor.rate))
     }
 
@@ -546,7 +645,25 @@ impl UniverseStore {
 
     /// Explicit lease renewal (a no-op beyond the `auth` it performs).
     pub fn heartbeat(&mut self, now: f64, token: &str) -> Result<(), StoreError> {
-        self.auth(now, token).map(|_| ())
+        self.heartbeat_at(now, token, None)
+    }
+
+    /// Lease renewal carrying the client's local (subspace) time (WI 1331):
+    /// the drift basis for sessions that send no frames. The subspace anchor
+    /// is **never** re-based by it — a shared clock is nobody's to drag.
+    pub fn heartbeat_at(
+        &mut self,
+        now: f64,
+        token: &str,
+        local_time: Option<f64>,
+    ) -> Result<(), StoreError> {
+        self.auth(now, token)?;
+        if let Some(t) = local_time.filter(|t| t.is_finite()) {
+            if let Some(s) = self.sessions.get_mut(token) {
+                s.reported = Some((t, now));
+            }
+        }
+        Ok(())
     }
 
     /// The registry: every live session with its derived current time (R1),
@@ -636,8 +753,15 @@ impl UniverseStore {
         record.subspace = subspace;
         self.cursor += 1;
         let seq = self.cursor;
+        let dropped = record.is_tombstone() || !record.live;
+        let vessel_id = record.vessel_id.clone();
         self.records
-            .insert(record.vessel_id.clone(), StoredRecord { record, seq });
+            .insert(vessel_id.clone(), StoredRecord { record, seq });
+        if dropped {
+            // Landed/recovered/destroyed: not a live craft — it leaves any
+            // engagement (WI 1331).
+            self.vessel_dropped(&vessel_id, "record no longer live");
+        }
         Ok(self.cursor)
     }
 
@@ -687,6 +811,7 @@ impl UniverseStore {
         self.cursor += 1;
         let stored = self.records.get_mut(vessel_id).expect("just mutated");
         stored.seq = self.cursor;
+        self.vessel_dropped(vessel_id, "authority released");
         Ok(())
     }
 
@@ -760,6 +885,7 @@ impl UniverseStore {
         self.cursor += 1;
         let stored = self.records.get_mut(vessel_id).expect("just mutated");
         stored.seq = self.cursor;
+        self.vessel_dropped(vessel_id, "authority transferred");
         Ok(())
     }
 
@@ -812,6 +938,7 @@ impl UniverseStore {
         self.cursor += 1;
         let stored = self.records.get_mut(vessel_id).expect("just mutated");
         stored.seq = self.cursor;
+        self.vessel_dropped(vessel_id, "departed");
         Ok(artifact)
     }
 

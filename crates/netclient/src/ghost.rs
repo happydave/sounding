@@ -55,6 +55,12 @@ impl GhostStore {
         self.ghosts.remove(vessel_id);
     }
 
+    /// True when `vessel_id` was registered as our own (WI 1331: the worker
+    /// tells an own-vessel `left` event from a peer's).
+    pub fn is_own(&self, vessel_id: &str) -> bool {
+        self.own.contains(vessel_id)
+    }
+
     /// Ingests a fetched record at local time `t`. Own vessels are skipped;
     /// stale-or-equal duplicates are idempotent (newest stamp wins per slot).
     pub fn ingest(&mut self, record: VesselRecord, t: f64) {

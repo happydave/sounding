@@ -7,17 +7,31 @@
 //! refetched — ghost ingest is idempotent, and this is what makes a server
 //! restart (runtime-only cursors) transparent.
 //!
+//! **WI 1331 (M4a):** the worker also owns the **push link** (opened lazily
+//! by the first candidacy/adjudication, re-opened after a re-handshake),
+//! drains its inbox on every tick into the [`PresenceStore`] and the event
+//! log, polls `GET /engagement` on the fetch cadence, sends heartbeats with
+//! the local time (the server's drift basis), and applies membership events —
+//! notably `demoted`: adopt the fresh subspace, drop presences, re-anchor at
+//! the true local time.
+//!
 //! The caller (frame system or headless loop) communicates through
 //! [`SyncCommand`]s and polls the shared state: connection status, the ghost
 //! store, and its own **local time**, which the caller writes each tick (the
-//! subspace time ghosts materialize against).
+//! subspace time ghosts and presences materialize against).
 
 use crate::ghost::GhostStore;
+use crate::presence::PresenceStore;
+use crate::push::{push_url, PushLink};
 use crate::{JoinInfo, NetClient, NetConfig, NetError, RegistryView, SessionInfo};
+use sounding_sim::engagement::{Assignment, EngagementInfo, MotionFrame, PushEvent};
 use sounding_sim::vessel::VesselRecord;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Bounded event-log depth in [`SyncShared::push_events`].
+const EVENT_LOG: usize = 32;
 
 /// Commands from the caller to the worker.
 #[derive(Debug)]
@@ -50,6 +64,24 @@ pub enum SyncCommand {
         vessel_id: String,
         to_session: String,
     },
+    /// A live-motion frame for our vessel (WI 1331): sent over the push link
+    /// while it is open; dropped otherwise (frames are ephemeral by design).
+    Frame(Box<MotionFrame>),
+    /// The holder's proximity candidacy (WI 1331): opens the push link first
+    /// (formation events need a socket to land on), then posts.
+    Candidate {
+        vessel_id: String,
+        near: Vec<String>,
+        explicit: bool,
+    },
+    /// Leave our engagement (WI 1331).
+    LeaveEngagement,
+    /// Register as an adjudicator (WI 1331); opens the push link first.
+    Adjudicate,
+    /// Unregister as an adjudicator (WI 1331).
+    Unadjudicate,
+    /// As the adjudicator, dissolve the engagement naming why (WI 1331).
+    Dissolve { reason: String },
     /// Drop the session and open a fresh one (a new scenario attempt = a new
     /// subspace: new session id, fresh anchor history — the plan-review fix).
     NewSession,
@@ -100,6 +132,23 @@ pub struct SyncShared {
     /// `Err` = the server's legible rejection (or "not connected").
     /// **Single-consumer**: the caller `take()`s it, like [`Self::join_result`].
     pub lock_result: Option<Result<String, String>>,
+    /// The engagement we take part in (WI 1331), from events + polls.
+    pub engagement: Option<EngagementInfo>,
+    /// The live-motion overlay (WI 1331): presences of engaged remote vessels.
+    pub presences: PresenceStore,
+    /// Our own drift behind the subspace clock (WI 1331), from the server.
+    pub drift_s: Option<f64>,
+    /// A pending formation for an idle adjudicator (WI 1331).
+    /// **Single-consumer**: the adjudicator `take()`s it.
+    pub assignment: Option<Assignment>,
+    /// Why our fresh candidacy has not formed anything (WI 1331).
+    pub refusal: Option<String>,
+    /// The most recent membership-event line (WI 1331).
+    pub last_event: Option<String>,
+    /// Recent membership-event lines, oldest first, bounded (WI 1331).
+    pub push_events: Vec<String>,
+    /// The push link is open (WI 1331).
+    pub push_open: bool,
 }
 
 /// A running sync worker: command sender + shared state.
@@ -122,6 +171,14 @@ impl SyncHandle {
             registry: None,
             join_result: None,
             lock_result: None,
+            engagement: None,
+            presences: PresenceStore::default(),
+            drift_s: None,
+            assignment: None,
+            refusal: None,
+            last_event: None,
+            push_events: Vec::new(),
+            push_open: false,
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         let shared2 = shared.clone();
@@ -153,6 +210,65 @@ struct Live {
     cursor: u64,
     last_heartbeat: Instant,
     last_fetch: Instant,
+    /// The push link, once opened (WI 1331).
+    push: Option<PushLink>,
+}
+
+impl Live {
+    fn push_alive(&self) -> bool {
+        self.push.as_ref().is_some_and(PushLink::is_alive)
+    }
+}
+
+/// Renders one membership event as a log line.
+fn event_line(ev: &PushEvent) -> String {
+    let mut line = ev.name.clone();
+    if let Some(v) = &ev.vessel_id {
+        line.push_str(&format!(" {}", &v[..8.min(v.len())]));
+    }
+    if let Some(d) = ev.drift_s {
+        line.push_str(&format!(" ({d:+.1}s)"));
+    }
+    if let Some(r) = &ev.reason {
+        line.push_str(&format!(" — {r}"));
+    }
+    line
+}
+
+/// Opens the push link for a live session if the server advertises one and
+/// it is not already open. Records why when it cannot.
+fn ensure_push(config: &NetConfig, live: &mut Live, shared: &Arc<Mutex<SyncShared>>) -> bool {
+    if live.push_alive() {
+        return true;
+    }
+    if let Some(old) = live.push.take() {
+        old.close();
+    }
+    let Some(port) = live.session.push_port else {
+        if let Ok(mut s) = shared.lock() {
+            s.last_error = Some("server advertises no push channel (rails-only universe)".into());
+            s.push_open = false;
+        }
+        return false;
+    };
+    let url = push_url(&config.server_url, port);
+    match PushLink::open(&url, &live.session.session_token) {
+        Ok(link) => {
+            live.push = Some(link);
+            if let Ok(mut s) = shared.lock() {
+                s.push_open = true;
+                s.last_error = None;
+            }
+            true
+        }
+        Err(e) => {
+            if let Ok(mut s) = shared.lock() {
+                s.last_error = Some(e);
+                s.push_open = false;
+            }
+            false
+        }
+    }
 }
 
 fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<SyncCommand>) {
@@ -161,6 +277,9 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
     // The latest published record + anchor, replayed after any re-handshake.
     let mut current_record: Option<VesselRecord> = None;
     let mut current_anchor: Option<(f64, f64)> = None;
+    // The push link is wanted once anything engagement-shaped was asked for
+    // (re-opened after a re-handshake).
+    let mut push_wanted = false;
     let mut backoff = Duration::from_millis(250);
     let mut next_attempt = Instant::now();
     let tick = Duration::from_millis(50);
@@ -170,15 +289,26 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
         loop {
             match rx.try_recv() {
                 Ok(SyncCommand::Shutdown) => {
+                    if let Some(l) = live.take() {
+                        if let Some(p) = l.push {
+                            p.close();
+                        }
+                    }
                     if let Ok(mut s) = shared.lock() {
                         s.status = SyncStatus::Stopped;
+                        s.push_open = false;
                     }
                     return;
                 }
                 Ok(SyncCommand::NewSession) => {
-                    live = None;
+                    if let Some(l) = live.take() {
+                        if let Some(p) = l.push {
+                            p.close();
+                        }
+                    }
                     current_record = None;
                     current_anchor = None;
+                    push_wanted = false;
                     next_attempt = Instant::now();
                     if let Ok(mut s) = shared.lock() {
                         s.status = SyncStatus::Connecting(None);
@@ -186,6 +316,12 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                         s.registry = None;
                         s.join_result = None;
                         s.lock_result = None;
+                        s.engagement = None;
+                        s.presences.clear();
+                        s.assignment = None;
+                        s.refusal = None;
+                        s.drift_s = None;
+                        s.push_open = false;
                     }
                 }
                 Ok(SyncCommand::Claim { vessel_id }) => {
@@ -250,6 +386,9 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                         if let Ok(info) = &outcome {
                             s.subspace_id = Some(info.subspace_id.clone());
                             s.last_error = None;
+                            // A move is a fresh time-stream for presences too.
+                            s.presences.clear();
+                            s.engagement = None;
                         }
                         s.join_result = Some(outcome);
                     }
@@ -263,6 +402,8 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                                 if let Ok(mut s) = shared.lock() {
                                     s.subspace_id = Some(id);
                                     s.last_error = None;
+                                    s.presences.clear();
+                                    s.engagement = None;
                                 }
                             }
                             Err(e) => drop_on_auth_error(Err(e), &mut live, &shared),
@@ -299,10 +440,70 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                         );
                     }
                 }
+                Ok(SyncCommand::Frame(frame)) => {
+                    if let Some(l) = &live {
+                        if let Some(p) = &l.push {
+                            if p.is_alive() {
+                                p.send_frame(&frame);
+                            }
+                        }
+                    }
+                }
+                Ok(SyncCommand::Candidate {
+                    vessel_id,
+                    near,
+                    explicit,
+                }) => {
+                    push_wanted = true;
+                    if let Some(l) = &mut live {
+                        if ensure_push(&config, l, &shared) {
+                            let result = client.candidate(
+                                &l.session.session_token,
+                                &vessel_id,
+                                &near,
+                                explicit,
+                            );
+                            drop_on_auth_error(result, &mut live, &shared);
+                        }
+                    }
+                }
+                Ok(SyncCommand::LeaveEngagement) => {
+                    if let Some(l) = &live {
+                        let result = client.leave_engagement(&l.session.session_token);
+                        drop_on_auth_error(result, &mut live, &shared);
+                    }
+                }
+                Ok(SyncCommand::Adjudicate) => {
+                    push_wanted = true;
+                    if let Some(l) = &mut live {
+                        if ensure_push(&config, l, &shared) {
+                            let result = client.adjudicate(&l.session.session_token, true);
+                            drop_on_auth_error(result, &mut live, &shared);
+                        }
+                    }
+                }
+                Ok(SyncCommand::Unadjudicate) => {
+                    if let Some(l) = &live {
+                        let result = client.adjudicate(&l.session.session_token, false);
+                        drop_on_auth_error(result, &mut live, &shared);
+                    }
+                }
+                Ok(SyncCommand::Dissolve { reason }) => {
+                    if let Some(l) = &live {
+                        let result = client.dissolve(&l.session.session_token, &reason);
+                        drop_on_auth_error(result, &mut live, &shared);
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    if let Some(l) = live.take() {
+                        if let Some(p) = l.push {
+                            p.close();
+                        }
+                    }
                     if let Ok(mut s) = shared.lock() {
                         s.status = SyncStatus::Stopped;
+                        s.push_open = false;
                     }
                     return;
                 }
@@ -340,13 +541,21 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                         // arrives with the first registry fetch.
                         s.subspace_id = None;
                         s.registry = None;
+                        s.engagement = None;
+                        s.presences.clear();
+                        s.push_open = false;
                     }
-                    live = Some(Live {
+                    let mut l = Live {
                         session,
                         cursor: 0, // full refetch; ingest is idempotent
                         last_heartbeat: now,
                         last_fetch: now - Duration::from_secs(3600), // fetch now
-                    });
+                        push: None,
+                    };
+                    if push_wanted {
+                        ensure_push(&config, &mut l, &shared);
+                    }
+                    live = Some(l);
                     backoff = Duration::from_millis(250);
                 }
                 Err(e) => {
@@ -365,7 +574,11 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
             if now.duration_since(l.last_heartbeat).as_secs_f64() >= config.heartbeat_period {
                 l.last_heartbeat = now;
                 let token = l.session.session_token.clone();
-                let result = client.heartbeat(&token);
+                let local_time = shared.lock().map(|s| s.local_time).unwrap_or(0.0);
+                // The heartbeat carries the local time (WI 1331): the server's
+                // drift basis for sessions that send no frames. It never
+                // re-bases a shared subspace's anchor.
+                let result = client.heartbeat_at(&token, Some(local_time));
                 drop_on_auth_error(result, &mut live, &shared);
                 // R1 drift re-anchor (WI 1222, harness finding): the server
                 // *derives* a subspace's time as anchor + rate × wall — a
@@ -375,8 +588,9 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                 // anchor at the true local time on the heartbeat cadence (the
                 // design's R1 wording) bounds the drift. **Singleton
                 // subspaces only**: re-anchoring a shared subspace would move
-                // every member's derived clock (whose time-stream it is is a
-                // recorded open question for the shared case).
+                // every member's derived clock — the M4 amendment makes this
+                // permanent (decision 7): a member that cannot keep up is
+                // demoted, never accommodated.
                 if live.is_some() {
                     let (local_time, singleton) = {
                         match shared.lock() {
@@ -431,19 +645,123 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                         match client.registry(&l.session.session_token) {
                             Ok(view) => {
                                 if let Ok(mut s) = shared.lock() {
-                                    s.subspace_id = view
+                                    let own = view
                                         .sessions
                                         .iter()
                                         .find(|row| row.id == l.session.session_id)
                                         .map(|row| row.subspace_id.clone());
+                                    // Our drift from our own member row (WI 1331).
+                                    s.drift_s = own.as_deref().and_then(|sub| {
+                                        view.subspaces
+                                            .iter()
+                                            .find(|row| row.id == sub)
+                                            .and_then(|row| {
+                                                row.members
+                                                    .iter()
+                                                    .find(|m| m.session_id == l.session.session_id)
+                                            })
+                                            .and_then(|m| m.drift_s)
+                                    });
+                                    s.subspace_id = own;
                                     s.registry = Some(view);
                                 }
                             }
                             Err(e) => drop_on_auth_error(Err(e), &mut live, &shared),
                         }
+                        // The engagement picture (WI 1331) rides the same
+                        // cadence: our engagement, an assignment for an idle
+                        // adjudicator, the refusal for an unformed candidacy.
+                        if let Some(l) = &live {
+                            match client.engagement(&l.session.session_token) {
+                                Ok(q) => {
+                                    if let Ok(mut s) = shared.lock() {
+                                        if q.engagement.is_none() && s.engagement.is_some() {
+                                            // The server says we are not engaged: drop
+                                            // the overlay even if the event was missed.
+                                            s.presences.clear();
+                                        }
+                                        s.engagement = q.engagement;
+                                        if q.assignment.is_some() {
+                                            s.assignment = q.assignment;
+                                        }
+                                        s.refusal = q.refusal;
+                                        if q.drift_s.is_some() {
+                                            s.drift_s = q.drift_s;
+                                        }
+                                    }
+                                }
+                                Err(e) => drop_on_auth_error(Err(e), &mut live, &shared),
+                            }
+                        }
                     }
                     Err(e) => drop_on_auth_error(Err(e), &mut live, &shared),
                 }
+            }
+        }
+
+        // 4) Drain the push link every tick (WI 1331): frames → presences,
+        // events → the engagement view + the log (+ the demotion re-anchor).
+        if let Some(l) = &mut live {
+            let drained = l.push.as_ref().map(PushLink::drain);
+            let alive = l.push_alive();
+            if let Some((frames, events)) = drained {
+                let token = l.session.session_token.clone();
+                let mut reanchor: Option<(f64, f64)> = None;
+                if let Ok(mut s) = shared.lock() {
+                    let t = s.local_time;
+                    for frame in frames {
+                        s.presences.ingest(frame, t);
+                    }
+                    for ev in events {
+                        let line = event_line(&ev);
+                        match ev.name.as_str() {
+                            "formed" | "joined" => s.engagement = ev.engagement.clone(),
+                            "left" => {
+                                let own =
+                                    ev.vessel_id.as_deref().is_some_and(|v| s.ghosts.is_own(v));
+                                if own {
+                                    s.engagement = None;
+                                    s.presences.clear();
+                                } else {
+                                    s.engagement = ev.engagement.clone();
+                                    if let Some(v) = &ev.vessel_id {
+                                        s.presences.remove(v);
+                                    }
+                                }
+                            }
+                            "dissolved" => {
+                                s.engagement = None;
+                                s.presences.clear();
+                            }
+                            "demoted" => {
+                                s.subspace_id = ev.subspace_id.clone();
+                                s.engagement = None;
+                                s.presences.clear();
+                                let rate = current_anchor.map(|(_, r)| r).unwrap_or(1.0);
+                                reanchor = Some((s.local_time, rate));
+                            }
+                            "assign" => s.assignment = ev.assignment.clone(),
+                            _ => {}
+                        }
+                        if s.push_events.len() >= EVENT_LOG {
+                            s.push_events.remove(0);
+                        }
+                        s.push_events.push(line.clone());
+                        s.last_event = Some(line);
+                    }
+                    s.push_open = alive;
+                }
+                if let Some((t, rate)) = reanchor {
+                    // Demoted into a fresh unanchored singleton: declare its
+                    // clock at the true local time (always forward-legal).
+                    let result = client.anchor(&token, t, rate);
+                    if result.is_ok() {
+                        current_anchor = Some((t, rate));
+                    }
+                    drop_on_auth_error(result, &mut live, &shared);
+                }
+            } else if let Ok(mut s) = shared.lock() {
+                s.push_open = false;
             }
         }
 
@@ -514,15 +832,25 @@ fn drop_on_auth_error(
             status: 401,
             message,
         }) => {
-            *live = None;
+            if let Some(l) = live.take() {
+                if let Some(p) = l.push {
+                    p.close();
+                }
+            }
             if let Ok(mut s) = shared.lock() {
                 s.status = SyncStatus::Connecting(Some(message));
+                s.push_open = false;
             }
         }
         Err(NetError::Transport(message)) => {
-            *live = None;
+            if let Some(l) = live.take() {
+                if let Some(p) = l.push {
+                    p.close();
+                }
+            }
             if let Ok(mut s) = shared.lock() {
                 s.status = SyncStatus::Connecting(Some(message));
+                s.push_open = false;
             }
         }
         Err(other) => report_op(Err(other), shared),

@@ -94,6 +94,14 @@ pub enum DebugCommand {
         vessel_id: String,
         to_session: String,
     },
+    /// Engage explicitly (WI 1331): flags this session's proximity candidacy
+    /// as a deliberate request — required under the server's `explicit`
+    /// formation policy, a no-op distinction under `auto`. Applied by
+    /// `crate::net` (its own reader); lenient no-op without a net link.
+    Engage {},
+    /// Leave the engagement and drop the explicit flag (WI 1331; posture as
+    /// `Engage`).
+    Disengage {},
     /// Set debug overlays; `None` fields are left unchanged.
     SetOverlay {
         #[serde(default)]
@@ -323,6 +331,8 @@ pub fn apply_debug_commands(
             DebugCommand::ClaimVessel { .. }
             | DebugCommand::ReleaseVessel { .. }
             | DebugCommand::TransferVessel { .. } => {}
+            // Engagement flags are consumed by `crate::net` too (WI 1331).
+            DebugCommand::Engage {} | DebugCommand::Disengage {} => {}
             DebugCommand::SetOverlay { .. } => unreachable!("handled above"),
         }
     }

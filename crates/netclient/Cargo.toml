@@ -18,6 +18,7 @@ serde_json = { workspace = true }
 ureq = "3"
 # f64 vectors for record positions (same glam the sim re-exports).
 glam = { workspace = true }
+tungstenite = "0.30"
 
 [dev-dependencies]
 # In-process server fixture (the WI 856 ephemeral-port pattern).

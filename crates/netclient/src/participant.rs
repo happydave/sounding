@@ -9,12 +9,26 @@
 //! no NPC logic, no autopilot, no reaction to peers beyond logging (NPC
 //! hosting is WI 859's future design pass).
 //!
+//! **WI 1331 (M4a): the adjudicator mode** — the same headless machinery
+//! deployed as the M4 amendment's *exactly one adjudicator*: a vessel-less
+//! session with the wildcard content identity that registers as an
+//! adjudicator, **moves** to wherever a formation is pending (a fresh session
+//! anchored at the target subspace's derived time, then a forward join —
+//! always legal because the time was read strictly before the anchor), and
+//! performs the M4a duties: spatial sanity over the motion feed, the feed
+//! timeout, dissolving loudly on failure. The contact loop is M4b.
+//!
 //! Exit semantics: protocol v1 has no logout **by design** — stopping simply
 //! lets the lease lapse, releasing the vessel's authority with its last record
 //! standing (stale-but-claimable, R5).
 
+use crate::presence::PresenceState;
 use crate::sync::{SyncCommand, SyncHandle, SyncShared, SyncStatus};
 use crate::NetConfig;
+use sounding_sim::engagement::{
+    Assignment, EngagementMember, ADJUDICATOR_FEED_TIMEOUT_S, ENGAGE_RADIUS_M, SANITY_FACTOR,
+    SANITY_WINDOW_S,
+};
 use sounding_sim::frame::WorldPos;
 use sounding_sim::persist::CraftSubgraph;
 use sounding_sim::vessel::{mint_vessel_id, MotionState, VesselRecord};
@@ -42,16 +56,104 @@ pub struct ParticipantConfig {
     pub log: bool,
 }
 
+/// Configuration for the adjudicator mode (WI 1331).
+pub struct AdjudicatorConfig {
+    /// Connection + identity; the content identity should be the wildcard
+    /// (`crate::WILDCARD_CONTENT`) — an adjudicator has no content of its own.
+    pub net: NetConfig,
+    /// Tick period.
+    pub tick: Duration,
+    /// Log status, assignments, sanity verdicts, and events to stdout.
+    pub log: bool,
+    /// Stop on our own when not connected for this long (the bundled child
+    /// must not outlive a killed server); `None` = keep retrying forever.
+    pub exit_on_disconnect: Option<Duration>,
+}
+
 /// A running participant. Dropping without [`ParticipantHandle::shutdown`]
 /// leaves the threads running until process exit (the run-forever binary path).
 pub struct ParticipantHandle {
     /// The minted vessel instance id (printed by the binary; future M3 tests
-    /// claim it by hand).
+    /// claim it by hand). Empty for an adjudicator (it holds no vessel).
     pub vessel_id: String,
     /// The sync worker's shared state (status, ghost store, local time).
     pub shared: Arc<Mutex<SyncShared>>,
     stop: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The adjudicator's move state machine (WI 1331).
+enum Stage {
+    /// Registered; hosting if an engagement exists, else waiting for an
+    /// assignment.
+    Idle,
+    /// A fresh session is being opened for the assignment's subspace.
+    AwaitConnected {
+        target: Assignment,
+        previous_session: Option<String>,
+    },
+    /// The forward join was sent; waiting for its outcome.
+    AwaitJoin { target: Assignment },
+}
+
+/// The adjudicator's M4a sanity verdict (pure): once the sanity window has
+/// passed, every member must have a motion feed and every pair must be within
+/// `SANITY_FACTOR × ENGAGE_RADIUS_M`; after that, a feed silent past the
+/// timeout is reported. `Some(reason)` = dissolve.
+pub fn sanity_verdict(
+    members: &[EngagementMember],
+    presences: &[(String, PresenceState)],
+    since_formed: f64,
+) -> Option<String> {
+    let state = |vessel: &str| {
+        presences
+            .iter()
+            .find(|(id, _)| id == vessel)
+            .map(|(_, s)| s)
+    };
+    let missing: Vec<&str> = members
+        .iter()
+        .filter(|m| state(&m.vessel_id).is_none())
+        .map(|m| m.vessel_id.as_str())
+        .collect();
+    if !missing.is_empty() {
+        if since_formed > SANITY_WINDOW_S {
+            return Some(format!("no motion feed from {}", missing.join(", ")));
+        }
+        return None; // still within the window: wait for the feed
+    }
+    // Every member has a feed: pairwise range check.
+    let limit = SANITY_FACTOR * ENGAGE_RADIUS_M;
+    for i in 0..members.len() {
+        for j in (i + 1)..members.len() {
+            let (a, b) = (
+                state(&members[i].vessel_id).expect("present"),
+                state(&members[j].vessel_id).expect("present"),
+            );
+            if (a.position - b.position).length() > limit {
+                return Some(format!(
+                    "members not within engagement range ({} and {} are {:.0} m apart)",
+                    &members[i].vessel_id[..8.min(members[i].vessel_id.len())],
+                    &members[j].vessel_id[..8.min(members[j].vessel_id.len())],
+                    (a.position - b.position).length()
+                ));
+            }
+        }
+    }
+    if since_formed > SANITY_WINDOW_S {
+        for m in members {
+            let s = state(&m.vessel_id).expect("present");
+            if s.stale > ADJUDICATOR_FEED_TIMEOUT_S {
+                return Some(format!(
+                    "motion feed from {} timed out ({:.1} s silent)",
+                    &m.vessel_id[..8.min(m.vessel_id.len())],
+                    s.stale
+                ));
+            }
+        }
+    }
+    None
 }
 
 impl ParticipantHandle {
@@ -107,7 +209,9 @@ impl ParticipantHandle {
         // The tick loop: wall-clock local time at rate 1, ghost advancement,
         // and (optionally) the soak log.
         let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
+        let finished2 = finished.clone();
         let shared2 = shared.clone();
         let tick = config.tick;
         let log = config.log;
@@ -167,14 +271,264 @@ impl ParticipantHandle {
             // Stop the worker; the lease lapses server-side (no logout op —
             // R5 is the exit path).
             handle.shutdown();
+            finished2.store(true, Ordering::SeqCst);
         });
 
         Self {
             vessel_id,
             shared,
             stop,
+            finished,
             thread: Some(thread),
         }
+    }
+
+    /// Starts the adjudicator (WI 1331): no vessel, wildcard content,
+    /// registers as adjudicator, moves to pending formations, judges spatial
+    /// sanity and the motion feed.
+    pub fn start_adjudicator(config: AdjudicatorConfig) -> Self {
+        let handle = SyncHandle::start(config.net);
+        let shared = handle.shared.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let finished2 = finished.clone();
+        let shared2 = shared.clone();
+        let tick = config.tick;
+        let log = config.log;
+        let exit_after = config.exit_on_disconnect;
+        let thread = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            // Local time = offset + wall: an adjudicator's clock is wall time
+            // shifted to whatever subspace it hosts.
+            let mut offset = 0.0_f64;
+            let mut stage = Stage::Idle;
+            let mut last_status: Option<SyncStatus> = None;
+            let mut registered_session: Option<String> = None;
+            let mut disconnected_since: Option<Instant> = None;
+            let mut formed: Option<(String, Instant)> = None; // (engagement id, when seen)
+            let mut last_event_seen: Option<String> = None;
+            let mut sent_dissolve_for: Option<String> = None;
+            while !stop2.load(Ordering::SeqCst) {
+                let wall = t0.elapsed().as_secs_f64();
+                let (status, assignment, engagement, presences, join_result, last_event, t) = {
+                    let mut s = shared2.lock().expect("adjudicator shared");
+                    // While hosting, the adjudicator's clock follows the
+                    // engagement's feed (the leading member's stamp): it has
+                    // no physics of its own, and members running below wall
+                    // speed must not read as "silent" against a wall clock
+                    // (WI 1331 live-check finding). Otherwise wall time from
+                    // the offset set at the join.
+                    let feed = s
+                        .presences
+                        .vessel_ids()
+                        .iter()
+                        .filter_map(|id| s.presences.frame(id).map(|p| p.frame.stamp))
+                        .fold(None, |acc: Option<f64>, x| {
+                            Some(acc.map_or(x, |a| a.max(x)))
+                        });
+                    let t = match feed {
+                        Some(stamp) if s.engagement.is_some() => {
+                            offset = stamp - wall;
+                            stamp
+                        }
+                        _ => offset + wall,
+                    };
+                    s.local_time = t;
+                    s.ghosts.advance(t);
+                    (
+                        s.status.clone(),
+                        s.assignment.take(),
+                        s.engagement.clone(),
+                        s.presences.all_at(t),
+                        s.join_result.take(),
+                        s.last_event.clone(),
+                        t,
+                    )
+                };
+                if last_status.as_ref() != Some(&status) {
+                    if log {
+                        println!("adjudicator: {status:?}");
+                    }
+                    last_status = Some(status.clone());
+                }
+                if last_event != last_event_seen {
+                    if let (true, Some(line)) = (log, &last_event) {
+                        println!("adjudicator: event — {line}");
+                    }
+                    last_event_seen = last_event;
+                }
+                // Exit-on-disconnect (the bundled child must not outlive a
+                // killed server).
+                let connected = matches!(status, SyncStatus::Connected { .. });
+                match (connected, disconnected_since) {
+                    (true, _) => disconnected_since = None,
+                    (false, None) => disconnected_since = Some(Instant::now()),
+                    (false, Some(since)) => {
+                        if exit_after.is_some_and(|d| since.elapsed() >= d) {
+                            if log {
+                                println!("adjudicator: server gone — exiting");
+                            }
+                            break;
+                        }
+                    }
+                }
+                // Register once per session (a fresh session after a move or a
+                // reconnect needs it again).
+                if let SyncStatus::Connected { session_id } = &status {
+                    if registered_session.as_deref() != Some(session_id.as_str())
+                        && matches!(stage, Stage::Idle)
+                    {
+                        handle.send(SyncCommand::Anchor {
+                            universe_time: t,
+                            rate: 1.0,
+                        });
+                        handle.send(SyncCommand::Adjudicate);
+                        registered_session = Some(session_id.clone());
+                        if log {
+                            println!("adjudicator: registered as {session_id}");
+                        }
+                    }
+                }
+                // The move state machine.
+                stage = match stage {
+                    Stage::Idle => match (assignment, &engagement) {
+                        (Some(target), None) if target.rate == 1.0 => {
+                            if log {
+                                println!(
+                                    "adjudicator: assignment — moving to subspace {} @ t={:.1}s",
+                                    &target.subspace_id[..8.min(target.subspace_id.len())],
+                                    target.universe_time
+                                );
+                            }
+                            let previous_session = match &status {
+                                SyncStatus::Connected { session_id } => Some(session_id.clone()),
+                                _ => None,
+                            };
+                            handle.send(SyncCommand::Unadjudicate);
+                            handle.send(SyncCommand::NewSession);
+                            registered_session = None;
+                            Stage::AwaitConnected {
+                                target,
+                                previous_session,
+                            }
+                        }
+                        (Some(target), None) => {
+                            if log {
+                                println!(
+                                    "adjudicator: declining assignment — subspace rate {} is not 1",
+                                    target.rate
+                                );
+                            }
+                            Stage::Idle
+                        }
+                        _ => Stage::Idle,
+                    },
+                    Stage::AwaitConnected {
+                        target,
+                        previous_session,
+                    } => match &status {
+                        SyncStatus::Connected { session_id }
+                            if previous_session.as_deref() != Some(session_id.as_str()) =>
+                        {
+                            // Anchor at the time read *before* this instant,
+                            // then join forward — always legal.
+                            offset = target.universe_time - wall;
+                            handle.send(SyncCommand::Anchor {
+                                universe_time: target.universe_time,
+                                rate: 1.0,
+                            });
+                            handle.send(SyncCommand::Join {
+                                subspace_id: target.subspace_id.clone(),
+                            });
+                            Stage::AwaitJoin { target }
+                        }
+                        _ => Stage::AwaitConnected {
+                            target,
+                            previous_session,
+                        },
+                    },
+                    Stage::AwaitJoin { target } => match join_result {
+                        Some(Ok(info)) => {
+                            offset = info.universe_time - wall;
+                            if log {
+                                println!(
+                                    "adjudicator: joined {} at t={:.1}s — hosting",
+                                    &info.subspace_id[..8.min(info.subspace_id.len())],
+                                    info.universe_time
+                                );
+                            }
+                            // Re-register in the fresh session (the move
+                            // consumed the earlier registration).
+                            handle.send(SyncCommand::Adjudicate);
+                            if let SyncStatus::Connected { session_id } = &status {
+                                registered_session = Some(session_id.clone());
+                            }
+                            Stage::Idle
+                        }
+                        Some(Err(message)) => {
+                            if log {
+                                println!(
+                                    "adjudicator: join {} refused — {message}",
+                                    &target.subspace_id[..8.min(target.subspace_id.len())]
+                                );
+                            }
+                            handle.send(SyncCommand::Adjudicate);
+                            if let SyncStatus::Connected { session_id } = &status {
+                                registered_session = Some(session_id.clone());
+                            }
+                            Stage::Idle
+                        }
+                        None => Stage::AwaitJoin { target },
+                    },
+                };
+                // Hosting duties: spatial sanity + the feed timeout.
+                match &engagement {
+                    Some(e) => {
+                        let since = match &formed {
+                            Some((id, when)) if *id == e.id => when.elapsed().as_secs_f64(),
+                            _ => {
+                                formed = Some((e.id.clone(), Instant::now()));
+                                sent_dissolve_for = None;
+                                if log {
+                                    println!(
+                                        "adjudicator: hosting engagement {} ({} vessels)",
+                                        &e.id[..8.min(e.id.len())],
+                                        e.members.len()
+                                    );
+                                }
+                                0.0
+                            }
+                        };
+                        if sent_dissolve_for.as_deref() != Some(e.id.as_str()) {
+                            if let Some(reason) = sanity_verdict(&e.members, &presences, since) {
+                                if log {
+                                    println!("adjudicator: dissolving — {reason}");
+                                }
+                                handle.send(SyncCommand::Dissolve { reason });
+                                sent_dissolve_for = Some(e.id.clone());
+                            }
+                        }
+                    }
+                    None => formed = None,
+                }
+                std::thread::sleep(tick);
+            }
+            handle.shutdown();
+            finished2.store(true, Ordering::SeqCst);
+        });
+        Self {
+            vessel_id: String::new(),
+            shared,
+            stop,
+            finished,
+            thread: Some(thread),
+        }
+    }
+
+    /// True once the tick loop has ended on its own (exit-on-disconnect).
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
     }
 
     /// Stops the tick loop and joins everything. The server-side lease then
@@ -184,5 +538,76 @@ impl ParticipantHandle {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{DQuat, DVec3};
+
+    fn member(v: &str) -> EngagementMember {
+        EngagementMember {
+            vessel_id: v.into(),
+            session_id: format!("s-{v}"),
+            player: v.into(),
+        }
+    }
+
+    fn state(x: f64, stale: f64) -> PresenceState {
+        PresenceState {
+            position: DVec3::new(x, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            attitude: DQuat::IDENTITY,
+            angular_velocity: DVec3::ZERO,
+            stale,
+            frozen: false,
+            stamp: 0.0,
+        }
+    }
+
+    /// WI 1331 B6: the adjudicator's pure verdict — waits inside the window,
+    /// reports a missing feed after it, fails out-of-range pairs, and times
+    /// out a silent feed.
+    #[test]
+    fn sanity_verdict_waits_then_reports_missing_range_and_timeout() {
+        let members = [member("aaaaaaaa"), member("bbbbbbbb")];
+        // Within the window with a feed missing: wait.
+        let one = [("aaaaaaaa".to_string(), state(0.0, 0.1))];
+        assert_eq!(sanity_verdict(&members, &one, 1.0), None);
+        // Past the window: the missing feed is named.
+        let v = sanity_verdict(&members, &one, SANITY_WINDOW_S + 1.0).unwrap();
+        assert!(v.contains("no motion feed from bbbbbbbb"), "{v}");
+        // Both present, in range: fine (even inside the window).
+        let near = [
+            ("aaaaaaaa".to_string(), state(0.0, 0.1)),
+            ("bbbbbbbb".to_string(), state(1500.0, 0.1)),
+        ];
+        assert_eq!(sanity_verdict(&members, &near, 1.0), None);
+        // Out of range: named, immediately.
+        let far = [
+            ("aaaaaaaa".to_string(), state(0.0, 0.1)),
+            (
+                "bbbbbbbb".to_string(),
+                state(SANITY_FACTOR * ENGAGE_RADIUS_M + 1.0, 0.1),
+            ),
+        ];
+        let v = sanity_verdict(&members, &far, 0.5).unwrap();
+        assert!(v.contains("not within engagement range"), "{v}");
+        // A feed silent past the timeout, after the window: named.
+        let silent = [
+            ("aaaaaaaa".to_string(), state(0.0, 0.1)),
+            (
+                "bbbbbbbb".to_string(),
+                state(10.0, ADJUDICATOR_FEED_TIMEOUT_S + 0.5),
+            ),
+        ];
+        assert_eq!(
+            sanity_verdict(&members, &silent, 1.0),
+            None,
+            "inside the window: tolerated"
+        );
+        let v = sanity_verdict(&members, &silent, SANITY_WINDOW_S + 1.0).unwrap();
+        assert!(v.contains("timed out"), "{v}");
     }
 }
