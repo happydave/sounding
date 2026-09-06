@@ -52,7 +52,8 @@ use sounding_netclient::{NetConfig, PeerView, PresenceState, SyncCommand, SyncHa
 use sounding_sim::command::Command;
 use sounding_sim::director::ScenarioFlight;
 use sounding_sim::engagement::{
-    MotionFrame, ENGAGE_RADIUS_M, FRAME_PERIOD_S, LEAVE_FACTOR, LEAVE_GRACE_S, SMOOTH_TAU_S,
+    MotionFrame, Verdict, ENGAGE_RADIUS_M, FRAME_PERIOD_S, LEAVE_FACTOR, LEAVE_GRACE_S,
+    SMOOTH_TAU_S,
 };
 use sounding_sim::frame::{FrameId, WorldPos};
 use sounding_sim::persist::CraftSubgraph;
@@ -60,6 +61,7 @@ use sounding_sim::session::{Outcome, Phase};
 use sounding_sim::sim::SimClock;
 use sounding_sim::telemetry::{
     EngagementMemberTelemetry, EngagementTelemetry, MemberDrift, PeerTelemetry, SubspaceTelemetry,
+    VerdictTelemetry,
 };
 use sounding_sim::vessel::{mint_vessel_id, Fate, VesselRecord};
 use std::sync::Mutex;
@@ -107,6 +109,19 @@ struct NetLink {
     last_frame: f64,
     /// Since when every other member has been beyond the leave radius.
     far_since: Option<f64>,
+    /// The last contact verdict seen this engagement (WI 1332; bus-reported).
+    last_verdict: Option<VerdictTelemetry>,
+    /// Verdicts already applied, `(engagement, seq)` — the dedupe key.
+    seen_verdicts: Vec<(String, u64)>,
+    /// An impact routed into the envelope and not yet settled: the session's
+    /// terminal state from *before* it (so the survive/destroy answer is the
+    /// change across the impact) and a frame countdown. `net_track` has no
+    /// ordering constraint against the director's `apply_contact_impacts`, and
+    /// a Bevy message written in frame N is read by a once-per-frame reader by
+    /// the end of frame N+1 whichever way the two are ordered — so the record
+    /// republish and the session read wait two frames, never sampling a body
+    /// the director has not touched yet.
+    pending_impact: Option<(bool, u8)>,
     /// The engagement we were last in (transition edge: leaving republishes).
     last_engagement: Option<String>,
 }
@@ -281,6 +296,29 @@ fn member_labels(row: &SubspaceTelemetry) -> Vec<String> {
             .collect(),
         _ => row.members.clone(),
     }
+}
+
+/// Bounded dedupe memory for applied verdicts.
+const SEEN_VERDICTS: usize = 64;
+
+/// Accepts a verdict once per `(engagement, seq)` (pure — WI 1332): `None`
+/// when already seen; otherwise `Some(outcome)` where the outcome is the one
+/// addressed to `own_vessel` (absent when the verdict concerns other members —
+/// still recorded, nothing applied).
+fn accept_verdict<'v>(
+    seen: &mut Vec<(String, u64)>,
+    verdict: &'v Verdict,
+    own_vessel: &str,
+) -> Option<Option<&'v sounding_sim::engagement::VesselOutcome>> {
+    let key = (verdict.engagement_id.clone(), verdict.seq);
+    if seen.contains(&key) {
+        return None;
+    }
+    if seen.len() >= SEEN_VERDICTS {
+        seen.remove(0);
+    }
+    seen.push(key);
+    Some(verdict.outcome_for(own_vessel))
 }
 
 /// The panel's engagement section (pure — WI 1331): one line per member with
@@ -603,6 +641,9 @@ fn net_start(
                 explicit: false,
                 last_frame: -1.0e9,
                 far_since: None,
+                last_verdict: None,
+                seen_verdicts: Vec::new(),
+                pending_impact: None,
                 last_engagement: None,
             });
         }
@@ -648,10 +689,12 @@ fn net_track(
         presences,
         drift_s,
         last_event,
+        verdicts,
     ) = {
         let mut shared = handle.shared.lock().expect("net shared");
         shared.local_time = t;
         shared.ghosts.advance(t);
+        let verdicts = std::mem::take(&mut shared.verdicts);
         let rows = shared
             .registry
             .as_ref()
@@ -682,6 +725,7 @@ fn net_track(
             shared.presences.all_at(t),
             shared.drift_s,
             shared.last_event.clone(),
+            verdicts,
         )
     };
     names.0 = session_names;
@@ -950,8 +994,81 @@ fn net_track(
         }
     } else if link.last_engagement.is_none() && engaged_id.is_some() {
         ui.notice = "engagement: formed — live motion on".into();
+        link.last_verdict = None;
+        link.seen_verdicts.clear();
     }
-    link.last_engagement = engaged_id;
+    link.last_engagement = engaged_id.clone();
+
+    // Contact verdicts (WI 1332): the outcome addressed to this craft goes
+    // into the command envelope — the director's arm applies it and the
+    // breakage stress proxy judges survival; once it has settled, the record
+    // is republished (the durable trace; a destroyed craft's tombstone follows
+    // from the session mapping). Never a direct body mutation from here.
+    if let Some((was_terminal, settle)) = link.pending_impact {
+        if settle > 0 {
+            link.pending_impact = Some((was_terminal, settle - 1));
+        } else {
+            link.pending_impact = None;
+            // The survive/destroy answer is the director's, read off the
+            // session it decided — not a second run of the stress proxy here,
+            // which would judge the pre-impulse body and could disagree.
+            let destroyed = !was_terminal && flight.session.is_terminal();
+            if let Some(v) = &mut link.last_verdict {
+                v.destroyed = Some(destroyed);
+            }
+            if destroyed {
+                // The phase-transition mapping above has already published the
+                // `Fate::Destroyed` tombstone for this crash — the durable
+                // trace. Republishing here would be a publish against a
+                // tombstoned vessel, which the server rejects.
+                ui.notice = "impact: craft destroyed".into();
+            } else {
+                handle.send(SyncCommand::Publish(Box::new(assemble_record(
+                    &flight,
+                    &link.vessel_id,
+                    &settings.player,
+                    live,
+                    None,
+                ))));
+            }
+        }
+    }
+    for verdict in verdicts {
+        if Some(&verdict.engagement_id) != engaged_id.as_ref() {
+            continue;
+        }
+        let Some(applied) = accept_verdict(&mut link.seen_verdicts, &verdict, &link.vessel_id)
+        else {
+            continue;
+        };
+        if let Some(outcome) = applied {
+            let delta_v = DVec3::from_array(outcome.delta_v);
+            sim_commands.write(Command::ContactImpact {
+                delta_v,
+                angular_impulse: DVec3::from_array(outcome.angular_impulse),
+                contact_force: DVec3::from_array(outcome.contact_force),
+            });
+            // The director applies it within the next frame either way it is
+            // ordered against this system; the republish and the session read
+            // wait that out (one tick down, then act).
+            link.pending_impact = Some((flight.session.is_terminal(), 1));
+            ui.notice = format!("impact #{}: Δv {:.1} m/s", verdict.seq, delta_v.length());
+        }
+        link.last_verdict = Some(VerdictTelemetry {
+            seq: verdict.seq,
+            universe_time: verdict.universe_time,
+            impulse: verdict.impulse,
+            vessels: verdict
+                .outcomes
+                .iter()
+                .map(|o| o.vessel_id.clone())
+                .collect(),
+            applied_to_us: applied.is_some(),
+            delta_v_mps: applied.map(|o| DVec3::from_array(o.delta_v).length()),
+            // Filled on the next frame, once the director has decided.
+            destroyed: None,
+        });
+    }
     drop(handle);
 
     // The subspaces bridge (WI 1202; absent while disconnected/unfetched).
@@ -978,6 +1095,7 @@ fn net_track(
             .collect(),
         drift_s,
         last_event: last_event.clone(),
+        last_verdict: link.last_verdict.clone(),
     });
 
     // The peers bridge (data-side ghosts; absent while disconnected).
@@ -1603,6 +1721,46 @@ mod tests {
         assert!(!all_others_far(&[]));
     }
 
+    /// WI 1332: a verdict is accepted once per `(engagement, seq)`; the
+    /// outcome addressed to our vessel is the one returned (absent when the
+    /// verdict concerns other members).
+    #[test]
+    fn verdicts_dedupe_by_engagement_and_seq_and_select_own_outcome() {
+        let outcome = |id: &str| sounding_sim::engagement::VesselOutcome {
+            vessel_id: id.into(),
+            delta_v: [1.0, 0.0, 0.0],
+            angular_impulse: [0.0; 3],
+            contact_force: [0.0; 3],
+        };
+        let v = Verdict {
+            engagement_id: "e1".into(),
+            seq: 1,
+            universe_time: 10.0,
+            contact_point: [0.0; 3],
+            normal: [1.0, 0.0, 0.0],
+            impulse: 5.0,
+            outcomes: vec![outcome("v-a"), outcome("v-b")],
+        };
+        let mut seen = Vec::new();
+        let first = accept_verdict(&mut seen, &v, "v-a").expect("fresh");
+        assert_eq!(first.map(|o| o.vessel_id.as_str()), Some("v-a"));
+        assert!(accept_verdict(&mut seen, &v, "v-a").is_none(), "duplicate");
+        let mut other = v.clone();
+        other.seq = 2;
+        let second = accept_verdict(&mut seen, &other, "v-z").expect("fresh seq");
+        assert!(
+            second.is_none(),
+            "not addressed to us: recorded, nothing applied"
+        );
+        let mut elsewhere = v.clone();
+        elsewhere.engagement_id = "e2".into();
+        assert!(
+            accept_verdict(&mut seen, &elsewhere, "v-a").is_some(),
+            "keyed by engagement too"
+        );
+        assert_eq!(seen.len(), 3);
+    }
+
     /// WI 1331: the engagement section + the presence label suffix.
     #[test]
     fn engagement_section_and_presence_suffix_render() {
@@ -1635,6 +1793,7 @@ mod tests {
             ],
             drift_s: Some(0.3),
             last_event: Some("joined v-c".into()),
+            last_verdict: None,
         };
         let lines = engagement_lines(&e, "not-a-member");
         let own = engagement_lines(&e, "v-c");

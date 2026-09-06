@@ -24,6 +24,7 @@
 //!   backoff + automatic re-handshake on lease loss; state shared through a
 //!   mutex snapshot the caller polls (frame systems / a headless loop).
 
+pub mod adjudicate;
 pub mod ghost;
 pub mod participant;
 pub mod presence;
@@ -209,7 +210,8 @@ pub struct RegistryView {
     pub sessions: Vec<SessionView>,
 }
 
-/// The caller's engagement picture (`GET /engagement`, WI 1331).
+/// The caller's engagement picture (`GET /engagement`, WI 1331; WI 1332 adds
+/// the last verdict summary).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct EngagementQueryView {
     #[serde(default)]
@@ -220,6 +222,8 @@ pub struct EngagementQueryView {
     pub refusal: Option<String>,
     #[serde(default)]
     pub drift_s: Option<f64>,
+    #[serde(default)]
+    pub last_verdict: Option<sounding_sim::engagement::VerdictSummary>,
 }
 
 /// True iff every motion/stamp value in the record is finite (the pre-encode

@@ -91,6 +91,16 @@ impl GameSession {
         }
     }
 
+    /// The craft was destroyed in flight (WI 1332: a contact verdict's load
+    /// fractured it): from any non-terminal phase straight to `Recovery` with
+    /// `Outcome::Crashed`. Terminal as ever; a no-op once recovered.
+    pub fn destroy(&mut self) {
+        if !self.is_terminal() {
+            self.phase = Phase::Recovery;
+            self.outcome = Outcome::Crashed;
+        }
+    }
+
     /// Whether the session has ended.
     pub fn is_terminal(&self) -> bool {
         matches!(self.phase, Phase::Recovery)

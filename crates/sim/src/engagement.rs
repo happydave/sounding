@@ -47,6 +47,18 @@ pub const SANITY_FACTOR: f64 = 2.0;
 /// A member silent on the motion feed for this long (after the sanity window)
 /// is reported by the adjudicator.
 pub const ADJUDICATOR_FEED_TIMEOUT_S: f64 = 5.0;
+/// Coefficient of restitution for a craft↔craft contact verdict (WI 1332):
+/// inelastic-leaning voxel hulls.
+pub const RESTITUTION: f64 = 0.2;
+/// Contact prediction distance for the adjudicator's narrow phase (WI 1332):
+/// touching/penetrating only.
+pub const CONTACT_PREDICTION_M: f64 = 0.0;
+/// A pair that produced a verdict must be out of contact for this long before
+/// it may produce another (WI 1332 — one verdict per contact event).
+pub const CONTACT_REARM_S: f64 = 0.5;
+/// The window an impulse is spread over to form the contact force the
+/// breakage stress proxy consumes (WI 1332): one frame period.
+pub const IMPACT_FORCE_WINDOW_S: f64 = FRAME_PERIOD_S;
 
 /// One live-motion sample of a vessel: kinematic state stamped with the
 /// sender's **universe time** in an explicit frame — the same currency
@@ -162,8 +174,78 @@ impl PushEvent {
     }
 }
 
+/// One vessel's share of a contact verdict (WI 1332): the kinematic outcome
+/// its holder applies through the command envelope, plus the contact force the
+/// breakage stress proxy judges survival by. World (central-body) frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VesselOutcome {
+    pub vessel_id: String,
+    /// Velocity change, m/s.
+    pub delta_v: [f64; 3],
+    /// Angular impulse about the vessel's centre of mass, kg·m²/s.
+    pub angular_impulse: [f64; 3],
+    /// The contact force transmitted through the structure, N (the impulse
+    /// over [`IMPACT_FORCE_WINDOW_S`]).
+    pub contact_force: [f64; 3],
+}
+
+/// A binding contact verdict (WI 1332; design-m4 D5/D6): the adjudicator's
+/// impulse exchange for one contact event between two engaged vessels,
+/// stamped with **feed time** (the adjudicator's clock follows the members'
+/// feed — never wall time). Relayed to the member holders; each applies its
+/// own [`VesselOutcome`]. Never persisted, never written into a record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Verdict {
+    pub engagement_id: String,
+    /// Per-engagement sequence number (the holder's dedupe key with the id).
+    pub seq: u64,
+    /// Feed time at which the contact was adjudicated.
+    pub universe_time: f64,
+    /// The contact point, metres.
+    pub contact_point: [f64; 3],
+    /// The contact normal: the direction that pushes the first outcome's
+    /// vessel out of the second (unit).
+    pub normal: [f64; 3],
+    /// The impulse magnitude exchanged along the normal, N·s.
+    pub impulse: f64,
+    /// Exactly the two vessels in contact.
+    pub outcomes: Vec<VesselOutcome>,
+}
+
+impl Verdict {
+    /// True iff every numeric field is finite (the R4 hygiene rule applied
+    /// to verdicts).
+    pub fn is_finite(&self) -> bool {
+        self.universe_time.is_finite()
+            && self.impulse.is_finite()
+            && self.contact_point.iter().all(|v| v.is_finite())
+            && self.normal.iter().all(|v| v.is_finite())
+            && self.outcomes.iter().all(|o| {
+                o.delta_v.iter().all(|v| v.is_finite())
+                    && o.angular_impulse.iter().all(|v| v.is_finite())
+                    && o.contact_force.iter().all(|v| v.is_finite())
+            })
+    }
+
+    /// The outcome addressed to `vessel_id`, if any.
+    pub fn outcome_for(&self, vessel_id: &str) -> Option<&VesselOutcome> {
+        self.outcomes.iter().find(|o| o.vessel_id == vessel_id)
+    }
+}
+
+/// The store's observability summary of the last verdict relayed for an
+/// engagement (WI 1332): the server keeps this and nothing else of a verdict.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VerdictSummary {
+    pub seq: u64,
+    pub universe_time: f64,
+    pub impulse: f64,
+    pub vessels: Vec<String>,
+}
+
 /// The push channel's message envelope (JSON text frames, both directions):
-/// `{"kind":"frame","frame":{…}}` or `{"kind":"event","event":{…}}`.
+/// `{"kind":"frame","frame":{…}}`, `{"kind":"event","event":{…}}`, or
+/// `{"kind":"verdict","verdict":{…}}` (WI 1332).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PushMessage {
@@ -172,6 +254,8 @@ pub enum PushMessage {
     Frame { frame: MotionFrame },
     /// A membership event (server → client).
     Event { event: PushEvent },
+    /// A contact verdict (adjudicator → server, relayed to the member holders).
+    Verdict { verdict: Verdict },
 }
 
 #[cfg(test)]

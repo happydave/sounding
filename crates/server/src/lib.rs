@@ -415,6 +415,23 @@ fn push_connection(
                             Err(_) => break,        // session gone: close
                         }
                     }
+                    Ok(PushMessage::Verdict { verdict }) => {
+                        // WI 1332: only the engagement's adjudicator may issue
+                        // one; relayed verbatim to the member holders.
+                        let mut guard = store.lock().expect("store poisoned");
+                        let outcome = guard.ingest_verdict(now, &token, verdict);
+                        // `auth` may sweep an expired session on the way in,
+                        // which can emit membership events (the frame arm
+                        // drains for the same reason).
+                        let events = guard.take_events();
+                        drop(guard);
+                        fan_out_events(&hub, events);
+                        match outcome {
+                            Ok(Ok(targets)) => Some(targets),
+                            Ok(Err(_drop)) => None, // counted in the store
+                            Err(_) => break,        // session gone: close
+                        }
+                    }
                     _ => None, // events are server → client only
                 };
                 if let Some(targets) = relay {

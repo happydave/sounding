@@ -31,8 +31,8 @@
 
 use crate::store::{Session, StoreError, UniverseStore};
 use sounding_sim::engagement::{
-    Assignment, EngagementInfo, EngagementMember, MotionFrame, PushEvent, CANDIDACY_WINDOW_S,
-    DRIFT_BUDGET_S, FRAME_MIN_INTERVAL_S,
+    Assignment, EngagementInfo, EngagementMember, MotionFrame, PushEvent, Verdict, VerdictSummary,
+    CANDIDACY_WINDOW_S, DRIFT_BUDGET_S, FRAME_MIN_INTERVAL_S,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,6 +77,8 @@ pub struct Engagement {
     pub adjudicator: String,
     pub members: Vec<EngagementMember>,
     pub opened_at: f64,
+    /// The last verdict relayed (WI 1332) — the store's only trace of one.
+    pub last_verdict: Option<VerdictSummary>,
 }
 
 impl Engagement {
@@ -115,6 +117,23 @@ pub struct PushStats {
     pub dropped_stale: u64,
     pub dropped_non_finite: u64,
     pub dropped_not_engaged: u64,
+    /// Verdicts relayed to member holders (WI 1332).
+    pub verdicts_relayed: u64,
+    /// Verdicts dropped: not from the engagement's adjudicator, unknown
+    /// engagement, non-member vessel, or non-finite (WI 1332).
+    pub dropped_verdict: u64,
+}
+
+/// Why a verdict was dropped (counted; never fatal to the connection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerdictDrop {
+    /// The sender is not the named engagement's adjudicator (or the
+    /// engagement does not exist).
+    NotAdjudicator,
+    /// An outcome names a vessel that is not a member.
+    NotMember,
+    /// A non-finite value.
+    NonFinite,
 }
 
 /// Why a frame was dropped (counted; never fatal to the connection).
@@ -141,6 +160,8 @@ pub struct EngagementQuery {
     pub refusal: Option<String>,
     /// The session's own drift behind its subspace, if measurable.
     pub drift_s: Option<f64>,
+    /// The engagement's last relayed verdict (WI 1332), if engaged and any.
+    pub last_verdict: Option<VerdictSummary>,
 }
 
 impl UniverseStore {
@@ -428,10 +449,15 @@ impl UniverseStore {
             }
             _ => None,
         };
+        let last_verdict = self
+            .engagement_of_session(&session_id)
+            .and_then(|id| self.engagements.get(&id))
+            .and_then(|e| e.last_verdict.clone());
         Ok(EngagementQuery {
             engagement,
             assignment,
             refusal,
+            last_verdict,
             // Engaged: the lag behind the leading member (what the budget
             // judges); otherwise the anchor-relative drift.
             drift_s: match self.engagement_of_session(&session_id) {
@@ -490,6 +516,55 @@ impl UniverseStore {
         if self.check_member_budget(now, &session_id) {
             return Ok(Ok(Vec::new()));
         }
+        Ok(Ok(targets))
+    }
+
+    /// A contact verdict from an engagement's adjudicator (WI 1332): validated
+    /// (sender is that engagement's adjudicator, every outcome names a member,
+    /// all finite), summarized on the engagement, and relayed to the **member
+    /// holders** — never back to the adjudicator, never into a record. The
+    /// store keeps nothing else of it.
+    pub fn ingest_verdict(
+        &mut self,
+        now: f64,
+        token: &str,
+        verdict: Verdict,
+    ) -> Result<Result<Vec<String>, VerdictDrop>, StoreError> {
+        let session_id = self.auth(now, token)?;
+        if !verdict.is_finite() {
+            self.push_stats.dropped_verdict += 1;
+            return Ok(Err(VerdictDrop::NonFinite));
+        }
+        let Some(e) = self.engagements.get_mut(&verdict.engagement_id) else {
+            self.push_stats.dropped_verdict += 1;
+            return Ok(Err(VerdictDrop::NotAdjudicator));
+        };
+        if e.adjudicator != session_id {
+            self.push_stats.dropped_verdict += 1;
+            return Ok(Err(VerdictDrop::NotAdjudicator));
+        }
+        let members: Vec<&str> = e.members.iter().map(|m| m.vessel_id.as_str()).collect();
+        if verdict.outcomes.is_empty()
+            || verdict
+                .outcomes
+                .iter()
+                .any(|o| !members.contains(&o.vessel_id.as_str()))
+        {
+            self.push_stats.dropped_verdict += 1;
+            return Ok(Err(VerdictDrop::NotMember));
+        }
+        e.last_verdict = Some(VerdictSummary {
+            seq: verdict.seq,
+            universe_time: verdict.universe_time,
+            impulse: verdict.impulse,
+            vessels: verdict
+                .outcomes
+                .iter()
+                .map(|o| o.vessel_id.clone())
+                .collect(),
+        });
+        let targets: Vec<String> = e.members.iter().map(|m| m.session_id.clone()).collect();
+        self.push_stats.verdicts_relayed += 1;
         Ok(Ok(targets))
     }
 
@@ -601,6 +676,7 @@ impl UniverseStore {
                         adjudicator,
                         members,
                         opened_at: self.subspace_time(&subspace, now).unwrap_or(0.0),
+                        last_verdict: None,
                     };
                     let audience = engagement.audience();
                     let mut ev = PushEvent::named("formed");
@@ -916,6 +992,94 @@ mod tests {
             vb,
             subspace,
         }
+    }
+
+    fn verdict(engagement_id: &str, seq: u64, vessels: [&str; 2]) -> Verdict {
+        Verdict {
+            engagement_id: engagement_id.into(),
+            seq,
+            universe_time: 1002.0,
+            contact_point: [0.5, 6.0e6, 0.0],
+            normal: [-1.0, 0.0, 0.0],
+            impulse: 100.0,
+            outcomes: vessels
+                .iter()
+                .map(|v| sounding_sim::engagement::VesselOutcome {
+                    vessel_id: v.to_string(),
+                    delta_v: [1.0, 0.0, 0.0],
+                    angular_impulse: [0.0; 3],
+                    contact_force: [10.0, 0.0, 0.0],
+                })
+                .collect(),
+        }
+    }
+
+    /// WI 1332 B1: a verdict relays only from the engagement's adjudicator,
+    /// only naming members, only finite — to the member holders and never
+    /// back to the adjudicator; the store keeps a summary and counts drops.
+    #[test]
+    fn verdicts_relay_from_the_adjudicator_only_to_the_members() {
+        let mut r = rig(0.0);
+        r.store
+            .candidate(1.0, &r.alice.1, &r.va, vec![r.vb.clone()], false)
+            .unwrap();
+        r.store
+            .candidate(1.5, &r.bob.1, &r.vb, vec![r.va.clone()], false)
+            .unwrap();
+        let id = r.store.engagements()[0].id.clone();
+        // A member forging a verdict.
+        let v = verdict(&id, 1, [&r.va, &r.vb]);
+        assert_eq!(
+            r.store.ingest_verdict(2.0, &r.alice.1, v.clone()).unwrap(),
+            Err(VerdictDrop::NotAdjudicator)
+        );
+        // The adjudicator naming a non-member.
+        assert_eq!(
+            r.store
+                .ingest_verdict(2.0, &r.judge.1, verdict(&id, 1, [&r.va, "v-stranger"]))
+                .unwrap(),
+            Err(VerdictDrop::NotMember)
+        );
+        // Non-finite.
+        let mut bad = v.clone();
+        bad.impulse = f64::NAN;
+        assert_eq!(
+            r.store.ingest_verdict(2.0, &r.judge.1, bad).unwrap(),
+            Err(VerdictDrop::NonFinite)
+        );
+        // An unknown engagement.
+        assert_eq!(
+            r.store
+                .ingest_verdict(2.0, &r.judge.1, verdict("engage-nope", 1, [&r.va, &r.vb]))
+                .unwrap(),
+            Err(VerdictDrop::NotAdjudicator)
+        );
+        assert_eq!(r.store.push_stats().dropped_verdict, 4);
+        assert_eq!(r.store.push_stats().verdicts_relayed, 0);
+        assert!(r.store.engagements()[0].last_verdict.is_none());
+        // The real thing: relayed to alice + bob, not the judge; summarized.
+        let targets: BTreeSet<String> = r
+            .store
+            .ingest_verdict(2.0, &r.judge.1, v)
+            .unwrap()
+            .expect("accepted")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            targets,
+            [r.alice.0.clone(), r.bob.0.clone()].into_iter().collect()
+        );
+        assert_eq!(r.store.push_stats().verdicts_relayed, 1);
+        let summary = r.store.engagements()[0].last_verdict.clone().unwrap();
+        assert_eq!(summary.seq, 1);
+        assert_eq!(summary.universe_time, 1002.0);
+        assert_eq!(summary.vessels, vec![r.va.clone(), r.vb.clone()]);
+        let q = r.store.engagement_query(2.5, &r.bob.1).unwrap();
+        assert_eq!(q.last_verdict.map(|s| s.seq), Some(1));
+        // A non-member session sees no summary.
+        let carol = session(&mut r.store, 2.5, "carol");
+        let q = r.store.engagement_query(2.6, &carol.1).unwrap();
+        assert!(q.last_verdict.is_none());
     }
 
     fn events_named(events: &[(String, PushEvent)], name: &str) -> Vec<(String, PushEvent)> {

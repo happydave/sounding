@@ -22,18 +22,19 @@
 //! lets the lease lapse, releasing the vessel's authority with its last record
 //! standing (stale-but-claimable, R5).
 
+use crate::adjudicate::{judge_pair, BodyView, SideOutcome};
 use crate::presence::PresenceState;
 use crate::sync::{SyncCommand, SyncHandle, SyncShared, SyncStatus};
 use crate::NetConfig;
 use sounding_sim::engagement::{
-    Assignment, EngagementMember, ADJUDICATOR_FEED_TIMEOUT_S, ENGAGE_RADIUS_M, SANITY_FACTOR,
-    SANITY_WINDOW_S,
+    Assignment, EngagementMember, Verdict, VesselOutcome, ADJUDICATOR_FEED_TIMEOUT_S,
+    CONTACT_REARM_S, ENGAGE_RADIUS_M, SANITY_FACTOR, SANITY_WINDOW_S,
 };
 use sounding_sim::frame::WorldPos;
 use sounding_sim::persist::CraftSubgraph;
 use sounding_sim::vessel::{mint_vessel_id, MotionState, VesselRecord};
 use sounding_sim::voxel::VoxelCraft;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -95,6 +96,116 @@ enum Stage {
     },
     /// The forward join was sent; waiting for its outcome.
     AwaitJoin { target: Assignment },
+}
+
+/// The judge's view of one member: its craft placed at its dead-reckoned
+/// state.
+fn body_view<'a>(craft: &'a VoxelCraft, s: &PresenceState) -> BodyView<'a> {
+    BodyView {
+        craft,
+        position: s.position,
+        attitude: s.attitude,
+        velocity: s.velocity,
+        angular_velocity: s.angular_velocity,
+    }
+}
+
+/// One pair's contact-event latch (WI 1332): set by a verdict, cleared once
+/// the pair has been out of contact for [`CONTACT_REARM_S`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PairLatch {
+    pub latched: bool,
+    /// Feed time the pair was last seen in contact.
+    pub last_contact: Option<f64>,
+}
+
+/// What one judging pass covered (WI 1332): how many member pairs could be
+/// evaluated (crafts known + fresh presences on both sides), how many of
+/// those touch, and the verdicts produced.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JudgeReport {
+    pub pairs_evaluated: usize,
+    pub pairs_in_contact: usize,
+    pub verdicts: Vec<Verdict>,
+}
+
+/// The contact judge over an engagement's members (pure; WI 1332): for every
+/// ordered pair with fresh (not frozen) presences and known crafts, asks
+/// [`judge_pair`] at feed time `t`, maintains the latches, and returns the
+/// verdicts produced (engagement id / seq / time left for the caller to
+/// stamp). Frozen presences never produce a verdict — no judgement from
+/// stale data.
+pub fn judge_members(
+    members: &[EngagementMember],
+    presences: &[(String, PresenceState)],
+    crafts: &HashMap<String, VoxelCraft>,
+    latches: &mut HashMap<(String, String), PairLatch>,
+    t: f64,
+) -> JudgeReport {
+    let mut report = JudgeReport::default();
+    for i in 0..members.len() {
+        for j in (i + 1)..members.len() {
+            let (ia, ib) = (&members[i].vessel_id, &members[j].vessel_id);
+            let key = if ia <= ib {
+                (ia.clone(), ib.clone())
+            } else {
+                (ib.clone(), ia.clone())
+            };
+            let (Some(craft_a), Some(craft_b)) = (crafts.get(ia), crafts.get(ib)) else {
+                continue;
+            };
+            let fresh = |id: &str| {
+                presences
+                    .iter()
+                    .find(|(pid, _)| pid == id)
+                    .map(|(_, s)| s)
+                    .filter(|s| !s.frozen)
+            };
+            let (Some(pa), Some(pb)) = (fresh(ia), fresh(ib)) else {
+                continue;
+            };
+            let latch = latches.entry(key).or_default();
+            // Re-arm after enough time out of contact.
+            if latch.latched
+                && latch
+                    .last_contact
+                    .is_some_and(|last| t - last >= CONTACT_REARM_S)
+            {
+                latch.latched = false;
+            }
+            let j = judge_pair(
+                &body_view(craft_a, pa),
+                &body_view(craft_b, pb),
+                latch.latched,
+            );
+            report.pairs_evaluated += 1;
+            if j.contact {
+                report.pairs_in_contact += 1;
+                latch.last_contact = Some(t);
+            }
+            let Some(v) = j.verdict else {
+                continue;
+            };
+            latch.latched = true;
+            latch.last_contact = Some(t);
+            let side = |vessel_id: &str, s: &SideOutcome| VesselOutcome {
+                vessel_id: vessel_id.to_string(),
+                delta_v: s.delta_v.to_array(),
+                angular_impulse: s.angular_impulse.to_array(),
+                contact_force: s.contact_force.to_array(),
+            };
+            report.verdicts.push(Verdict {
+                engagement_id: String::new(),
+                seq: 0,
+                universe_time: t,
+                contact_point: v.contact_point.to_array(),
+                normal: v.normal.to_array(),
+                impulse: v.impulse,
+                outcomes: vec![side(ia, &v.a), side(ib, &v.b)],
+            });
+        }
+    }
+    report
 }
 
 /// The adjudicator's M4a sanity verdict (pure): once the sanity window has
@@ -286,6 +397,8 @@ impl ParticipantHandle {
     /// Starts the adjudicator (WI 1331): no vessel, wildcard content,
     /// registers as adjudicator, moves to pending formations, judges spatial
     /// sanity and the motion feed.
+    /// Runs the adjudicator: registers, follows assignments, hosts
+    /// engagements (sanity + feed timeout + the contact judge).
     pub fn start_adjudicator(config: AdjudicatorConfig) -> Self {
         let handle = SyncHandle::start(config.net);
         let shared = handle.shared.clone();
@@ -309,6 +422,13 @@ impl ParticipantHandle {
             let mut formed: Option<(String, Instant)> = None; // (engagement id, when seen)
             let mut last_event_seen: Option<String> = None;
             let mut sent_dissolve_for: Option<String> = None;
+            // The contact judge's state (WI 1332): per-pair latches keyed by
+            // the ordered vessel pair, the engagement's verdict sequence, and
+            // the members' crafts (from their records) cached per engagement.
+            let mut latches: HashMap<(String, String), PairLatch> = HashMap::new();
+            let mut verdict_seq: u64 = 0;
+            let mut crafts: HashMap<String, VoxelCraft> = HashMap::new();
+            let mut last_coverage: Option<(usize, usize, usize)> = None;
             while !stop2.load(Ordering::SeqCst) {
                 let wall = t0.elapsed().as_secs_f64();
                 let (status, assignment, engagement, presences, join_result, last_event, t) = {
@@ -336,6 +456,25 @@ impl ParticipantHandle {
                     };
                     s.local_time = t;
                     s.ghosts.advance(t);
+                    // The members' crafts, from their visible records (the
+                    // judge needs the geometry; the record is its source).
+                    if let Some(e) = &s.engagement {
+                        for m in &e.members {
+                            if !crafts.contains_key(&m.vessel_id) {
+                                if let Some(view) = s
+                                    .ghosts
+                                    .visible(t)
+                                    .into_iter()
+                                    .find(|g| g.record.vessel_id == m.vessel_id)
+                                {
+                                    crafts.insert(
+                                        m.vessel_id.clone(),
+                                        view.record.structure.craft.clone(),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     (
                         s.status.clone(),
                         s.assignment.take(),
@@ -509,8 +648,55 @@ impl ParticipantHandle {
                                 sent_dissolve_for = Some(e.id.clone());
                             }
                         }
+                        // The contact judge (WI 1332): every member pair with
+                        // fresh presences and known crafts, at feed time.
+                        if since == 0.0 {
+                            latches.clear();
+                            verdict_seq = 0;
+                        }
+                        let report =
+                            judge_members(&e.members, &presences, &crafts, &mut latches, t);
+                        let coverage = (
+                            report.pairs_evaluated,
+                            report.pairs_in_contact,
+                            crafts.len(),
+                        );
+                        if log && last_coverage != Some(coverage) {
+                            println!(
+                                "adjudicator: judging {} pair(s), {} in contact ({} of {} crafts known)",
+                                coverage.0,
+                                coverage.1,
+                                coverage.2,
+                                e.members.len()
+                            );
+                            last_coverage = Some(coverage);
+                        }
+                        for verdict in report.verdicts {
+                            verdict_seq += 1;
+                            let verdict = Verdict {
+                                engagement_id: e.id.clone(),
+                                seq: verdict_seq,
+                                universe_time: t,
+                                ..verdict
+                            };
+                            if log {
+                                println!(
+                                    "adjudicator: verdict #{} — {} ↔ {} impulse {:.0} N·s at t={:.2}s",
+                                    verdict.seq,
+                                    verdict.outcomes[0].vessel_id,
+                                    verdict.outcomes[1].vessel_id,
+                                    verdict.impulse,
+                                    verdict.universe_time
+                                );
+                            }
+                            handle.send(SyncCommand::Verdict(Box::new(verdict)));
+                        }
                     }
-                    None => formed = None,
+                    None => {
+                        formed = None;
+                        latches.clear();
+                        crafts.clear();
+                    }
                 }
                 std::thread::sleep(tick);
             }
@@ -564,6 +750,86 @@ mod tests {
             frozen: false,
             stamp: 0.0,
         }
+    }
+
+    /// WI 1332 B2: the judge over a member list — one verdict per contact
+    /// event (latched while overlapping, re-armed once the pair has been apart
+    /// for `CONTACT_REARM_S`), and never a judgement from a frozen presence or
+    /// a member whose craft is not yet known.
+    #[test]
+    fn judge_members_latches_per_contact_event_and_skips_stale_or_unknown() {
+        use sounding_sim::voxel::{Material, Voxel};
+        let mut craft = VoxelCraft::new(1.0);
+        craft.voxels.push(Voxel {
+            cell: glam::IVec3::ZERO,
+            material: Material::ALUMINIUM,
+        });
+        let members = vec![member("v-a"), member("v-b")];
+        let mut crafts = HashMap::new();
+        crafts.insert("v-a".to_string(), craft.clone());
+        crafts.insert("v-b".to_string(), craft.clone());
+        // Overlapping and closing.
+        let closing = |x: f64, vx: f64| PresenceState {
+            position: DVec3::new(x, 0.0, 0.0),
+            velocity: DVec3::new(vx, 0.0, 0.0),
+            ..state(x, 0.0)
+        };
+        let touching = vec![
+            ("v-a".to_string(), closing(0.0, 2.0)),
+            ("v-b".to_string(), closing(0.8, -2.0)),
+        ];
+        let mut latches = HashMap::new();
+
+        let first = judge_members(&members, &touching, &crafts, &mut latches, 100.0);
+        assert_eq!(first.pairs_evaluated, 1);
+        assert_eq!(first.pairs_in_contact, 1);
+        assert_eq!(first.verdicts.len(), 1, "the contact event is judged once");
+
+        // Still overlapping a moment later: latched, no second verdict.
+        let again = judge_members(&members, &touching, &crafts, &mut latches, 100.1);
+        assert_eq!(again.pairs_in_contact, 1);
+        assert!(again.verdicts.is_empty(), "latched: {:?}", again.verdicts);
+
+        // Apart (no contact) — the latch re-arms only after the interval.
+        let apart = vec![
+            ("v-a".to_string(), closing(0.0, 2.0)),
+            ("v-b".to_string(), closing(50.0, -2.0)),
+        ];
+        judge_members(&members, &apart, &crafts, &mut latches, 100.2);
+        let too_soon = judge_members(&members, &touching, &crafts, &mut latches, 100.3);
+        assert!(too_soon.verdicts.is_empty(), "inside the re-arm interval");
+        judge_members(&members, &apart, &crafts, &mut latches, 100.4);
+        let rearmed = judge_members(
+            &members,
+            &touching,
+            &crafts,
+            &mut latches,
+            100.4 + CONTACT_REARM_S + 0.1,
+        );
+        assert_eq!(rearmed.verdicts.len(), 1, "a fresh contact event is judged");
+
+        // A frozen presence is never judged (no verdict from stale data).
+        let frozen = vec![
+            ("v-a".to_string(), closing(0.0, 2.0)),
+            (
+                "v-b".to_string(),
+                PresenceState {
+                    frozen: true,
+                    ..closing(0.8, -2.0)
+                },
+            ),
+        ];
+        let mut fresh_latches = HashMap::new();
+        let r = judge_members(&members, &frozen, &crafts, &mut fresh_latches, 200.0);
+        assert_eq!(r.pairs_evaluated, 0, "frozen ⇒ not evaluated");
+        assert!(r.verdicts.is_empty());
+
+        // A member whose craft is unknown yet (record not visible) is skipped.
+        let mut one_craft = HashMap::new();
+        one_craft.insert("v-a".to_string(), craft);
+        let r = judge_members(&members, &touching, &one_craft, &mut fresh_latches, 200.0);
+        assert_eq!(r.pairs_evaluated, 0, "unknown craft ⇒ not evaluated");
+        assert!(r.verdicts.is_empty());
     }
 
     /// WI 1331 B6: the adjudicator's pure verdict — waits inside the window,

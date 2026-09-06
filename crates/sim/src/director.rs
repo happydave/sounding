@@ -902,12 +902,60 @@ impl Plugin for DirectorPlugin {
                 (
                     apply_spawn_scenario,
                     apply_flight_commands,
+                    apply_contact_impacts,
                     step_scenario_flight,
                     step_vessel_flooding,
                     evaluate_missions,
                 )
                     .chain(),
             );
+    }
+}
+
+/// Applies a contact verdict's outcome to the active flight (WI 1332,
+/// multiplayer M4b): the adjudicated velocity change and angular impulse go
+/// into the body, then the breakage stress proxy judges the contact force —
+/// a fracture destroys the craft (the session ends `Recovery/Crashed`; the
+/// director has no fragment handling — WI 701's line). Its own arm, like
+/// `SetGear`: the command reaches the body and the session, outside
+/// `apply_command`'s reach. A terminal session ignores impacts.
+fn apply_contact_impacts(
+    mut reader: MessageReader<Command>,
+    flight: Option<ResMut<ScenarioFlight>>,
+) {
+    let Some(mut flight) = flight else {
+        return;
+    };
+    for cmd in reader.read() {
+        let Command::ContactImpact {
+            delta_v,
+            angular_impulse,
+            contact_force,
+        } = cmd
+        else {
+            continue;
+        };
+        if flight.session.is_terminal() {
+            continue;
+        }
+        flight.body.velocity += *delta_v;
+        flight.body.angular_momentum += *angular_impulse;
+        let destroyed =
+            crate::breakage::fracture_on_impact(&flight.craft.voxels, &flight.body, *contact_force)
+                .is_some();
+        if destroyed {
+            flight.session.destroy();
+            bevy_log::warn!(
+                "contact impact destroyed the craft (|F| = {:.0} N)",
+                contact_force.length()
+            );
+        } else {
+            bevy_log::info!(
+                "contact impact applied: Δv {:.2} m/s, |F| = {:.0} N — holds",
+                delta_v.length(),
+                contact_force.length()
+            );
+        }
     }
 }
 
@@ -1148,6 +1196,74 @@ mod tests {
         assert_eq!(spawn.missions.len(), 1);
         assert_eq!(spawn.missions[0].id, "first-hop");
         assert_eq!(flight.missions[0].state, MissionState::Active);
+    }
+
+    /// WI 1332 (M4b): a contact verdict's outcome is command-routed into the
+    /// flight body, and the breakage stress proxy decides survival — a gentle
+    /// load holds, a crushing one ends the session `Recovery/Crashed`.
+    #[test]
+    fn contact_impact_is_command_routed_and_judged_by_the_stress_proxy() {
+        let mut app = App::new();
+        app.add_plugins(bevy_time::TimePlugin);
+        app.init_resource::<SimClock>();
+        app.add_plugins(crate::command::FlightControlPlugin);
+        app.add_plugins(DirectorPlugin);
+        // A two-cell column: the stress proxy needs a bond to cut (a single
+        // node can never be severed).
+        let mut payload = spawn_payload();
+        payload.craft.voxels.push(crate::voxel::Voxel {
+            cell: IVec3::new(0, 1, 0),
+            material: crate::voxel::Material::COMPOSITE,
+        });
+        app.world_mut().resource_mut::<PendingSpawn>().0 = Some(payload);
+        app.world_mut().write_message(Command::SpawnScenario);
+        app.update();
+        app.world_mut().write_message(Command::SetPaused(true));
+        app.update();
+        let v0 = app.world().resource::<ScenarioFlight>().body.velocity;
+
+        // A gentle impact: the velocity change lands; the craft holds.
+        let delta_v = DVec3::new(0.3, 0.5, 0.0);
+        app.world_mut().write_message(Command::ContactImpact {
+            delta_v,
+            angular_impulse: DVec3::ZERO,
+            contact_force: DVec3::new(0.0, 10.0, 0.0),
+        });
+        app.update();
+        {
+            let flight = app.world().resource::<ScenarioFlight>();
+            assert!(
+                (flight.body.velocity - (v0 + delta_v)).length() < 1e-9,
+                "Δv applied: {} vs {}",
+                flight.body.velocity,
+                v0 + delta_v
+            );
+            assert!(!flight.session.is_terminal(), "a gentle load holds");
+        }
+
+        // A crushing impact: the stress proxy fractures the craft — destroyed.
+        app.world_mut().write_message(Command::ContactImpact {
+            delta_v: DVec3::ZERO,
+            angular_impulse: DVec3::ZERO,
+            contact_force: DVec3::new(0.0, 1.0e12, 0.0),
+        });
+        app.update();
+        let flight = app.world().resource::<ScenarioFlight>();
+        assert!(flight.session.is_terminal(), "destroyed ⇒ terminal");
+        assert_eq!(flight.session.outcome, crate::session::Outcome::Crashed);
+
+        // Terminal sessions ignore further impacts (no double-apply).
+        let v_end = flight.body.velocity;
+        app.world_mut().write_message(Command::ContactImpact {
+            delta_v: DVec3::new(100.0, 0.0, 0.0),
+            angular_impulse: DVec3::ZERO,
+            contact_force: DVec3::ZERO,
+        });
+        app.update();
+        assert_eq!(
+            app.world().resource::<ScenarioFlight>().body.velocity,
+            v_end
+        );
     }
 
     /// Advances the paused app by `seconds` of sim time through the WI 643

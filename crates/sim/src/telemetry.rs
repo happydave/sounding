@@ -167,6 +167,31 @@ pub struct EngagementTelemetry {
     /// The most recent membership event line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event: Option<String>,
+    /// The engagement's last contact verdict (WI 1332), additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verdict: Option<VerdictTelemetry>,
+}
+
+/// The last contact verdict on the bus (WI 1332): what the adjudicator
+/// decided and whether it addressed this craft.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct VerdictTelemetry {
+    /// Per-engagement sequence number.
+    pub seq: u64,
+    /// Feed time the contact was adjudicated at.
+    pub universe_time: f64,
+    /// Impulse magnitude exchanged, N·s.
+    pub impulse: f64,
+    /// The vessels in contact.
+    pub vessels: Vec<String>,
+    /// This craft was one of them and applied its outcome.
+    pub applied_to_us: bool,
+    /// This craft's velocity change magnitude, m/s (when applied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_v_mps: Option<f64>,
+    /// The breakage stress proxy's answer for this craft (when applied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destroyed: Option<bool>,
 }
 
 /// One engagement member on the bus (WI 1331).

@@ -9,7 +9,7 @@
 //! Nothing here is persisted; the inbox is newest-per-vessel for frames and a
 //! bounded queue for events (the leak lesson, client side).
 
-use sounding_sim::engagement::{MotionFrame, PushEvent, PushMessage};
+use sounding_sim::engagement::{MotionFrame, PushEvent, PushMessage, Verdict};
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::TcpStream;
@@ -31,6 +31,8 @@ pub struct Inbox {
     pub frames: HashMap<String, MotionFrame>,
     /// Membership events in arrival order (bounded).
     pub events: VecDeque<PushEvent>,
+    /// Contact verdicts in arrival order (bounded; WI 1332).
+    pub verdicts: VecDeque<Verdict>,
 }
 
 /// Builds the push URL from the configured server URL's host and the
@@ -119,12 +121,23 @@ impl PushLink {
         }
     }
 
-    /// Takes everything received since the last drain.
-    pub fn drain(&self) -> (Vec<MotionFrame>, Vec<PushEvent>) {
+    /// Queues a verdict for sending (the adjudicator's path; WI 1332).
+    pub fn send_verdict(&self, verdict: &Verdict) {
+        if let Ok(text) = serde_json::to_string(&PushMessage::Verdict {
+            verdict: verdict.clone(),
+        }) {
+            let _ = self.tx.send(text);
+        }
+    }
+
+    /// Takes everything received since the last drain: frames, events,
+    /// verdicts.
+    pub fn drain(&self) -> (Vec<MotionFrame>, Vec<PushEvent>, Vec<Verdict>) {
         let mut inbox = self.inbox.lock().expect("push inbox");
         let frames: Vec<MotionFrame> = inbox.frames.drain().map(|(_, f)| f).collect();
         let events: Vec<PushEvent> = inbox.events.drain(..).collect();
-        (frames, events)
+        let verdicts: Vec<Verdict> = inbox.verdicts.drain(..).collect();
+        (frames, events, verdicts)
     }
 
     /// False once the socket closed or failed (the worker re-opens on demand).
@@ -173,6 +186,12 @@ fn link_loop(
                                 inbox.events.pop_front();
                             }
                             inbox.events.push_back(event);
+                        }
+                        PushMessage::Verdict { verdict } => {
+                            if inbox.verdicts.len() >= EVENT_QUEUE {
+                                inbox.verdicts.pop_front();
+                            }
+                            inbox.verdicts.push_back(verdict);
                         }
                     }
                 }

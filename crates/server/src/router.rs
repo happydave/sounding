@@ -81,8 +81,11 @@
 //!   caller's own drift.
 //! - `GET /status` → `{protocol_version, sessions, subspaces, vessels, cursor,
 //!   content_identity, engagements, push: {connections, frames_relayed,
-//!   dropped_rate, dropped_stale, dropped_non_finite, dropped_not_engaged}}`
-//!   (authenticated — it enumerates the universe).
+//!   dropped_rate, dropped_stale, dropped_non_finite, dropped_not_engaged,
+//!   verdicts_relayed, dropped_verdict}}` (authenticated — it enumerates the
+//!   universe). `GET /engagement` also carries `last_verdict: {seq,
+//!   universe_time, impulse, vessels}?` (WI 1332) — the store's only trace of
+//!   a verdict.
 //!
 //! **The push channel** (WI 1331; not an HTTP route): a WebSocket on the
 //! advertised `push_port`, path `/push`, authenticated by the same
@@ -90,9 +93,15 @@
 //! `sim::engagement::PushMessage`: `{"kind":"frame","frame":{…}}` from a
 //! vessel's holder while engaged (relayed verbatim to the engagement's other
 //! members + adjudicator; dropped + counted when not the holder / not engaged
-//! / non-finite / stale / over the rate cap) and `{"kind":"event","event":
-//! {name: formed|joined|left|demoted|dissolved|assign, …}}` from the server.
-//! Nothing on it is persisted or fetchable historically.
+//! / non-finite / stale / over the rate cap), `{"kind":"event","event":
+//! {name: formed|joined|left|demoted|dissolved|assign, …}}` from the server,
+//! and (WI 1332) `{"kind":"verdict","verdict":{engagement_id, seq,
+//! universe_time, contact_point, normal, impulse, outcomes: [{vessel_id,
+//! delta_v, angular_impulse, contact_force}]}}` — accepted only from that
+//! engagement's adjudicator, naming members only, finite (else dropped +
+//! counted as `dropped_verdict`), relayed verbatim to the member holders and
+//! never back to the adjudicator. Nothing on it is persisted or fetchable
+//! historically.
 
 use crate::store::{StoreError, UniverseStore, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
@@ -519,6 +528,7 @@ pub fn handle_request(
                             "assignment": q.assignment,
                             "refusal": q.refusal,
                             "drift_s": q.drift_s,
+                            "last_verdict": q.last_verdict,
                         })
                         .to_string(),
                     ),
@@ -545,6 +555,8 @@ pub fn handle_request(
                                     "dropped_stale": push.dropped_stale,
                                     "dropped_non_finite": push.dropped_non_finite,
                                     "dropped_not_engaged": push.dropped_not_engaged,
+                                    "verdicts_relayed": push.verdicts_relayed,
+                                    "dropped_verdict": push.dropped_verdict,
                                 },
                             })
                             .to_string(),

@@ -24,7 +24,9 @@ use crate::ghost::GhostStore;
 use crate::presence::PresenceStore;
 use crate::push::{push_url, PushLink};
 use crate::{JoinInfo, NetClient, NetConfig, NetError, RegistryView, SessionInfo};
-use sounding_sim::engagement::{Assignment, EngagementInfo, MotionFrame, PushEvent};
+use sounding_sim::engagement::{
+    Assignment, EngagementInfo, MotionFrame, PushEvent, Verdict, VerdictSummary,
+};
 use sounding_sim::vessel::VesselRecord;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -82,6 +84,10 @@ pub enum SyncCommand {
     Unadjudicate,
     /// As the adjudicator, dissolve the engagement naming why (WI 1331).
     Dissolve { reason: String },
+    /// As the adjudicator, issue a contact verdict over the push link
+    /// (WI 1332); dropped when the link is not open (verdicts are ephemeral —
+    /// the pair stays latched on the adjudicator's side regardless).
+    Verdict(Box<Verdict>),
     /// Drop the session and open a fresh one (a new scenario attempt = a new
     /// subspace: new session id, fresh anchor history — the plan-review fix).
     NewSession,
@@ -149,7 +155,18 @@ pub struct SyncShared {
     pub push_events: Vec<String>,
     /// The push link is open (WI 1331).
     pub push_open: bool,
+    /// Contact verdicts received and not yet applied (WI 1332), oldest first,
+    /// bounded. **Single-consumer**: the caller takes them.
+    pub verdicts: Vec<Verdict>,
+    /// Verdicts this session issued as an adjudicator (WI 1332).
+    pub verdicts_sent: u64,
+    /// The server's summary of the engagement's last verdict (WI 1332), from
+    /// the engagement poll.
+    pub last_verdict: Option<VerdictSummary>,
 }
+
+/// Bounded verdict inbox depth in [`SyncShared::verdicts`].
+const VERDICT_INBOX: usize = 16;
 
 /// A running sync worker: command sender + shared state.
 pub struct SyncHandle {
@@ -179,6 +196,9 @@ impl SyncHandle {
             last_event: None,
             push_events: Vec::new(),
             push_open: false,
+            verdicts: Vec::new(),
+            verdicts_sent: 0,
+            last_verdict: None,
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         let shared2 = shared.clone();
@@ -494,6 +514,18 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                         drop_on_auth_error(result, &mut live, &shared);
                     }
                 }
+                Ok(SyncCommand::Verdict(verdict)) => {
+                    if let Some(l) = &live {
+                        if let Some(p) = &l.push {
+                            if p.is_alive() {
+                                p.send_verdict(&verdict);
+                                if let Ok(mut s) = shared.lock() {
+                                    s.verdicts_sent += 1;
+                                }
+                            }
+                        }
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if let Some(l) = live.take() {
@@ -688,6 +720,7 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
                                         if q.drift_s.is_some() {
                                             s.drift_s = q.drift_s;
                                         }
+                                        s.last_verdict = q.last_verdict;
                                     }
                                 }
                                 Err(e) => drop_on_auth_error(Err(e), &mut live, &shared),
@@ -704,13 +737,19 @@ fn worker_loop(config: NetConfig, shared: Arc<Mutex<SyncShared>>, rx: Receiver<S
         if let Some(l) = &mut live {
             let drained = l.push.as_ref().map(PushLink::drain);
             let alive = l.push_alive();
-            if let Some((frames, events)) = drained {
+            if let Some((frames, events, verdicts)) = drained {
                 let token = l.session.session_token.clone();
                 let mut reanchor: Option<(f64, f64)> = None;
                 if let Ok(mut s) = shared.lock() {
                     let t = s.local_time;
                     for frame in frames {
                         s.presences.ingest(frame, t);
+                    }
+                    for verdict in verdicts {
+                        if s.verdicts.len() >= VERDICT_INBOX {
+                            s.verdicts.remove(0);
+                        }
+                        s.verdicts.push(verdict);
                     }
                     for ev in events {
                         let line = event_line(&ev);
