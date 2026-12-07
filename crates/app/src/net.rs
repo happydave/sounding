@@ -141,6 +141,12 @@ pub struct NetSubspaces(pub Option<Vec<SubspaceTelemetry>>);
 #[derive(Resource, Default)]
 pub struct NetEngagement(pub Option<EngagementTelemetry>);
 
+/// Bus bridge: the membership-event log (WI 1333) — the worker's push-event
+/// lines, newest last, present while connected and kept after an engagement
+/// ends (the `engagement` block is not).
+#[derive(Resource, Default)]
+pub struct NetEngagementEvents(pub Option<Vec<String>>);
+
 /// The registry's session-id → player-name map (WI 1220): how a holding
 /// session renders legibly on labels and the panel. Refreshed with the
 /// registry snapshot each frame while connected.
@@ -182,6 +188,7 @@ impl Plugin for NetPlugin {
         app.init_resource::<NetPeers>();
         app.init_resource::<NetSubspaces>();
         app.init_resource::<NetEngagement>();
+        app.init_resource::<NetEngagementEvents>();
         app.init_resource::<NetSessionNames>();
         app.init_resource::<SubspaceUi>();
         let (server_url, invite_token, player) = match (
@@ -663,6 +670,7 @@ fn net_track(
     mut peers: ResMut<NetPeers>,
     mut subspaces: ResMut<NetSubspaces>,
     mut engagement_out: ResMut<NetEngagement>,
+    mut events_out: ResMut<NetEngagementEvents>,
     mut names: ResMut<NetSessionNames>,
     mut ui: ResMut<SubspaceUi>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -689,6 +697,7 @@ fn net_track(
         presences,
         drift_s,
         last_event,
+        push_events,
         verdicts,
     ) = {
         let mut shared = handle.shared.lock().expect("net shared");
@@ -725,6 +734,7 @@ fn net_track(
             shared.presences.all_at(t),
             shared.drift_s,
             shared.last_event.clone(),
+            shared.push_events.clone(),
             verdicts,
         )
     };
@@ -1073,6 +1083,9 @@ fn net_track(
 
     // The subspaces bridge (WI 1202; absent while disconnected/unfetched).
     subspaces.0 = if connected { subspace_rows_now } else { None };
+
+    // The membership-event log bridge (WI 1333; absent while disconnected).
+    events_out.0 = connected.then_some(push_events);
 
     // The engagement bridge (WI 1331; present while engaged).
     engagement_out.0 = engagement.as_ref().map(|e| EngagementTelemetry {

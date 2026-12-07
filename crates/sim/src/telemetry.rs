@@ -83,6 +83,15 @@ pub struct Telemetry {
     /// membership event. Present while engaged. Additive/serde-defaulted.
     #[serde(default)]
     pub engagement: Option<EngagementTelemetry>,
+    /// The membership events this client has received over the push channel
+    /// (WI 1333): one line per `formed`/`joined`/`left`/`demoted`/`dissolved`
+    /// with its reason, newest last, bounded at the net worker's log depth.
+    /// Present while the net adapter is connected and kept after an
+    /// engagement ends, so the events that end one stay readable (the
+    /// `engagement` block exists only while engaged). Additive; absent ⇒ not
+    /// serialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engagement_events: Option<Vec<String>>,
 }
 
 /// One materialized remote vessel on the bus (WI 857): the data-side view of a
@@ -568,6 +577,7 @@ impl Telemetry {
             peers: None,
             subspaces: None,
             engagement: None,
+            engagement_events: None,
         }
     }
 
@@ -644,6 +654,13 @@ impl Telemetry {
     /// the other additive blocks.
     pub fn with_engagement(mut self, engagement: EngagementTelemetry) -> Self {
         self.engagement = Some(engagement);
+        self
+    }
+
+    /// Attach the membership-event log (WI 1333). Builder-style, mirroring
+    /// the other additive blocks.
+    pub fn with_engagement_events(mut self, events: Vec<String>) -> Self {
+        self.engagement_events = Some(events);
         self
     }
 }
@@ -1011,5 +1028,30 @@ mod tests {
         assert_eq!(peers[0].player, "alice");
         assert!(peers[0].live);
         assert_eq!(peers[0].stale, 4.5);
+    }
+
+    /// WI 1333: the membership-event log is additive — absent deserializes to
+    /// None, None is not serialized (goldens and old readers unchanged), and a
+    /// set log round-trips in order.
+    #[test]
+    fn engagement_events_are_additive_and_round_trip() {
+        let bare = Telemetry::capture(&SimClock::default(), None, 1.0, None);
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(
+            !json.contains("engagement_events"),
+            "None is omitted: {json}"
+        );
+        let old: Telemetry = serde_json::from_str(
+            r#"{"time":1.0,"warp":1.0,"paused":false,"mu":1.0,"craft":null,"energy_drift":null}"#,
+        )
+        .unwrap();
+        assert!(old.engagement_events.is_none());
+        let lines = vec![
+            "formed".to_string(),
+            "demoted (+3.4s) — over the drift budget".to_string(),
+        ];
+        let set = bare.with_engagement_events(lines.clone());
+        let back: Telemetry = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(back.engagement_events, Some(lines));
     }
 }
