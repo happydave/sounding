@@ -489,6 +489,7 @@ const FACTOR_EPSILON: f32 = 1.0 / 512.0;
 /// their spawned colour — slice-7 behavior exactly (plan I2). Also publishes
 /// the nearest-to-centre sprite's numbers ([`SkyOptics`]) for the overlay
 /// and `GET /sky`.
+#[allow(clippy::type_complexity)]
 fn apply_sprite_optics(
     time: Res<Time>,
     sun: Res<SunState>,
@@ -597,6 +598,7 @@ fn toggle_overlay(keys: Res<ButtonInput<KeyCode>>, mut overlay: ResMut<StarSkyOv
 
 /// The "what is that star?" overlay: the sky's identity and counts, and the
 /// sprite star nearest the view centre.
+#[allow(clippy::too_many_arguments)]
 fn update_overlay(
     mut commands: Commands,
     overlay: Res<StarSkyOverlay>,

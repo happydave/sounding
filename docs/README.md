@@ -33,7 +33,7 @@ Source of truth for *what to build and why* (do not duplicate it here — link t
 - **Work items:** `tickets/docs/pending/<id>-<slug>/` — each has `workitem.md` (+ `plan.md`,
   `code.md`, `reflect.md`, … as it progresses).
 
-> Path note: the ticket tree is at `/home/dave/Documents/tickets/docs/…` in the current environment.
+> Path note: the ticket tree is at `/home/notdave/Documents/tickets/docs/…` in the current environment.
 
 ## How to run (quick)
 

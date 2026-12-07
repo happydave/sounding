@@ -117,6 +117,7 @@ pub fn sun_angles(rotation: Quat) -> (f64, f64) {
 }
 
 /// Captures the authored pose the frame a [`SceneSun`] tag appears.
+#[allow(clippy::type_complexity)]
 fn register_sun(
     mut commands: Commands,
     suns: Query<(Entity, &Transform, &DirectionalLight), (With<SceneSun>, Without<SunAuthored>)>,

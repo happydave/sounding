@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Sounding's gate chain. Each gate is a discrete command whose output goes to
+# tmp/gate_<tag>_<name>.log; the chain stops at the first gate that fails.
+#
+#   dev/gates.sh [tag]      tag names the log set (default: local)
+set -u
+
+cd "$(dirname "$0")/.." || exit 99
+# rustup's toolchain first: a distro rustc earlier on PATH can be too old to read the lockfile.
+export PATH="$HOME/.cargo/bin:$PATH"
+
+tag="${1:-local}"
+mkdir -p tmp
+
+gate() {
+  local name="$1"; shift
+  local log="tmp/gate_${tag}_${name}.log"
+  "$@" >"$log" 2>&1
+  local rc=$?
+  echo "GATE ${name}: exit ${rc}  (${log})"
+  if [ "$rc" -ne 0 ]; then
+    echo "FAILED at ${name}; see ${log}"
+    exit "$rc"
+  fi
+}
+
+# Headless crates must not pull rendering in through feature unification (ARCHITECTURE.md).
+headless() {
+  local crate="$1" tree n
+  tree=$(cargo tree -p "$crate") || return 2
+  printf '%s\n' "$tree"
+  n=$(printf '%s\n' "$tree" | grep -c -E 'bevy_render|bevy_winit|wgpu')
+  echo "forbidden matches: ${n}"
+  [ "$n" -eq 0 ]
+}
+
+echo "$(rustc --version) at $(git rev-parse --short HEAD)"
+gate fmt-check  cargo fmt --all --check
+gate build      cargo build
+gate build-dev  cargo build -p sounding --features dev
+gate clippy     cargo clippy --all-targets -- -D warnings
+gate clippy-dev cargo clippy -p sounding --features dev --all-targets -- -D warnings
+gate test       cargo test --workspace
+for crate in sounding_sim sounding_server sounding_netclient; do
+  gate "tree-${crate}" headless "$crate"
+done
+gate goldens    git diff --exit-code --stat -- crates/sim/golden
+echo "ALL GATES PASSED"

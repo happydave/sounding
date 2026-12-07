@@ -472,7 +472,6 @@ fn sync_forward_reseeds_elapsed_without_burst_poll() {
     assert!((delta - (5000.0 - before)).abs() < 1e-9);
     assert_eq!(flight.elapsed, 5000.0);
     assert_eq!(flight.last_poll, 5000.0, "poll cursor re-seeded — no burst");
-    drop(flight);
     // The scene keeps stepping sanely from the jumped time.
     step_sim(&mut app, 0.5);
     let flight = app.world().resource::<ScenarioFlight>();
