@@ -2,7 +2,7 @@
 
 A KSP-inspired space-flight sandbox in Rust + Bevy, built as an academic exercise.
 This is the **code** repo. The **design and planning** live in the `tickets` repo at
-`/home/dave/Documents/tickets/docs/projects/sounding/`:
+`/home/notdave/Documents/tickets/docs/projects/sounding/`:
 - `project.md` — scope and the work-item backlog
 - `design.md` — conceptual architecture, rationale, the toys roadmap
 
@@ -24,8 +24,9 @@ This is the **code** repo. The **design and planning** live in the `tickets` rep
 - **Run the app via `cargo run`** (or set `BEVY_ASSET_ROOT`): launched straight from `target/debug/`, the asset root misresolves, runtime-loaded shaders (`crates/app/assets/shaders/`) fail, and **no surface chunks draw** — an atmospheric body still shows a plausible sky gradient and an airless one is just black. Check the app log for `Path not found` asset errors before trusting any capture (WI 869 lesson).
 - **Debug-camera `set_orbit` altitude is relative to the reference sphere, not the local terrain** — body relief spans ±kilometres, so a “200 m” pose over a basin is really km off the deck (or inside a mountain). For near-ground poses, bracket the local elevation first (descend until underground, back off), or use `set_pose` (body-centre-relative metres). Screenshot pixel values are lit + tonemapped — for in-shader diagnostics use binary flag colors written directly to the output, never magnitude readings (WI 872 lesson). **Attribute a visual artifact to its class before tuning anything** — flip to the dominant-biome/debug view or an A/B toggle first; high-contrast neighbours impersonate new features at far LOD (WI 873: polar cold-trap ice patches were nearly "fixed" as ejecta over-coverage). **HUD FPS readings are not comparable across app launches** — the window can be compositor-throttled to ~60 when unfocused; to measure a shader's cost, compare within one launch against a `return`-early probe build of the same function (WI 873 lesson: an apparent 141→58 "regression" was the cap, probe parity proved the shader ≈ free).
 - **Debug-camera frame ≠ body frame:** `POST /camera` lat/lon is +Y-polar (WI 784's documented arbitrary frame) while generated bodies rotate about **+Z** — biome/climate expectations track the body axis, so body-equatorial poses are debug poses with z ≈ 0 (e.g. lat 26, lon 0), and "lat 0" sits at body latitude ≈ 0 only by accident of longitude.
-- **Toolchain:** use rustup (`. "$HOME/.cargo/env"`). One patch version bump per work item.
+- **Toolchain:** use rustup (`. "$HOME/.cargo/env"`). An agent shell's default PATH finds `/usr/bin/rustc` 1.75 first, which refuses `Cargo.lock`: that error means PATH is wrong, not the repo. One patch version bump per work item.
+- **Gates:** `dev/gates.sh [tag]` runs the whole gate chain (steps listed in README.md), logging each step to `tmp/gate_<tag>_<step>.log` and stopping at the first failure.
 
 ## Workflow
-Built under the workflow framework (`/home/dave/Documents/workflow`). Per-work-item
+Built under the workflow framework (`/home/notdave/Documents/workflow`). Per-work-item
 docs (plan/code/reflect) live in the tickets repo under `docs/pending/<id>-*/`.

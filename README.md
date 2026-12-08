@@ -53,11 +53,14 @@ live in the project's `tickets` repository under `docs/projects/sounding/`.
 - Build everything: `cargo build`
 - Run the windowed app: `cargo run -p sounding`
 - Run with dev tooling (Bevy Remote Protocol over HTTP): `cargo run -p sounding --features dev`
-- Run the universe server (multiplayer arc, `multiplayer` branch): `cargo run -p sounding_server -- --invite-token <token>` (`--addr`/`--content`/`--ttl`/`--save` optional; wire contract in `crates/server/src/router.rs` docs — protocol v3 since WI 1221: v2's first-class subspaces (detach/forward-join, WI 1201) + the FTL seam (`POST /export` serializes a held vessel out of the universe as a portable `VesselExport` artifact leaving a `Departed` marker; `POST /import` registers it id-stable into another server — proven file-level, two live servers); LAN threat model — no TLS)
-- Join a shared universe (M1, observe-only): set `SOUNDING_SERVER=http://<host>:8790 SOUNDING_INVITE=<token> SOUNDING_PLAYER=<name>` and run any scenario scene (e.g. `cargo run -p sounding -- scenario`); peers appear as labeled translucent ghosts + a `peers` telemetry block; **since WI 1202 (M2b) a warp or pause detaches you into a fresh subspace** (the design's time-stream divergence rule) and a `subspaces` telemetry block reports every live subspace (derived time, rate, how far ahead, members, yours marked). **Since WI 1203 (M2 close) the registry is operable**: `F9` opens the subspace panel (times, rates, how-far-ahead, members, yours marked), `J` sync-forward joins the nearest-ahead subspace, and `POST /debug {"join_subspace":{"subspace_id":…}}` joins a named one — the local clock re-seeds forward (the resume-precedent jump), the target's rate is adopted, ghosts re-materialize at the joined time; joins are rails-scoped (held-on-pad or recovered — an active flight cannot jump its clock) and a backward join is refused loudly end to end. `dev/mp_e2e.py` automates this whole choreography end to end (WI 1205; see Runtime bus). **Since WI 1220 (M3a) hand-off is operable**: `POST /debug {"claim_vessel":{"vessel_id":…}}` / `{"release_vessel":…}` / `{"transfer_vessel":{"vessel_id":…,"to_session":…}}` move a vessel's write authority through the server ledger (guard rejections — already held, sync-forward-first, unknown target — land verbatim on the F9 panel notice); the panel's VESSELS section and the `peers` block's additive `authority` field show every holder, and a foreign holder is announced on the ghost label ("held by <player>"). Unset ⇒ single-player, byte-identical
-- Add a headless presence peer (solo testing / CI soak): `cargo run -p sounding_netclient --bin sounding_participant -- --server http://<host>:8790 --invite <token>` — parks a blueprint craft beside the pad as a ghost peer (`--orbit` for a LEO conic; `--for <s>` bounded runs; kill = lease lapse, vessel goes stale-but-claimable)
+- Run the universe server (multiplayer arc, `multiplayer` branch): `cargo run -p sounding_server -- --invite-token <token>` (`--addr`/`--content`/`--ttl`/`--save` optional; wire contract in `crates/server/src/router.rs` docs — protocol v3 since WI 1221: v2's first-class subspaces (detach/forward-join, WI 1201) + the FTL seam (`POST /export` serializes a held vessel out of the universe as a portable `VesselExport` artifact leaving a `Departed` marker; `POST /import` registers it id-stable into another server — proven file-level, two live servers); LAN threat model — no TLS). **Protocol v4 since WI 1331 (M4a):** the server also opens a **push channel** (a WebSocket on `--push-addr`, default the HTTP port + 1, advertised as `push_port` at handshake; same `x-session-token` header) carrying the live-motion overlay — `MotionFrame`s relayed to an engagement's members + adjudicator, and membership events — and the launch **bundles a resident adjudicator** (a `sounding_participant --adjudicate` child beside the server binary; `--no-adjudicator` opts out — no engagement can then form, and the refusal is visible; a missing binary warns loudly: build the workspace first). `--formation auto|explicit` sets the engagement formation policy (default auto-form on proximity). v3 clients still handshake as rails-only citizens. Nothing on the push channel is persisted. **M4b (WI 1332):** the bundled adjudicator also **judges contacts** between an engagement's members from the motion feed (the sim's own craft↔craft contact manifold; a closing contact exchanges a restitution impulse) and issues **one binding `verdict` per contact event** over the push channel, stamped with feed time; the server relays it to the member holders only (a member cannot forge one — dropped + counted), each holder applies its own outcome through `Command::ContactImpact` (velocity + spin into the flight body, then the breakage stress proxy under the contact force: a crushing contact destroys the craft — the session ends crashed and the usual tombstone follows) and republishes its record as the only durable trace. A verdict never writes a record; the store keeps only a last-verdict summary (`GET /engagement.last_verdict`).
+- Join a shared universe (M1, observe-only): set `SOUNDING_SERVER=http://<host>:8790 SOUNDING_INVITE=<token> SOUNDING_PLAYER=<name>` and run any scenario scene (e.g. `cargo run -p sounding -- scenario`); peers appear as labeled translucent ghosts + a `peers` telemetry block; **since WI 1202 (M2b) a warp or pause detaches you into a fresh subspace** (the design's time-stream divergence rule) and a `subspaces` telemetry block reports every live subspace (derived time, rate, how far ahead, members, yours marked). **Since WI 1203 (M2 close) the registry is operable**: `F9` opens the subspace panel (times, rates, how-far-ahead, members, yours marked), `J` sync-forward joins the nearest-ahead subspace, and `POST /debug {"join_subspace":{"subspace_id":…}}` joins a named one — the local clock re-seeds forward (the resume-precedent jump), the target's rate is adopted, ghosts re-materialize at the joined time; joins are rails-scoped (held-on-pad or recovered — an active flight cannot jump its clock) and a backward join is refused loudly end to end. `dev/mp_e2e.py` automates this whole choreography end to end (WI 1205; see Runtime bus). **Since WI 1220 (M3a) hand-off is operable**: `POST /debug {"claim_vessel":{"vessel_id":…}}` / `{"release_vessel":…}` / `{"transfer_vessel":{"vessel_id":…,"to_session":…}}` move a vessel's write authority through the server ledger (guard rejections — already held, sync-forward-first, unknown target — land verbatim on the F9 panel notice); the panel's VESSELS section and the `peers` block's additive `authority` field show every holder, and a foreign holder is announced on the ghost label ("held by <player>"). **Since WI 1331 (M4a) live engagement exists**: while flying in a shared rate-1 subspace, the adapter reports proximity candidacy (live peers within 2 km, judged from their presence or their last rails fix); mutual candidacy with the adjudicator present forms an **engagement** — motion frames stream at 10 Hz over the push channel and each engaged peer's ghost is posed from its dead-reckoned **presence** (smoothed; frozen + flagged past 2 s of staleness), with `· engaged` on its label and an ENGAGEMENT section on the F9 panel. Leaving happens by distance (beyond 3 km for 2 s), by warp (= detach), by landing, or by **demotion** — a member more than 2 s behind the engagement's leading member (peer-relative lag, so members that are all equally slow stay consistent; the WI 1223 drift budget) is force-detached into a fresh subspace; the panel shows each member's anchor-relative drift, e.g. `bob(+3.1s)`, and the engagement block your own lag; an adjudicator over budget or lost dissolves the engagement. `POST /debug {"engage":{}}` flags candidacy as explicit (required under `--formation explicit`); `{"disengage":{}}` leaves. The additive `engagement` telemetry block (members with presence/staleness, own drift, last event), the top-level `engagement_events` list (the recent membership events with their reasons, newest last, kept after the engagement ends — WI 1333) and the `subspaces` block's additive `member_drift`/`engagement_id` make all of it data-verifiable. No contact consequences yet (M4b). Unset ⇒ single-player, byte-identical
+- Add a headless presence peer (solo testing / CI soak): `cargo run -p sounding_netclient --bin sounding_participant -- --server http://<host>:8790 --invite <token>` — parks a blueprint craft beside the pad as a ghost peer (`--orbit` for a LEO conic; `--for <s>` bounded runs; kill = lease lapse, vessel goes stale-but-claimable). With `--adjudicate` (WI 1331) the same binary runs the **engagement adjudicator** instead: no vessel, the wildcard content identity `*`, registered with the server and **moving** to wherever a formation is pending (a fresh session anchored at that subspace's time, then a forward join); it judges spatial sanity and the motion feed and dissolves loudly on failure. `--exit-on-disconnect <s>` makes it stop once the server is gone (the bundled child's setting).
 - Test the headless core (no display required): `cargo test -p sounding_sim`
-- Quality gates: `cargo fmt --all --check` and `cargo clippy --all-targets`
+- Quality gates: `dev/gates.sh [tag]` runs the full chain as discrete steps — `cargo fmt --all
+  --check`, `cargo build` (plain and `--features dev`), `cargo clippy --all-targets` (plain and
+  `dev`, warnings denied), `cargo test --workspace`, the headless `cargo tree` checks below, and
+  unchanged goldens — logging each to `tmp/gate_<tag>_<step>.log` and stopping at the first failure
 - Dev-build performance: the dev profile optimizes dependencies and the sim crate (root `Cargo.toml`
   `[profile.dev...]`, WI 778) so a debug `cargo run` runs the engine + procedural surface at a playable
   frame rate. The **first** build after a clean/checkout is slower (deps compile optimized once), then
@@ -127,7 +130,10 @@ actual path from the `GET /screenshot` response either way). Defaults unchanged.
 
 - `GET /telemetry` — current simulation snapshot as JSON (time, warp, paused,
   craft orbit and position, energy-drift metric; plus additive `active` / `rover` /
-  `thermal` blocks when a scene publishes them — e.g. `thermal.max_skin_temp` in the dive).
+  `thermal` blocks when a scene publishes them — e.g. `thermal.max_skin_temp` in the dive;
+  the multiplayer `peers` / `subspaces` blocks while connected, and `engagement`
+  (WI 1331) while engaged — carrying `last_verdict` after a contact verdict,
+  with `applied_to_us` / `delta_v_mps` / `destroyed` for this craft (WI 1332)).
 - `POST /command` — inject a JSON command into the flight-control executor;
   malformed input returns HTTP 400.
 - `POST /input` — **dev builds only** (`--features dev`; 404 otherwise, WI 830):
@@ -138,7 +144,9 @@ actual path from the `GET /screenshot` response either way). Defaults unchanged.
   scene-interaction checks pair with `GET /screenshot` as keyboard-free anchors.
 - `POST /debug` — debug camera/overlay control (WI 784), including
   `{"set_sun":{"elevation_deg":-25.0,"azimuth_deg":52.0}}` (WI 1200) to move a
-  sky scene's sun (night on demand; lenient no-op elsewhere).
+  sky scene's sun (night on demand; lenient no-op elsewhere), the multiplayer
+  join/hand-off ops (WIs 1203/1220), and `{"engage":{}}` / `{"disengage":{}}`
+  (WI 1331 — the explicit engagement flag; lenient no-op without a net link).
 - `GET /sky` — the star-sky snapshot (WI 1200): bake state, sun
   elevation/azimuth/preset, and the nearest-to-centre sprite's optics
   (per-channel transmittance, veil, twinkle amplitude, net factor).
@@ -156,17 +164,24 @@ stdlib-only stdio server exposing `get_telemetry` / `send_command` so an AI assi
 steer the running scene. It is registered by the user, never part of the game build.
 
 A **multiplayer e2e harness** lives at [`dev/mp_e2e.py`](dev/mp_e2e.py) (WI 1205; M3 legs
-WI 1222): one command (`python3 dev/mp_e2e.py`) launches the universe server plus two game
-instances and drives the whole committed-milestone choreography over their buses — M2's
-warp-detach / explicit sync-forward join / ghost materialization, then M3's hand-off
-(release → guarded claim → atomic transfer back, holders asserted from the `peers`
+WI 1222; M4 legs WI 1333): one command (`python3 dev/mp_e2e.py`) launches the universe server
+plus two game instances and drives the whole committed-milestone choreography over their
+buses — M2's warp-detach / explicit sync-forward join / ghost materialization, then M3's
+hand-off (release → guarded claim → atomic transfer back, holders asserted from the `peers`
 authority field) and the FTL seam (a ferry protocol session exports a released craft to a
 real file and imports it into a **second universe server**; the origin keeps a `Departed`
-marker and the peer's ghost despawns as its clock passes the departure) — asserting each
-step from telemetry, dropping registry snapshots + screenshots into `tmp/mp_e2e/<stamp>/`,
-and printing a per-assertion verdict (15 assertions). `--keep` leaves the windows running
-so a human can take over (`F9` panel, `J` join) — the milestone gate's setup tool, not its
-replacement.
+marker and the peer's ghost despawns as its clock passes the departure), then M4's shared
+active engagement (both instances relaunch fresh into one subspace, both craft launch from
+one pad and engage under the server's bundled adjudicator; each bus sees the other craft move; the launch overlap lands as one contact
+verdict, identical on both buses and applied by each holder; killing the adjudicator
+dissolves the engagement and a replacement re-forms it; suspending one instance's process
+until its peer is 3.5 s ahead gets it demoted) — asserting each step from telemetry,
+dropping registry snapshots + screenshots into `tmp/mp_e2e/<stamp>/`, and printing a
+per-assertion verdict (34 assertions). It refuses to start when one of its ports is already
+taken. `--keep` leaves the windows running so a human can take over (`F9` panel, `J` join;
+after the M4 legs both instances are relaunched fresh on the pad in one subspace, ready to
+fly one craft into the other) — the milestone gate's setup tool, not its replacement.
+Without a display, run it under a virtual one (`Xvfb :93 &`, then `DISPLAY=:93`).
 
 ## AI companion
 

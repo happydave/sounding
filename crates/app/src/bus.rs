@@ -409,6 +409,8 @@ fn publish_telemetry(
     scenario: Option<Res<sounding_sim::director::ScenarioFlight>>,
     peers: Option<Res<crate::net::NetPeers>>,
     net_subspaces: Option<Res<crate::net::NetSubspaces>>,
+    net_engagement: Option<Res<crate::net::NetEngagement>>,
+    net_events: Option<Res<crate::net::NetEngagementEvents>>,
     mut frame: Local<u32>,
 ) {
     let orbit = craft.single().ok().map(|c| c.orbit);
@@ -439,6 +441,14 @@ fn publish_telemetry(
     // The subspaces block (WI 1202), beside peers.
     if let Some(rows) = net_subspaces.as_ref().and_then(|s| s.0.clone()) {
         snapshot = snapshot.with_subspaces(rows);
+    }
+    // The engagement block (WI 1331): the live-motion overlay, data-side.
+    if let Some(e) = net_engagement.as_ref().and_then(|e| e.0.clone()) {
+        snapshot = snapshot.with_engagement(e);
+    }
+    // The membership-event log (WI 1333): kept after an engagement ends.
+    if let Some(events) = net_events.as_ref().and_then(|e| e.0.clone()) {
+        snapshot = snapshot.with_engagement_events(events);
     }
     // Decimate the per-frame publish into the bounded history ring (WI 644) so it spans several
     // seconds without an oversized payload; the newest entry is always `GET /telemetry`.

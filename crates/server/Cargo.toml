@@ -19,9 +19,11 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 # The same minimal HTTP server the app bus uses (WI 496 lineage).
 tiny_http = "0.12"
+tungstenite = "0.30"
 
 [dev-dependencies]
 # In-process socket round-trip test (the companion's client library).
 ureq = "3"
 # Test fixtures build sim types (orbits, world positions) with glam vectors.
 glam = { workspace = true }
+tungstenite = "0.30"

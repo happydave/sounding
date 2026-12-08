@@ -107,6 +107,20 @@ pub enum Command {
     /// command is the trigger, so the spawn is command-driven without the
     /// envelope losing `Copy` to a heavy payload. No pending payload ⇒ no-op.
     SpawnScenario,
+    /// A contact verdict's outcome for **this** craft (WI 1332, multiplayer
+    /// M4b): the adjudicated impulse — a velocity change and an angular
+    /// impulse about the centre of mass, world frame — plus the contact force
+    /// the breakage stress proxy judges survival by. Applied by the scenario
+    /// director's own arm (`apply_contact_impacts`, the `SetGear` pattern),
+    /// not [`apply_command`]: it reaches the flight body and the session,
+    /// outside this function's `(clock, orbit)` reach. Physics stays
+    /// command-routed even when the command comes from another machine's
+    /// adjudicator — the net adapter only relays it into the envelope.
+    ContactImpact {
+        delta_v: DVec3,
+        angular_impulse: DVec3,
+        contact_force: DVec3,
+    },
 }
 
 /// Applies a single command to the simulation. Pure and deterministic — the only
@@ -151,7 +165,8 @@ pub fn apply_command(cmd: &Command, clock: &mut SimClock, orbit: Option<&mut Orb
         | Command::SetAutopilot(_)
         | Command::SetSasGains(..)
         | Command::SetControlTier(_)
-        | Command::SpawnScenario => false,
+        | Command::SpawnScenario
+        | Command::ContactImpact { .. } => false,
     }
 }
 
@@ -192,6 +207,9 @@ fn execute_commands(
             Command::SetControlTier(t) => info!("control-tier selection: {t:?}"),
             Command::Step { seconds } => info!("step: +{seconds}s (budget {})", clock.step_budget),
             Command::SpawnScenario => info!("scenario spawn requested"),
+            Command::ContactImpact { delta_v, .. } => {
+                info!("contact impact: Δv {:.2} m/s", delta_v.length())
+            }
         }
     }
 }
