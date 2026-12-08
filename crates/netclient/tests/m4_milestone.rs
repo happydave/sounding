@@ -18,22 +18,20 @@
 //! - Clause 5 — a shared clock is its anchor; members keep up or drop out
 //!   (demotion), and an adjudicator over budget dissolves the engagement.
 
-use sounding_netclient::participant::{AdjudicatorConfig, ParticipantHandle};
+mod common;
+
+use common::{adjudicator, fast, motion_frame, serve, store, unit_craft, wait, Y};
+use sounding_netclient::participant::ParticipantHandle;
 use sounding_netclient::{
     NetClient, NetConfig, SyncCommand, SyncHandle, SyncStatus, WILDCARD_CONTENT,
 };
 use sounding_server::engagement::FormationPolicy;
-use sounding_server::store::StoreConfig;
-use sounding_server::{load_store, start, ServerHandle, ServerOptions};
-use sounding_sim::engagement::{MotionFrame, Verdict};
-use sounding_sim::frame::{FrameId, WorldPos};
-use sounding_sim::persist::CraftSubgraph;
+use sounding_server::{load_store, ServerHandle, ServerOptions};
+use sounding_sim::engagement::Verdict;
 use sounding_sim::vessel::{mint_vessel_id, MotionState, VesselRecord};
-use sounding_sim::voxel::{Material, Voxel, VoxelCraft};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const Y: f64 = 6.0e6;
 const CONTENT: &str = "content-m4";
 /// A coordinate offset no record carries: frames at `Y + FRAME_MARK` must
 /// never surface in the record table or the world-save (clause 3).
@@ -44,35 +42,14 @@ fn options(push: bool, save_path: Option<PathBuf>) -> ServerOptions {
         push_addr: push.then(|| "127.0.0.1:0".to_string()),
         formation_policy: FormationPolicy::Auto,
         save_path,
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            // Short lease: a shut-down adjudicator lapses within the run.
-            lease_ttl: 2.0,
-        },
+        // Short lease: a shut-down adjudicator lapses within the run.
+        store: store(2.0),
         ..Default::default()
     }
 }
 
 fn server(push: bool, save_path: Option<PathBuf>) -> (ServerHandle, String) {
-    let handle = start(options(push, save_path)).expect("server");
-    let url = format!("http://{}", handle.addr);
-    (handle, url)
-}
-
-fn fast(url: &str, player: &str, content: &str) -> NetConfig {
-    let mut c = NetConfig::new(url, "invite", player, content);
-    c.heartbeat_period = 0.1;
-    c.fetch_period = 0.05;
-    c
-}
-
-fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while !f() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    serve(options(push, save_path))
 }
 
 fn session_of(h: &SyncHandle) -> Option<String> {
@@ -82,35 +59,8 @@ fn session_of(h: &SyncHandle) -> Option<String> {
     }
 }
 
-fn unit_craft() -> VoxelCraft {
-    let mut c = VoxelCraft::new(1.0);
-    c.voxels.push(Voxel {
-        cell: glam::IVec3::ZERO,
-        material: Material::ALUMINIUM,
-    });
-    c
-}
-
 fn live_record(vessel_id: &str, owner: &str, stamp: f64, x: f64) -> VesselRecord {
-    let position = WorldPos::new(FrameId::CENTRAL_BODY, glam::DVec3::new(x, Y, 0.0));
-    let mut structure = CraftSubgraph::new(vessel_id, "Craft", position, unit_craft());
-    structure.vessel_id = Some(vessel_id.to_string());
-    let mut r = VesselRecord::from_surface(vessel_id, "Craft", owner, stamp, position, structure);
-    r.live = true;
-    r
-}
-
-fn frame(vessel_id: &str, stamp: f64, pos: [f64; 3], vel: [f64; 3]) -> MotionFrame {
-    MotionFrame {
-        vessel_id: vessel_id.into(),
-        stamp,
-        frame: FrameId::CENTRAL_BODY,
-        position: pos,
-        velocity: vel,
-        attitude: [0.0, 0.0, 0.0, 1.0],
-        angular_velocity: [0.0; 3],
-        controlled: true,
-    }
+    common::live_record(vessel_id, owner, stamp, x, unit_craft())
 }
 
 /// Number of event lines in a client's push log containing `needle`.
@@ -211,12 +161,14 @@ impl World {
         self.tick();
         let (pa, va, pb, vb) = motion(tau);
         let ta = self.alice_time();
-        self.alice
-            .send(SyncCommand::Frame(Box::new(frame(&self.va, ta, pa, va))));
+        self.alice.send(SyncCommand::Frame(Box::new(motion_frame(
+            &self.va, ta, pa, va,
+        ))));
         if !self.bob_frozen && !self.bob_silent {
             let tb = self.bob_time();
-            self.bob
-                .send(SyncCommand::Frame(Box::new(frame(&self.vb, tb, pb, vb))));
+            self.bob.send(SyncCommand::Frame(Box::new(motion_frame(
+                &self.vb, tb, pb, vb,
+            ))));
         }
     }
 
@@ -438,15 +390,6 @@ fn setup(url: &str) -> World {
     }
 }
 
-fn adjudicator(url: &str) -> ParticipantHandle {
-    ParticipantHandle::start_adjudicator(AdjudicatorConfig {
-        net: fast(url, "judge", WILDCARD_CONTENT),
-        tick: Duration::from_millis(20),
-        log: false,
-        exit_on_disconnect: None,
-    })
-}
-
 /// The M4 milestone: shared active engagement, decision by decision.
 #[test]
 fn m4_shared_active_engagement() {
@@ -624,7 +567,7 @@ fn m4_shared_active_engagement() {
     // accepted frame (no rate-cap interval to respect), and he sends only it:
     // a stream could still be in flight when the engagement re-forms below
     // and dissolve that one too.
-    w.bob.send(SyncCommand::Frame(Box::new(frame(
+    w.bob.send(SyncCommand::Frame(Box::new(motion_frame(
         &w.vb,
         w.bob_time(),
         [10_000.0, Y, 0.0],

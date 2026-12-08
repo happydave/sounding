@@ -8,38 +8,15 @@
 //! `m2_subspaces_meet_on_rails` pattern): each clause is individually proven
 //! in the 1220/1221 suites; this run is the single named walk.
 
+mod common;
+
+use common::{record, server};
 use sounding_netclient::{NetClient, NetConfig, NetError, SyncCommand, SyncHandle, SyncStatus};
-use sounding_server::store::StoreConfig;
-use sounding_server::{start, ServerOptions};
-use sounding_sim::frame::{FrameId, WorldPos};
-use sounding_sim::persist::CraftSubgraph;
-use sounding_sim::vessel::{mint_vessel_id, Fate, VesselExport, VesselRecord};
-use sounding_sim::voxel::VoxelCraft;
+use sounding_sim::vessel::{mint_vessel_id, Fate, VesselExport};
 use std::time::{Duration, Instant};
 
 fn config(url: &str, player: &str) -> NetConfig {
-    NetConfig::new(url, "invite", player, "content-m3")
-}
-
-fn record(vessel_id: &str, name: &str, owner: &str, stamp: f64) -> VesselRecord {
-    let position = WorldPos::new(FrameId::CENTRAL_BODY, glam::DVec3::new(stamp, 0.0, 0.0));
-    let mut structure = CraftSubgraph::new(vessel_id, name, position, VoxelCraft::new(1.0));
-    structure.vessel_id = Some(vessel_id.to_string());
-    VesselRecord::from_surface(vessel_id, name, owner, stamp, position, structure)
-}
-
-fn server() -> (sounding_server::ServerHandle, String) {
-    let handle = start(ServerOptions {
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            lease_ttl: 30.0,
-        },
-        ..Default::default()
-    })
-    .expect("server");
-    let url = format!("http://{}", handle.addr);
-    (handle, url)
+    common::config(url, player, "content-m3")
 }
 
 /// The M3 milestone: authority as full protocol + the FTL seam, end to end.

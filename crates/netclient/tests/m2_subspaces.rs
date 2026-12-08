@@ -4,31 +4,20 @@
 //! detach-first rejections, and lease-expiry registry hygiene, end to end
 //! over the real wire (the M1 fixture pattern).
 
+mod common;
+
+use common::{record, server};
 use sounding_netclient::{NetClient, NetConfig, NetError, SyncCommand, SyncHandle};
-use sounding_server::store::StoreConfig;
-use sounding_server::{start, ServerOptions};
-use sounding_sim::frame::{FrameId, WorldPos};
-use sounding_sim::persist::CraftSubgraph;
-use sounding_sim::vessel::{mint_vessel_id, VesselRecord};
-use sounding_sim::voxel::VoxelCraft;
+use sounding_sim::vessel::mint_vessel_id;
 use std::time::{Duration, Instant};
 
 fn config(url: &str, player: &str) -> NetConfig {
-    NetConfig::new(url, "invite", player, "content-m2")
+    common::config(url, player, "content-m2")
 }
 
 #[test]
 fn subspaces_meet_on_rails_server_side() {
-    let handle = start(ServerOptions {
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            lease_ttl: 30.0,
-        },
-        ..Default::default()
-    })
-    .expect("server");
-    let url = format!("http://{}", handle.addr);
+    let (handle, url) = server();
     let client = NetClient::new(&url);
 
     // Three sessions: Alice, Bob, and the resident-participant-shaped Carol.
@@ -124,16 +113,7 @@ fn subspaces_meet_on_rails_server_side() {
 /// until the fresh session's first fetch.
 #[test]
 fn worker_tracks_subspace_and_registry() {
-    let handle = start(ServerOptions {
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            lease_ttl: 30.0,
-        },
-        ..Default::default()
-    })
-    .expect("server");
-    let url = format!("http://{}", handle.addr);
+    let (handle, url) = server();
     let mut config = config(&url, "wanda");
     config.fetch_period = 0.05;
     let worker = SyncHandle::start(config);
@@ -197,27 +177,12 @@ fn worker_tracks_subspace_and_registry() {
 /// proves the *wiring* end to end over the real wire.
 #[test]
 fn ghosts_survive_cross_subspace_rates() {
-    let handle = start(ServerOptions {
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            lease_ttl: 30.0,
-        },
-        ..Default::default()
-    })
-    .expect("server");
-    let url = format!("http://{}", handle.addr);
+    let (handle, url) = server();
 
     let fast_config = |player: &str| {
         let mut c = config(&url, player);
         c.fetch_period = 0.05;
         c
-    };
-    let record = |vessel_id: &str, name: &str, owner: &str, stamp: f64| {
-        let position = WorldPos::new(FrameId::CENTRAL_BODY, glam::DVec3::new(stamp, 0.0, 0.0));
-        let mut structure = CraftSubgraph::new(vessel_id, name, position, VoxelCraft::new(1.0));
-        structure.vessel_id = Some(vessel_id.to_string());
-        VesselRecord::from_surface(vessel_id, name, owner, stamp, position, structure)
     };
 
     // Alice publishes from t=1000; Bob observes from t=100 (behind).
@@ -328,16 +293,7 @@ fn ghosts_survive_cross_subspace_rates() {
 /// rejection lands there with the session staying live.
 #[test]
 fn worker_join_reports_outcome_and_stays_live_on_rejection() {
-    let handle = start(ServerOptions {
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            lease_ttl: 30.0,
-        },
-        ..Default::default()
-    })
-    .expect("server");
-    let url = format!("http://{}", handle.addr);
+    let (handle, url) = server();
     let fast = |player: &str| {
         let mut c = config(&url, player);
         c.fetch_period = 0.05;
@@ -424,27 +380,14 @@ fn worker_join_reports_outcome_and_stays_live_on_rejection() {
 /// (a fresh session fetches from 0 into the same picture).
 #[test]
 fn m2_subspaces_meet_on_rails() {
-    let handle = start(ServerOptions {
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            lease_ttl: 30.0,
-        },
-        ..Default::default()
-    })
-    .expect("server");
-    let url = format!("http://{}", handle.addr);
+    let (handle, url) = server();
     let fast = |player: &str| {
         let mut c = config(&url, player);
         c.fetch_period = 0.05;
         c
     };
-    let record = |vessel_id: &str, name: &str, stamp: f64| {
-        let position = WorldPos::new(FrameId::CENTRAL_BODY, glam::DVec3::new(stamp, 0.0, 0.0));
-        let mut structure = CraftSubgraph::new(vessel_id, name, position, VoxelCraft::new(1.0));
-        structure.vessel_id = Some(vessel_id.to_string());
-        VesselRecord::from_surface(vessel_id, name, "owner", stamp, position, structure)
-    };
+    let record =
+        |vessel_id: &str, name: &str, stamp: f64| common::record(vessel_id, name, "owner", stamp);
     let wait = |what: &str, f: &dyn Fn() -> bool| {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !f() {

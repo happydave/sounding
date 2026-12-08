@@ -6,211 +6,29 @@
 //! forge one; separation re-arms the pair for a second event; and losing the
 //! adjudicator dissolves the engagement without any client-side outcome.
 
-use sounding_netclient::participant::{AdjudicatorConfig, ParticipantHandle};
-use sounding_netclient::{NetConfig, SyncCommand, SyncHandle, SyncStatus, WILDCARD_CONTENT};
+mod common;
+
+use common::{adjudicator, candidates, frame, serve, store, unit_craft, Pair};
+use sounding_netclient::{SyncCommand, SyncHandle};
 use sounding_server::engagement::FormationPolicy;
-use sounding_server::store::StoreConfig;
-use sounding_server::{start, ServerHandle, ServerOptions};
-use sounding_sim::engagement::{MotionFrame, Verdict, VesselOutcome, CONTACT_REARM_S};
-use sounding_sim::frame::{FrameId, WorldPos};
-use sounding_sim::persist::CraftSubgraph;
-use sounding_sim::vessel::{mint_vessel_id, VesselRecord};
-use sounding_sim::voxel::{Material, Voxel, VoxelCraft};
+use sounding_server::{ServerHandle, ServerOptions};
+use sounding_sim::engagement::{Verdict, VesselOutcome, CONTACT_REARM_S};
 use std::time::{Duration, Instant};
 
-const Y: f64 = 6.0e6;
-
 fn server() -> (ServerHandle, String) {
-    let handle = start(ServerOptions {
+    serve(ServerOptions {
         push_addr: Some("127.0.0.1:0".into()),
         formation_policy: FormationPolicy::Auto,
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            // Short lease: adjudicator loss is detected by expiry (crash
-            // semantics — the stronger proof than a polite unregister).
-            lease_ttl: 2.0,
-        },
+        // Short lease: adjudicator loss is detected by expiry (crash
+        // semantics — the stronger proof than a polite unregister).
+        store: store(2.0),
         ..Default::default()
     })
-    .expect("server");
-    let url = format!("http://{}", handle.addr);
-    (handle, url)
 }
 
-fn fast(url: &str, player: &str, content: &str) -> NetConfig {
-    let mut c = NetConfig::new(url, "invite", player, content);
-    c.heartbeat_period = 0.1;
-    c.fetch_period = 0.05;
-    c
-}
-
-fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while !f() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn connected(h: &SyncHandle) -> bool {
-    matches!(
-        h.shared.lock().unwrap().status,
-        SyncStatus::Connected { .. }
-    )
-}
-
-/// A one-cell aluminium craft: the judge needs geometry and mass.
-fn unit_craft() -> VoxelCraft {
-    let mut c = VoxelCraft::new(1.0);
-    c.voxels.push(Voxel {
-        cell: glam::IVec3::ZERO,
-        material: Material::ALUMINIUM,
-    });
-    c
-}
-
-fn live_record(vessel_id: &str, owner: &str, stamp: f64, x: f64) -> VesselRecord {
-    let position = WorldPos::new(FrameId::CENTRAL_BODY, glam::DVec3::new(x, Y, 0.0));
-    let mut structure = CraftSubgraph::new(vessel_id, "Craft", position, unit_craft());
-    structure.vessel_id = Some(vessel_id.to_string());
-    let mut r = VesselRecord::from_surface(vessel_id, "Craft", owner, stamp, position, structure);
-    r.live = true;
-    r
-}
-
-fn frame(vessel_id: &str, stamp: f64, x: f64, vx: f64) -> MotionFrame {
-    MotionFrame {
-        vessel_id: vessel_id.into(),
-        stamp,
-        frame: FrameId::CENTRAL_BODY,
-        position: [x, Y, 0.0],
-        velocity: [vx, 0.0, 0.0],
-        attitude: [0.0, 0.0, 0.0, 1.0],
-        angular_velocity: [0.0; 3],
-        controlled: true,
-    }
-}
-
-struct Pair {
-    alice: SyncHandle,
-    bob: SyncHandle,
-    va: String,
-    vb: String,
-    bob_base: f64,
-    t0: Instant,
-}
-
-/// Two anchored, rate-1 clients sharing one subspace (bob joined alice
-/// forward), each holding a live one-cell craft 30 m from the other.
+/// The pair with one-cell crafts 30 m apart.
 fn pair(url: &str) -> Pair {
-    let alice = SyncHandle::start(fast(url, "alice", "content-m4b"));
-    let bob = SyncHandle::start(fast(url, "bob", "content-m4b"));
-    wait("alice connected", 5, || connected(&alice));
-    wait("bob connected", 5, || connected(&bob));
-    let t0 = Instant::now();
-    alice.send(SyncCommand::Anchor {
-        universe_time: 1000.0,
-        rate: 1.0,
-    });
-    alice.shared.lock().unwrap().local_time = 1000.0;
-    bob.send(SyncCommand::Anchor {
-        universe_time: 500.0,
-        rate: 1.0,
-    });
-    bob.shared.lock().unwrap().local_time = 500.0;
-    wait("alice's subspace visible", 5, || {
-        bob.shared
-            .lock()
-            .unwrap()
-            .registry
-            .as_ref()
-            .is_some_and(|reg| {
-                reg.subspaces
-                    .iter()
-                    .any(|s| s.universe_time.unwrap_or(0.0) >= 1000.0 && s.members.len() == 1)
-            })
-    });
-    let subspace = {
-        let s = bob.shared.lock().unwrap();
-        s.registry
-            .as_ref()
-            .unwrap()
-            .subspaces
-            .iter()
-            .find(|s| s.universe_time.unwrap_or(0.0) >= 1000.0 && s.members.len() == 1)
-            .unwrap()
-            .id
-            .clone()
-    };
-    bob.send(SyncCommand::Join {
-        subspace_id: subspace,
-    });
-    let mut bob_base = 0.0;
-    wait("bob joined", 5, || {
-        let mut s = bob.shared.lock().unwrap();
-        match s.join_result.take() {
-            Some(Ok(info)) => {
-                bob_base = info.universe_time - t0.elapsed().as_secs_f64();
-                s.local_time = info.universe_time;
-                true
-            }
-            Some(Err(e)) => panic!("join refused: {e}"),
-            None => false,
-        }
-    });
-    let va = mint_vessel_id();
-    let vb = mint_vessel_id();
-    alice.shared.lock().unwrap().ghosts.mark_own(&va);
-    bob.shared.lock().unwrap().ghosts.mark_own(&vb);
-    alice.send(SyncCommand::Publish(Box::new(live_record(
-        &va, "alice", 1000.0, 0.0,
-    ))));
-    bob.send(SyncCommand::Publish(Box::new(live_record(
-        &vb, "bob", 1000.0, 30.0,
-    ))));
-    wait("records visible to each other", 5, || {
-        let a = alice.shared.lock().unwrap();
-        let b = bob.shared.lock().unwrap();
-        a.ghosts
-            .visible(a.local_time)
-            .iter()
-            .any(|p| p.record.vessel_id == vb)
-            && b.ghosts
-                .visible(b.local_time)
-                .iter()
-                .any(|p| p.record.vessel_id == va)
-    });
-    Pair {
-        alice,
-        bob,
-        va,
-        vb,
-        bob_base,
-        t0,
-    }
-}
-
-fn adjudicator(url: &str) -> ParticipantHandle {
-    ParticipantHandle::start_adjudicator(AdjudicatorConfig {
-        net: fast(url, "judge", WILDCARD_CONTENT),
-        tick: Duration::from_millis(20),
-        log: false,
-        exit_on_disconnect: None,
-    })
-}
-
-fn candidates(p: &Pair) {
-    p.alice.send(SyncCommand::Candidate {
-        vessel_id: p.va.clone(),
-        near: vec![p.vb.clone()],
-        explicit: false,
-    });
-    p.bob.send(SyncCommand::Candidate {
-        vessel_id: p.vb.clone(),
-        near: vec![p.va.clone()],
-        explicit: false,
-    });
+    common::pair(url, "content-m4b", 30.0, unit_craft)
 }
 
 /// Advances both clocks at rate 1 and sends one frame per holder at the
@@ -315,7 +133,7 @@ fn one_agreed_verdict_per_contact_event_feed_stamped_and_adjudicator_only() {
     let (server, url) = server();
     let judge = adjudicator(&url);
     let p = pair(&url);
-    candidates(&p);
+    candidates(&p, false);
     drive_until(&p, "engagement formed at both", 10, apart, || {
         p.alice.shared.lock().unwrap().engagement.is_some()
             && p.bob.shared.lock().unwrap().engagement.is_some()

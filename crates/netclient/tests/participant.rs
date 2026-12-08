@@ -1,44 +1,29 @@
 //! Resident-participant integration (WI 858): server + participant + a client
 //! core in one process, no display — the CI shape, and the R5 exit semantics.
 
+mod common;
+
+use common::{store, unit_craft};
 use sounding_netclient::participant::{ParticipantConfig, ParticipantHandle};
 use sounding_netclient::{NetClient, NetConfig, SyncHandle, SyncStatus};
-use sounding_server::store::StoreConfig;
 use sounding_server::{start, ServerOptions};
 use sounding_sim::frame::{FrameId, WorldPos};
 use sounding_sim::orbit::Orbit;
 use sounding_sim::sim::CentralBody;
 use sounding_sim::vessel::MotionState;
-use sounding_sim::voxel::{Material, Voxel, VoxelCraft};
 use std::time::{Duration, Instant};
-
-fn small_craft() -> VoxelCraft {
-    let mut craft = VoxelCraft::new(1.0);
-    craft.voxels.push(Voxel {
-        cell: glam::IVec3::ZERO,
-        material: Material::ALUMINIUM,
-    });
-    craft
-}
 
 fn server_with_ttl(ttl: f64) -> sounding_server::ServerHandle {
     start(ServerOptions {
         addr: "127.0.0.1:0".into(),
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            lease_ttl: ttl,
-        },
+        store: store(ttl),
         ..Default::default()
     })
     .expect("server starts")
 }
 
 fn fast_net(url: &str, player: &str) -> NetConfig {
-    let mut c = NetConfig::new(url, "invite", player, "content-a");
-    c.heartbeat_period = 0.1;
-    c.fetch_period = 0.05;
-    c
+    common::fast(url, player, "content-a")
 }
 
 fn parked(dx: f64) -> MotionState {
@@ -54,7 +39,7 @@ fn start_participant(url: &str, motion: MotionState) -> ParticipantHandle {
     ParticipantHandle::start(ParticipantConfig {
         net: fast_net(url, "bot"),
         vessel_name: "Presence".into(),
-        craft: small_craft(),
+        craft: unit_craft(),
         motion,
         tick: Duration::from_millis(20),
         log: false,
@@ -112,7 +97,7 @@ fn participant_presents_an_ordinary_vessel_and_sees_peers_too() {
             "skiff",
             "Skiff",
             WorldPos::new(FrameId::CENTRAL_BODY, glam::DVec3::ZERO),
-            small_craft(),
+            unit_craft(),
         ),
     );
     client
@@ -196,7 +181,7 @@ fn shutdown_leaves_the_vessel_stale_but_claimable_r5() {
     let participant = ParticipantHandle::start(ParticipantConfig {
         net,
         vessel_name: "Presence".into(),
-        craft: small_craft(),
+        craft: unit_craft(),
         motion: parked(15.0),
         tick: Duration::from_millis(20),
         log: false,

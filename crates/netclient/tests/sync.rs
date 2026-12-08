@@ -2,21 +2,17 @@
 //! (then three) client cores in one test process — no display, no app. This is
 //! the fixture shape WI 858's participant reuses.
 
+mod common;
+
+use common::{fast, store, unit_craft};
 use sounding_netclient::{NetClient, NetConfig, NetError, SyncCommand, SyncHandle, SyncStatus};
-use sounding_server::store::StoreConfig;
 use sounding_server::{start, ServerOptions};
 use sounding_sim::frame::{FrameId, WorldPos};
 use sounding_sim::persist::CraftSubgraph;
 use sounding_sim::vessel::{mint_vessel_id, Fate, VesselRecord};
-use sounding_sim::voxel::{Material, Voxel, VoxelCraft};
 use std::time::{Duration, Instant};
 
 fn fix_record(vessel_id: &str, name: &str, owner: &str, stamp: f64) -> VesselRecord {
-    let mut craft = VoxelCraft::new(1.0);
-    craft.voxels.push(Voxel {
-        cell: glam::IVec3::ZERO,
-        material: Material::ALUMINIUM,
-    });
     VesselRecord::from_surface(
         vessel_id,
         name,
@@ -27,7 +23,7 @@ fn fix_record(vessel_id: &str, name: &str, owner: &str, stamp: f64) -> VesselRec
             "starter",
             name,
             WorldPos::new(FrameId::CENTRAL_BODY, glam::DVec3::ZERO),
-            craft,
+            unit_craft(),
         ),
     )
 }
@@ -35,21 +31,17 @@ fn fix_record(vessel_id: &str, name: &str, owner: &str, stamp: f64) -> VesselRec
 fn test_server() -> sounding_server::ServerHandle {
     start(ServerOptions {
         addr: "127.0.0.1:0".into(),
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            // Generous: leases are not this test's subject (the WI 856 lesson).
-            lease_ttl: 300.0,
-        },
+        // Generous: leases are not this test's subject (the WI 856 lesson).
+        store: store(300.0),
         ..Default::default()
     })
     .expect("server starts")
 }
 
+/// `common::fast` with a 0.2 s heartbeat.
 fn fast_config(url: &str, player: &str) -> NetConfig {
-    let mut c = NetConfig::new(url, "invite", player, "content-a");
+    let mut c = fast(url, player, "content-a");
     c.heartbeat_period = 0.2;
-    c.fetch_period = 0.05;
     c
 }
 
@@ -259,11 +251,7 @@ fn lease_expiry_reconnect_reclaims_and_republishes_the_own_vessel() {
     // choices — the WI 856 lesson).
     let server = start(ServerOptions {
         addr: "127.0.0.1:0".into(),
-        store: StoreConfig {
-            invite_token: "invite".into(),
-            content_identity: None,
-            lease_ttl: 0.3,
-        },
+        store: store(0.3),
         ..Default::default()
     })
     .expect("server starts");
