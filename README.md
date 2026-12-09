@@ -183,6 +183,42 @@ after the M4 legs both instances are relaunched fresh on the pad in one subspace
 fly one craft into the other) — the milestone gate's setup tool, not its replacement.
 Without a display, run it under a virtual one (`Xvfb :93 &`, then `DISPLAY=:93`).
 
+## Visual-test lane
+
+A rendering or engine change is checked by machine on `ai3`'s RTX 5090 (WI 2991). The lane copies this
+tree to `ai3` (tracked and untracked files, compared by content), builds it there, launches each enabled pose in
+[dev/lane/poses.json](dev/lane/poses.json) off-screen in **capture mode**, checks each scene's health, and
+compares each frame exactly against the approved golden in [dev/lane/goldens.json](dev/lane/goldens.json).
+
+```sh
+reeve reserve ai3 --wi <WI> --for 1h --gpu rtx5090 --note "Sounding visual-test lane"
+python3 dev/lane/lane.py run --wi <WI>                  # exit 0 pass, 1 frames moved or smoke failed, 2 refused
+python3 dev/lane/lane.py approve tmp/lane/<run-id>      # accept the moved/new frames as goldens
+reeve release ai3 --wi <WI>
+```
+
+- **A full run** (30 poses, 2 fresh launches each, 4 at a time) took 170 s with no rebuild; each launch
+  is about 11 s (600 frames at 60 Hz). A cold build on `ai3` adds about 3 minutes.
+- **Statuses:** `pass` (pixel-identical to the golden); `moved` (differs); `new` (no golden yet);
+  `rebaseline` (the golden was taken on another host, GPU or driver); `unstable` (the two launches
+  differ); `allowance` (a pose known not to be bit-stable, smoke-checked only, naming the work item
+  that removes it); `smoke-fail` (the app exited non-zero, logged `Path not found`, a panic or an
+  `ERROR`, was not ready at its shot, its bus port was not its own, reported the wrong atmosphere, or
+  rendered one flat colour). A disabled pose is skipped and listed, under its work item.
+- **Outputs** go to `tmp/lane/<run-id>/`: the run's manifest (host, GPU, driver, VBIOS, kernel,
+  commit, tree hash, Bevy version), every frame and sidecar, the app logs, and `sheet.jpg`, one
+  labelled row per frame that did not pass: golden, new, and their difference ×8.
+- **Goldens:** `approve` is the only command that changes them. Each entry in `goldens.json` records
+  the pixel hash and where it was taken; the images live outside the repo in
+  `~/.local/share/sounding-lane/frames/` (`SOUNDING_LANE_STORE`), keyed by pixel hash. Approval needs
+  2 identical launches, no smoke failure, and a run of the current working tree.
+- **Capture mode** is `SOUNDING_CAPTURE=<plan.json>` on the ordinary binary: no window, a frozen
+  1/60 s clock, debug commands (the `POST /debug` body) applied at fixed frames, and shots taken at
+  fixed frames once streaming, the star bake and asset loads have been quiet for the plan's
+  readiness window. The lane writes the plans; see `crates/app/src/capture.rs`.
+- **Headless UI layout** is tested without a GPU in the ordinary `cargo test` run
+  (`crates/app/src/ui_layout.rs`: stacking, overlap and fit of the workshop Build UI and the gallery).
+
 ## AI companion
 
 `cargo run -p companion` starts an external agent that flies the craft through

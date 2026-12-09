@@ -110,13 +110,37 @@ struct BusDebugRx(Mutex<Receiver<DebugCommand>>);
 /// The latest debug-camera pose JSON, written by Bevy (`publish_camera`) and served by the
 /// server thread at `GET /camera` (WI 784) so an agent can read where it framed.
 #[derive(Resource)]
-struct BusCamera(Arc<Mutex<String>>);
+pub(crate) struct BusCamera(Arc<Mutex<String>>);
+
+impl BusCamera {
+    /// The JSON `GET /camera` serves now.
+    pub(crate) fn current(&self) -> String {
+        self.0.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(json: &str) -> Self {
+        Self(Arc::new(Mutex::new(json.to_owned())))
+    }
+}
 
 /// The latest star-sky + sun + optics snapshot JSON (WI 1200), written by
 /// Bevy (`publish_sky`) and served at `GET /sky` — the numeric readback the
 /// slice-8 `[agent]` inspections quote.
 #[derive(Resource)]
-struct BusSky(Arc<Mutex<String>>);
+pub(crate) struct BusSky(Arc<Mutex<String>>);
+
+impl BusSky {
+    /// The JSON `GET /sky` serves now.
+    pub(crate) fn current(&self) -> String {
+        self.0.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(json: &str) -> Self {
+        Self(Arc::new(Mutex::new(json.to_owned())))
+    }
+}
 
 /// Bridge from an active scene to the bus publisher (WI 569): the latest active-craft
 /// autonomy snapshot. A scene that owns a `FlightCraft` (e.g. `-- play`, `-- autopilot`)
@@ -379,18 +403,26 @@ fn json_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Drains screenshot requests (WI 647): spawns a primary-window framebuffer capture that saves a PNG
-/// to [`ScreenshotPath`] a frame or two later (the capture is async on the render thread).
-fn drain_screenshots(rx: Res<BusScreenshotRx>, path: Res<ScreenshotPath>, mut commands: Commands) {
+/// Drains screenshot requests (WI 647): spawns a framebuffer capture that saves a PNG to
+/// [`ScreenshotPath`] a frame or two later (the capture is async on the render thread). In capture
+/// mode (WI 2991) there is no window surface, so it captures the off-screen target instead.
+fn drain_screenshots(
+    rx: Res<BusScreenshotRx>,
+    path: Res<ScreenshotPath>,
+    offscreen: Option<Res<crate::capture::CaptureTarget>>,
+    mut commands: Commands,
+) {
     if let Ok(rx) = rx.0.lock() {
         let mut requested = false;
         while rx.try_recv().is_ok() {
             requested = true; // coalesce bursts into one capture
         }
         if requested {
-            commands
-                .spawn(Screenshot::primary_window())
-                .observe(save_to_disk(path.0.clone()));
+            let shot = match &offscreen {
+                Some(target) => Screenshot::image(target.0.clone()),
+                None => Screenshot::primary_window(),
+            };
+            commands.spawn(shot).observe(save_to_disk(path.0.clone()));
         }
     }
 }

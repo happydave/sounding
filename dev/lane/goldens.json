@@ -1,0 +1,545 @@
+{
+  "goldens": {
+    "bodies@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "0f095b89f3f43574216948a6f51a1d7e303713c9690207a9bfddfe5a2527fc2f",
+      "png_sha256": "fc47a1d369d7c224abc1e055e3dbc4f54d6eabf70a77cd0d30425b1a686718b6",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "break@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "f74666e0dab109595586f254b9da6e25d000975d8fefbd2ef115f2ec7dca08ea",
+      "png_sha256": "e71d223531b0db10fce467f3163088e0a8da6ef385019e8d979f578db8b9bed1",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "collide@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "be994c140668e54bd1b0cb0bfcc942c74f9be9c611baa47e96f200b75f88e670",
+      "png_sha256": "758937ce4d812ba3ec833f5ec8d1c6929855f93dde164fc6d8180b6864199b95",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "compartments@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "5a590cbad5668170a7dbd6e5b21359dbf11b5cc7e5f915b8bebf90118c6ed492",
+      "png_sha256": "9d94b8a42656ccf0380b837d3f0fb106d4839b4d5e83534e22c59cbc1d965bf5",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "crash@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "1e6e5693774fe8d74a7328503e850fb9311d72a98e4c3b5b036afb076ee291aa",
+      "png_sha256": "ed702ab237970dfe0717ca880b26b312538cc9e9aa6ce797ff4893c1a61ff722",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "editor@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "638f36ee6905d51d798fe559e2304d535713a6313fe75e3c1b0b1de7e66a0529",
+      "png_sha256": "7ed0c413bb8de7042bf3d962711620598e26c81faa2f8b4124432c6944075249",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "flooding@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "1766a989b27e8a8817de45867856fb715e381917b7a8320b122c51dfdef0083b",
+      "png_sha256": "b58d4bcdd9030db244186fa52b5405f92324b322d6b86da6c8a6e16dc3435398",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "gallery@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "d98570d4c6f77557ed50b9f39e9f4ed04ebf5a817516c44cfce7d2de7ec9c9bf",
+      "png_sha256": "477abf6840372adbf410b21629900b07e62eb81021910258c72fe0c00e66cdf2",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "harbor@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "de8e51ca8203ff9ee1fbc9ec61f428c89dd553e3f9a43baf6b0abc605ee5d37a",
+      "png_sha256": "c570863410b6c685b6d9f37019ed5468744e6370d0728353c0a3abafad90867a",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "land@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "69334303114d34bb7cc290a5a1167e8d1a8814465350365f49bbc78f59b8b0b6",
+      "png_sha256": "83da9bb73ecc8037d86a560b1cbaa919c771139ba4afff1144a4f14df708dc9d",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "materials@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "cff2eb867d001f6464fcef16453dba932711ed2aca6896831cc3a53beed18edd",
+      "png_sha256": "4f59d812377ab71d3375c39492ab7872ad30e8c98d90c43e5f2f2fe97c26c54b",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "moon@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "8170569b1f3ed7249512aeb333388d451c9d0a8335cfebbcfae8bded51485f40",
+      "png_sha256": "1d445845ba0cf2da644f22e4b79ed114be77f54dac3f316cb67ec078da63f51c",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "planet@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "67b42fab690d04eed25e985d274df99d180e90d75ceafe640f5cbe457a61bc95",
+      "png_sha256": "1445372ecf6a9f3c9015920fb92b60998bb188970d922e4ed0f6979c008544b1",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "play@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "ea14b090df872052cab319ab35920650cee4bcc621e7673c814d7813e98341c9",
+      "png_sha256": "b3ba00bc47af06f8d461806318fc2242d8e0b8bdf99405025fecab943726ea92",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "rover@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "2c3fb7a29903abce64531c5009f14d3e98de995084b8c961f195b2ee06af37ee",
+      "png_sha256": "2b99b5676dac4d6136f881c6844e28002eadf51136e3bd22728ecc8101817d59",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "scenario@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "cb7f238687272f7b7d91e343ce769d225485ac4daad3b0e0271d9683a7eb5f6c",
+      "png_sha256": "73ebba9bc5262f401c045a0fb5ce80040351921dab5ff0be79a40bf813e4fb07",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "skins@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "791b87ff1923a24022d3bcd3f5904c01b997bde4a3c54dddc0b79dde1a72021e",
+      "png_sha256": "8028f08ed9ed050ea4d411113a245be23ade03ac8b16be26fdab147818b5efa1",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "surface-7-ocean@high_orbit": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "18e38924eb61128869cfc5b5d884adb7048cf88b701748b1cce0c4d8ccdadae5",
+      "png_sha256": "91440b46aeb6862257150bb948f8722e7acb381b08bbaeaf63e8ab4bd42b4096",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "surface-7-ocean@pole_horizon_2km": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "278b4723ebf286db9fb1e86d9c8252da57da5f59b89685a54ab38cdda3a7a329",
+      "png_sha256": "b8f03404a17dfcec48dee22146eeff392eda971d5b5ce49fb48e7a00a802e0c2",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "surface-7-ocean@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "90f40ef9229b471919ed19cfb3057c3498160d68a0a5561481deb6c70dd9e37a",
+      "png_sha256": "0cb41acd563c70c702840794a762b003f85bbd62d80c8b888bf60b12f8fe3f36",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "surface-7-ocean@sun_in_view": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "81e04fff501bb3c7964534225e9f91c6989ce0d35827cf1da24397ebf9483ffc",
+      "png_sha256": "a05dcbebc3e75a35be074fafc69aef0371aa9a6272073196d8bbfc08d8ad06af",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "surface@grazing_horizon_6km": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "f690093fdf671829f19631fe542c8c1244fce4b8f3bd54a6ce624c13efe7c764",
+      "png_sha256": "eff90be75814ee2b212beec6f857c484d8eaafcf3ffaba09fe582d488f265414",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "surface@high_orbit": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "1cd1c39c7e342366f732e8b1acc0af8988e4db0c4e29f845d5a608e1504a1a2a",
+      "png_sha256": "4c9c8037f047749d4b350b022a404a6d45a7d5b9a5d2e3bdd689fe8b46512de8",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "surface@nadir_20km": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "ceea22656bc3ed7e1b66e95517fb39a10e8d524cdbb2ac45d063e8e53c674ea5",
+      "png_sha256": "211b58af59b72698191e75d4622b9e905e68cf8bcc07826dca2718e8117fcafc",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "surface@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "29c167e9919b3a44b85d0706b02ba9f53484cb41db30d2b0ce3dfab452808cc6",
+      "png_sha256": "62ea6ec679ce4721d643c826e2c6cef80925915047c5afdbd96b30f8b29dfcf9",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "windtunnel@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "3dd1c7e1a93f51fdbbc88020b3653ef14307284ef4d6479b80164de7bfa31a55",
+      "png_sha256": "7b62e0b5497b0ace60b9d6e2aacd8fdfc7e213e725e1a521c087b3c5eef9c7e9",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    },
+    "workshop@start": {
+      "approved_at": "2026-12-09T02:10:32-07:00",
+      "bevy": "0.19.1",
+      "code_tree_sha256": "6605e76bf77df63b32f88fa6506e9dbf7eb7f2eda020ca7749b454d01f813957",
+      "commit": "7e40c19efad84a7cf908e07f82d8a0159e0abc4c",
+      "driver": "615.71.09",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "host": "ai3",
+      "kernel": "7.0.0-42-generic",
+      "pixel_sha256": "baa009c3166a07b4e5ae0a5b674431c65b000497f4039f1b87c3a5b85d9e122f",
+      "png_sha256": "bcb9859adcb03e507b5cf3c791ae7d947c538fa8d887c5bec51ebe386c470be0",
+      "resolution": "1280x720",
+      "run_id": "20261209-020732-6605e76b",
+      "size": [
+        1280,
+        720
+      ],
+      "tree_dirty": true,
+      "vbios": "98.02.2E.00.F3"
+    }
+  },
+  "version": 1
+}

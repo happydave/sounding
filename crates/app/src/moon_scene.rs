@@ -43,6 +43,7 @@ use sounding_sim::voxel::{
     Material, Part, PartKind, RimSpec, SuspensionSpec, TireSpec, Voxel, VoxelCraft,
 };
 
+use crate::capture::Readiness;
 use crate::floating_origin::{
     render_translation, AnchorCamera, FloatingOrigin, FloatingOriginPlugin, WorldPlacement,
 };
@@ -77,6 +78,12 @@ impl Plugin for MoonScenePlugin {
                     hud,
                 )
                     .chain(),
+            )
+            .add_systems(
+                Update,
+                publish_readiness.after(stream_surface).run_if(
+                    resource_exists::<Readiness>.and_then(resource_exists::<ChunkStreamer>),
+                ),
             );
     }
 }
@@ -106,6 +113,20 @@ struct ChunkStreamer {
     live: HashMap<QuadNode, Entity>,
     meshing: HashMap<QuadNode, Task<ChunkMesh>>,
     ready: Vec<(QuadNode, ChunkMesh)>,
+    /// Desired leaves not yet resident after the last `stream_surface`.
+    missing: usize,
+}
+
+impl ChunkStreamer {
+    /// Work left before the resident set is the desired set (the capture readiness count, WI 2991).
+    fn unsettled_count(&self) -> usize {
+        self.meshing.len() + self.ready.len() + self.missing
+    }
+}
+
+/// Reports the streamer's unsettled work to the capture mode's readiness signal (WI 2991).
+fn publish_readiness(streamer: Res<ChunkStreamer>, mut readiness: ResMut<Readiness>) {
+    readiness.report("moon-stream", streamer.unsettled_count() as u32);
 }
 
 #[derive(Component)]
@@ -438,6 +459,10 @@ fn stream_surface(
             commands.entity(e).despawn();
         }
     }
+    streamer.missing = desired
+        .iter()
+        .filter(|n| !streamer.live.contains_key(n))
+        .count();
 }
 
 fn to_bevy_mesh(meshes: &mut Assets<Mesh>, chunk: &ChunkMesh) -> Handle<Mesh> {
@@ -516,3 +541,6 @@ fn hud(world: Res<MoonWorld>, mut text: Query<&mut Text, With<HudText>>) {
          W/S throttle \u{b7} A/D steer \u{b7} Space brake \u{b7} P pause",
     );
 }
+
+#[cfg(test)]
+mod tests;

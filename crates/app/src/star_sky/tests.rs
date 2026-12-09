@@ -210,3 +210,19 @@ fn ties_go_to_the_lower_entity() {
     .expect("an atmosphere");
     assert_eq!(picked.inner_radius, INNER, "the lower Entity's atmosphere");
 }
+
+#[test]
+fn the_bake_is_pending_until_built_or_failed() {
+    let mut state = StarSkyState::default();
+    assert_eq!(bake_pending(false, &state), 0, "no sky wanted");
+    assert_eq!(bake_pending(true, &state), 1, "wanted, not yet built");
+    state.ready = true;
+    assert_eq!(bake_pending(true, &state), 0, "built");
+    state.ready = false;
+    state.error = Some("boom".into());
+    assert_eq!(
+        bake_pending(true, &state),
+        0,
+        "failed: an error, not pending"
+    );
+}

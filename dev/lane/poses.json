@@ -1,0 +1,362 @@
+{
+  "_about": "Sounding's visual-test lane pose list (WI 2991). Each pose is one fresh launch. A pose holds a golden only when its frame is bit-stable; otherwise it carries an allowance naming the work item that removes it. Read by dev/lane/lane.py.",
+  "defaults": {
+    "size": [
+      1280,
+      720
+    ],
+    "shot_frame": 600,
+    "ready_window": 300
+  },
+  "error_allowlist": [],
+  "poses": [
+    {
+      "id": "editor@start",
+      "args": [],
+      "golden": true
+    },
+    {
+      "id": "bodies@start",
+      "args": [
+        "bodies"
+      ],
+      "golden": true
+    },
+    {
+      "id": "planet@start",
+      "args": [
+        "planet"
+      ],
+      "golden": true
+    },
+    {
+      "id": "rover@start",
+      "args": [
+        "rover"
+      ],
+      "golden": true
+    },
+    {
+      "id": "dive@start",
+      "args": [
+        "dive"
+      ],
+      "allowance": {
+        "wi": "2992",
+        "reason": "frames differ between launches under the frozen clock (1 of 3 launches in WI 2991's measurement)"
+      }
+    },
+    {
+      "id": "break@start",
+      "args": [
+        "break"
+      ],
+      "golden": true
+    },
+    {
+      "id": "compartments@start",
+      "args": [
+        "compartments"
+      ],
+      "golden": true
+    },
+    {
+      "id": "flooding@start",
+      "args": [
+        "flooding"
+      ],
+      "golden": true
+    },
+    {
+      "id": "windtunnel@start",
+      "args": [
+        "windtunnel"
+      ],
+      "golden": true
+    },
+    {
+      "id": "materials@start",
+      "args": [
+        "materials"
+      ],
+      "golden": true
+    },
+    {
+      "id": "skins@start",
+      "args": [
+        "skins"
+      ],
+      "golden": true
+    },
+    {
+      "id": "land@start",
+      "args": [
+        "land"
+      ],
+      "golden": true
+    },
+    {
+      "id": "collide@start",
+      "args": [
+        "collide"
+      ],
+      "golden": true
+    },
+    {
+      "id": "crash@start",
+      "args": [
+        "crash"
+      ],
+      "golden": true
+    },
+    {
+      "id": "workshop@start",
+      "args": [
+        "workshop"
+      ],
+      "golden": true
+    },
+    {
+      "id": "terrainmesh@start",
+      "args": [
+        "terrainmesh"
+      ],
+      "golden": true,
+      "disabled": {
+        "wi": "2993",
+        "reason": "models/terrain.glb fails to load (JPEG textures, no jpeg feature): an ERROR line and a load error every launch"
+      }
+    },
+    {
+      "id": "gallery@start",
+      "args": [
+        "gallery"
+      ],
+      "golden": true
+    },
+    {
+      "id": "harbor@start",
+      "args": [
+        "harbor"
+      ],
+      "golden": true
+    },
+    {
+      "id": "moon@start",
+      "args": [
+        "moon"
+      ],
+      "golden": true,
+      "expect": {
+        "atmosphere": false
+      }
+    },
+    {
+      "id": "scenario@start",
+      "args": [
+        "scenario"
+      ],
+      "golden": true,
+      "expect": {
+        "atmosphere": true
+      }
+    },
+    {
+      "id": "play@start",
+      "args": [
+        "play"
+      ],
+      "golden": true,
+      "expect": {
+        "atmosphere": true
+      }
+    },
+    {
+      "id": "launch@start",
+      "args": [
+        "launch"
+      ],
+      "allowance": {
+        "wi": "2992",
+        "reason": "frames differ between launches under the frozen clock (1 of 3 launches in WI 2991's measurement)"
+      },
+      "expect": {
+        "atmosphere": true
+      }
+    },
+    {
+      "id": "autopilot@start",
+      "args": [
+        "autopilot"
+      ],
+      "allowance": {
+        "wi": "2992",
+        "reason": "frames differ between launches under the frozen clock (1 of 3 launches in WI 2991's measurement)"
+      },
+      "expect": {
+        "atmosphere": true
+      }
+    },
+    {
+      "id": "surface@start",
+      "args": [
+        "surface"
+      ],
+      "expect": {
+        "atmosphere": false
+      },
+      "golden": true
+    },
+    {
+      "id": "surface@high_orbit",
+      "args": [
+        "surface"
+      ],
+      "actions": [
+        {
+          "frame": 1,
+          "debug": {
+            "named_pose": "high_orbit"
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": false
+      },
+      "golden": true
+    },
+    {
+      "id": "surface@nadir_20km",
+      "args": [
+        "surface"
+      ],
+      "actions": [
+        {
+          "frame": 1,
+          "debug": {
+            "named_pose": "nadir_20km"
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": false
+      },
+      "golden": true
+    },
+    {
+      "id": "surface@grazing_horizon_6km",
+      "args": [
+        "surface"
+      ],
+      "actions": [
+        {
+          "frame": 1,
+          "debug": {
+            "named_pose": "grazing_horizon_6km"
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": false
+      },
+      "golden": true
+    },
+    {
+      "id": "surface-7-ocean@start",
+      "args": [
+        "surface",
+        "7",
+        "ocean"
+      ],
+      "expect": {
+        "atmosphere": true
+      },
+      "golden": true
+    },
+    {
+      "id": "surface-7-ocean@sun_in_view",
+      "args": [
+        "surface",
+        "7",
+        "ocean"
+      ],
+      "actions": [
+        {
+          "frame": 1,
+          "debug": {
+            "set_sun": {
+              "elevation_deg": 10.0,
+              "azimuth_deg": 0.0
+            }
+          }
+        },
+        {
+          "frame": 1,
+          "debug": {
+            "set_orbit": {
+              "altitude_m": 2000.0,
+              "lat_deg": 89.5,
+              "lon_deg": 0.0,
+              "look": {
+                "direction": [
+                  0.9848,
+                  0.1736,
+                  0.0
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": true
+      },
+      "golden": true
+    },
+    {
+      "id": "surface-7-ocean@high_orbit",
+      "args": [
+        "surface",
+        "7",
+        "ocean"
+      ],
+      "actions": [
+        {
+          "frame": 1,
+          "debug": {
+            "named_pose": "high_orbit"
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": true
+      },
+      "golden": true
+    },
+    {
+      "id": "surface-7-ocean@pole_horizon_2km",
+      "args": [
+        "surface",
+        "7",
+        "ocean"
+      ],
+      "actions": [
+        {
+          "frame": 1,
+          "debug": {
+            "set_orbit": {
+              "altitude_m": 2000.0,
+              "lat_deg": 89.5,
+              "lon_deg": 0.0,
+              "look": "horizon"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": true
+      },
+      "golden": true
+    }
+  ]
+}

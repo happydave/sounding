@@ -47,6 +47,8 @@ pub struct ChunkStreamer {
     live: HashMap<QuadNode, Entity>,
     meshing: HashMap<QuadNode, Task<ChunkMesh>>,
     ready: Vec<(QuadNode, ChunkMesh)>,
+    /// Desired leaves not yet resident after the last [`stream`].
+    missing: usize,
 }
 
 impl ChunkStreamer {
@@ -57,6 +59,11 @@ impl ChunkStreamer {
     /// Number of in-flight + ready (pending) chunks (for HUD/telemetry).
     pub fn pending_count(&self) -> usize {
         self.meshing.len() + self.ready.len()
+    }
+    /// Work left before the resident set is the desired set: in-flight and ready builds plus
+    /// desired leaves not yet resident (the capture readiness count, WI 2991).
+    pub fn unsettled_count(&self) -> usize {
+        self.pending_count() + self.missing
     }
 }
 
@@ -168,6 +175,10 @@ pub fn stream(
             commands.entity(e).despawn();
         }
     }
+    streamer.missing = desired
+        .iter()
+        .filter(|n| !streamer.live.contains_key(n))
+        .count();
 }
 
 /// Set each resident chunk's render transform relative to `anchor_world` (the same
@@ -195,3 +206,6 @@ fn to_bevy_mesh(meshes: &mut Assets<Mesh>, chunk: &ChunkMesh) -> Handle<Mesh> {
     mesh.insert_indices(Indices::U32(chunk.indices.clone()));
     meshes.add(mesh)
 }
+
+#[cfg(test)]
+mod tests;

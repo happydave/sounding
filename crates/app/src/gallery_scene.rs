@@ -290,3 +290,6 @@ fn update_inspector(sel: Res<Selected>, mut q: Query<&mut Text, With<InspectorTe
         }
     };
 }
+
+#[cfg(test)]
+mod tests;

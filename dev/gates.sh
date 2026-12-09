@@ -43,6 +43,8 @@ gate build-dev  cargo build -p sounding --features dev
 gate clippy     cargo clippy --all-targets -- -D warnings
 gate clippy-dev cargo clippy -p sounding --features dev --all-targets -- -D warnings
 gate test       cargo test --workspace
+# The visual-test lane's own unit tests (WI 2991); the lane itself runs on ai3 (README).
+gate lane-py    env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev/lane
 for crate in sounding_sim sounding_server sounding_netclient; do
   gate "tree-${crate}" headless "$crate"
 done

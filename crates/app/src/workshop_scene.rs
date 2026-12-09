@@ -1089,6 +1089,12 @@ impl Plugin for WorkshopScenePlugin {
                 )
                     .chain()
                     .run_if(in_state(WorkshopMode::Test)),
+            )
+            .add_systems(
+                Update,
+                publish_moon_readiness
+                    .after(moon_stream)
+                    .run_if(resource_exists::<crate::capture::Readiness>),
             );
     }
 }
@@ -2336,6 +2342,19 @@ fn build_test_ground(
             ..Default::default()
         };
         (TestGround::Flat(terrain), ROVER_GRAVITY, None)
+    }
+}
+
+/// Reports the moon Test's streaming to the capture mode's readiness signal (WI 2991).
+fn publish_moon_readiness(
+    moon: Option<Res<MoonRender>>,
+    mut readiness: ResMut<crate::capture::Readiness>,
+) {
+    if let Some(moon) = moon {
+        readiness.report(
+            "workshop-moon-stream",
+            moon.streamer.unsettled_count() as u32,
+        );
     }
 }
 

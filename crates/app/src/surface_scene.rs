@@ -55,6 +55,7 @@ use sounding_sim::surface_mesh::{
 };
 use sounding_sim::surface_scan::{boundary_config, resident_leaves};
 
+use crate::capture::Readiness;
 use crate::debug_control::{
     BiomeViewState, DebugCameraContext, DebugControllable, DebugOverlayState, SplatState,
 };
@@ -268,6 +269,14 @@ impl Plugin for SurfaceScenePlugin {
                     hud,
                 )
                     .chain(),
+            )
+            .add_systems(
+                Update,
+                (
+                    publish_readiness.after(stream_surface),
+                    crate::capture::publish_material_deps::<SurfaceGeomorph>,
+                )
+                    .run_if(resource_exists::<Readiness>.and_then(resource_exists::<SplatAssets>)),
             );
     }
 }
@@ -342,6 +351,26 @@ struct StreamStats {
     meshing: usize,
     ready: usize,
     uploaded: usize,
+    /// Desired leaves not yet resident.
+    missing: usize,
+}
+
+impl StreamStats {
+    /// Work left before the resident set is the desired set (the capture readiness count, WI 2991).
+    fn unsettled(&self) -> usize {
+        self.meshing + self.ready + self.missing
+    }
+}
+
+/// Reports streaming and the splat arrays' load to the capture mode's readiness signal (WI 2991):
+/// a textured look that switches on late would change a frame.
+fn publish_readiness(
+    stats: Res<StreamStats>,
+    splat: Res<SplatAssets>,
+    mut readiness: ResMut<Readiness>,
+) {
+    let splat_pending = u32::from(splat.albedo.is_some() && !splat.loaded);
+    readiness.report("surface-stream", stats.unsettled() as u32 + splat_pending);
 }
 
 /// Triangles per chunk (grid + skirt) at the default resolution — for the triangle
@@ -864,6 +893,10 @@ fn stream_surface(
         meshing: streamer.meshing.len(),
         ready: streamer.ready.len(),
         uploaded,
+        missing: desired
+            .iter()
+            .filter(|n| !streamer.live.contains_key(n))
+            .count(),
     };
 }
 
@@ -1065,6 +1098,7 @@ fn hud(
     splat_assets: Res<SplatAssets>,
     streamer: Res<ChunkStreamer>,
     camera: Query<&WorldPlacement, With<AnchorCamera>>,
+    version: Res<crate::capture::VersionLabel>,
     mut text: Query<&mut Text, With<HudText>>,
 ) {
     let Ok(mut t) = text.single_mut() else {
@@ -1084,7 +1118,7 @@ fn hud(
          body: {name}\nradius: {rkm:.0} km\naltitude: {akm:.1} km\n\
          chunks: {live} live, {pend} meshing\natmosphere: {atmo}\n\n\
          W/A/S/D move \u{b7} R/F up/down \u{b7} arrows look \u{b7} F3 overlay [{ov}] \u{b7} F6 view [{view}] \u{b7} F7 splat [{splat}] \u{b7} F8 sky",
-        ver = env!("CARGO_PKG_VERSION"),
+        ver = version.0,
         name = body.asset.name,
         rkm = body.field.radius() / 1000.0,
         akm = alt / 1000.0,
@@ -1102,3 +1136,6 @@ fn hud(
         },
     );
 }
+
+#[cfg(test)]
+mod tests;

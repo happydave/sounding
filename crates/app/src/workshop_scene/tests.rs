@@ -121,3 +121,84 @@ fn wheeled_lattice_drives_as_a_rover() {
 fn default_lattice_is_not_a_rover() {
     assert!(assemble_rover(&default_lattice(), DVec3::ZERO, ROVER_GRAVITY).is_none());
 }
+
+/// The Build UI laid out headless at 1280×720 (WI 2991, the WI 2986 stacking class).
+mod build_ui_layout {
+    use super::*;
+    use crate::ui_layout::{fits, headless_ui_app, overlap, rect, stack_index};
+
+    const W: u32 = 1280;
+    const H: u32 = 720;
+
+    fn build_ui() -> (App, [Entity; 4]) {
+        let mut app = headless_ui_app(W, H);
+        app.add_systems(Startup, enter_build);
+        for _ in 0..3 {
+            app.update();
+        }
+        let world = app.world_mut();
+        let palette = world
+            .query_filtered::<Entity, With<crate::build::PaletteRoot>>()
+            .single(world)
+            .expect("the palette");
+        let hud = world
+            .query_filtered::<Entity, With<BuildHud>>()
+            .single(world)
+            .expect("the Build HUD");
+        let by_z = |world: &mut World, z: GlobalZIndex| {
+            world
+                .query::<(Entity, &GlobalZIndex)>()
+                .iter(world)
+                .find(|(_, g)| **g == z)
+                .map(|(e, _)| e)
+                .expect("a root at that z")
+        };
+        let help = by_z(world, crate::build::BUILD_HELP_Z);
+        let modal = by_z(world, crate::build::MODAL_Z);
+        (app, [palette, help, hud, modal])
+    }
+
+    #[test]
+    fn the_help_line_draws_over_the_palette_and_the_modal_over_both() {
+        let (app, [palette, help, _, modal]) = build_ui();
+        assert!(
+            stack_index(&app, help) > stack_index(&app, palette),
+            "help line under the palette"
+        );
+        assert!(stack_index(&app, modal) > stack_index(&app, help));
+        assert!(stack_index(&app, modal) > stack_index(&app, palette));
+    }
+
+    #[test]
+    fn the_help_line_and_hud_fit_the_window() {
+        let (app, [_, help, hud, _]) = build_ui();
+        for (name, e) in [("help line", help), ("HUD", hud)] {
+            let r = rect(&app, e);
+            assert!(
+                r.width() > 0.0 && r.height() > 0.0,
+                "{name} laid out: {r:?}"
+            );
+            assert!(fits(r, W, H), "{name} {r:?} leaves the {W}x{H} window");
+        }
+    }
+
+    #[test]
+    #[ignore = "WI 2994: the palette lays out 931 px tall in a 720 px window"]
+    fn the_palette_fits_the_window() {
+        let (app, [palette, ..]) = build_ui();
+        let r = rect(&app, palette);
+        assert!(
+            r.width() > 0.0 && r.height() > 0.0,
+            "palette laid out: {r:?}"
+        );
+        assert!(fits(r, W, H), "palette {r:?} leaves the {W}x{H} window");
+    }
+
+    #[test]
+    fn the_hud_overlaps_neither_the_palette_nor_the_help_line() {
+        let (app, [palette, help, hud, _]) = build_ui();
+        let h = rect(&app, hud);
+        assert!(!overlap(h, rect(&app, palette)), "HUD {h:?} on the palette");
+        assert!(!overlap(h, rect(&app, help)), "HUD {h:?} on the help line");
+    }
+}

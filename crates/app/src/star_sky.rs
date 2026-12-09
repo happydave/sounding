@@ -236,8 +236,30 @@ impl Plugin for StarSkyPlugin {
                     update_overlay,
                 )
                     .chain(),
+            )
+            .add_systems(
+                Update,
+                publish_readiness.run_if(resource_exists::<crate::capture::Readiness>),
             );
     }
+}
+
+/// Reports the bake to the capture mode's readiness signal (WI 2991): pending from the scene's
+/// spec until the cubemap is built; a failed bake is an error, not pending.
+fn publish_readiness(
+    spec: Option<Res<StarSkySpec>>,
+    state: Res<StarSkyState>,
+    mut readiness: ResMut<crate::capture::Readiness>,
+) {
+    if let Some(e) = &state.error {
+        readiness.error(format!("star sky: {e}"));
+    }
+    readiness.report("star-sky", bake_pending(spec.is_some(), &state));
+}
+
+/// 1 while a sky is wanted and neither built nor failed, else 0.
+fn bake_pending(wanted: bool, state: &StarSkyState) -> u32 {
+    u32::from(wanted && !state.ready && state.error.is_none())
 }
 
 /// A tagged camera clears to black (the transition is black → stars, never

@@ -42,6 +42,7 @@ mod bodies_scene;
 mod break_scene;
 mod build;
 mod bus;
+mod capture;
 mod catalog_arg;
 mod check_cli;
 mod collide_scene;
@@ -84,6 +85,8 @@ mod sun_rig;
 mod surface_scene;
 mod surface_stream;
 mod terrain_mesh_scene;
+#[cfg(test)]
+mod ui_layout;
 mod voxel_skin;
 mod wind_tunnel_scene;
 mod workshop_scene;
@@ -217,7 +220,20 @@ fn main() {
     )
     .expect("initial orbit is bound");
 
+    // The visual-test lane's capture mode (WI 2991): off-screen, frozen clock, shots at fixed
+    // frames. A plan that cannot be used ends the process before any frame runs.
+    let capture = match capture::plan_from_env() {
+        Some(Err(e)) => {
+            eprintln!("capture: {e}");
+            std::process::exit(capture::EXIT_PLAN_ERROR);
+        }
+        Some(Ok(plan)) => Some(plan),
+        None => None,
+    };
+    let capturing = capture.is_some();
+
     let mut app = App::new();
+    app.init_resource::<capture::VersionLabel>();
     // Gamepad mapping table (WI 617): one rebindable resource read by the keyboard input systems
     // (rover/rocket/flight/build-camera) as an additive controller source.
     app.init_resource::<gamepad::GamepadMap>();
@@ -227,20 +243,28 @@ fn main() {
     // input guard in any scene that runs the voxel editor (standalone editor + workshop Build).
     app.init_resource::<craft_library::CraftLibraryModal>();
     app.init_resource::<craft_library::CurrentCraftName>();
-    app.add_plugins(DefaultPlugins)
-        .add_plugins(OrbitPlugin {
-            central_body,
-            initial_orbit,
-        })
-        .add_plugins(FlightControlPlugin)
-        .add_plugins(SimDiagnosticsPlugin)
-        .add_plugins(bus::BusPlugin::default())
-        .add_plugins(replay::ReplayPlugin)
-        .add_plugins(debug_control::DebugControlPlugin)
-        .add_plugins(sun_rig::SunRigPlugin)
-        // Multiplayer net adapter (WI 857): dormant unless SOUNDING_SERVER/
-        // SOUNDING_INVITE/SOUNDING_PLAYER are set — single-player is untouched.
-        .add_plugins(net::NetPlugin);
+    match capture {
+        Some(plan) => {
+            app.add_plugins(capture::default_plugins(plan.size))
+                .add_plugins(capture::CapturePlugin { plan });
+        }
+        None => {
+            app.add_plugins(DefaultPlugins);
+        }
+    }
+    app.add_plugins(OrbitPlugin {
+        central_body,
+        initial_orbit,
+    })
+    .add_plugins(FlightControlPlugin)
+    .add_plugins(SimDiagnosticsPlugin)
+    .add_plugins(bus::BusPlugin::default())
+    .add_plugins(replay::ReplayPlugin)
+    .add_plugins(debug_control::DebugControlPlugin)
+    .add_plugins(sun_rig::SunRigPlugin)
+    // Multiplayer net adapter (WI 857): dormant unless SOUNDING_SERVER/
+    // SOUNDING_INVITE/SOUNDING_PLAYER are set — single-player is untouched.
+    .add_plugins(net::NetPlugin);
 
     match selected_scene() {
         Scene::Editor => {
@@ -320,7 +344,14 @@ fn main() {
     #[cfg(feature = "dev")]
     add_dev_tools(&mut app);
 
-    app.run();
+    let exit = app.run();
+    if capturing {
+        // The lane reads the capture's outcome from the exit status.
+        std::process::exit(match exit {
+            AppExit::Success => 0,
+            AppExit::Error(code) => i32::from(code.get()),
+        });
+    }
 }
 
 /// Registers dev-only tooling. Compiled only under the `dev` feature so that
