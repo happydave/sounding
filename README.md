@@ -43,7 +43,7 @@ live in the project's `tickets` repository under `docs/projects/sounding/`.
 ## Prerequisites
 
 - A modern Rust toolchain via [rustup](https://rustup.rs) (stable; developed on
-  1.96). A distro `rustc` may be too old for Bevy 0.18.
+  1.96). A distro `rustc` may be too old for Bevy 0.19 (MSRV 1.95).
 - For the **windowed app** on Linux, Bevy's system libraries — at minimum
   `libwayland-dev` and `libxkbcommon-dev`; audio/gamepad support may also need
   `libasound2-dev` and `libudev-dev`. The headless core needs none of these.

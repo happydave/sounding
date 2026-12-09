@@ -250,7 +250,7 @@ pub fn spawn_craft_library_overlay(commands: &mut Commands) -> Entity {
         .spawn((
             Text::new(""),
             TextFont {
-                font_size: 20.0,
+                font_size: FontSize::Px(20.0),
                 ..default()
             },
             TextColor(Color::srgb(0.95, 0.97, 1.0)),
@@ -263,6 +263,7 @@ pub fn spawn_craft_library_overlay(commands: &mut Commands) -> Entity {
                 ..default()
             },
             Visibility::Hidden,
+            crate::build::MODAL_Z,
             CraftLibraryHud,
         ))
         .id()

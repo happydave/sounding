@@ -207,7 +207,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: 10_000.0,
-            shadows_enabled: false,
+            shadow_maps_enabled: false,
             ..default()
         },
         Transform::from_xyz(6.0, 8.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -226,7 +226,7 @@ fn setup(
         Text::new(hud_text(&view)),
         HudText,
         TextFont {
-            font_size: 15.0,
+            font_size: FontSize::Px(15.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.93, 1.0)),
@@ -273,11 +273,11 @@ fn apply_body(
         return;
     }
     if let Some(mats) = mats {
-        if let Some(m) = materials.get_mut(&mats.body) {
+        if let Some(mut m) = materials.get_mut(&mats.body) {
             m.base_color = body_tint(&view.asset);
         }
         let atmo = atmo_tint(&view.asset);
-        if let Some(m) = materials.get_mut(&mats.atmo) {
+        if let Some(mut m) = materials.get_mut(&mats.atmo) {
             m.base_color = atmo.unwrap_or(Color::NONE);
         }
         if let Ok(mut vis) = shell.single_mut() {

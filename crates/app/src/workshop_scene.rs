@@ -33,9 +33,11 @@
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{light_consts::lux, AtmosphereEnvironmentMapLight};
+use bevy::light::{
+    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+};
 use bevy::math::{DMat3, DQuat, DVec3};
-use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
+use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 
@@ -1135,7 +1137,7 @@ fn enter_build(mut commands: Commands) {
     commands.spawn((
         DirectionalLight {
             illuminance: 8_000.0,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_xyz(6.0, 14.0, 8.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -1145,7 +1147,7 @@ fn enter_build(mut commands: Commands) {
     commands.spawn((
         Text::new("workshop · BUILD"),
         TextFont {
-            font_size: 18.0,
+            font_size: FontSize::Px(18.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),
@@ -1163,7 +1165,7 @@ fn enter_build(mut commands: Commands) {
             "left-click place · right-click remove · middle-drag orbit · scroll zoom · pad: right-stick orbit / bumpers zoom · Tab material · X rotate shape · H solid/shell fill · T panel mode (thin plates on faces) · K save vehicle · O load vehicle · P pause · Enter → TEST (4 wheels ⇒ drive it)",
         ),
         TextFont {
-            font_size: 14.0,
+            font_size: FontSize::Px(14.0),
             ..default()
         },
         TextColor(Color::srgb(0.7, 0.75, 0.8)),
@@ -1173,6 +1175,7 @@ fn enter_build(mut commands: Commands) {
             left: Val::Px(12.0),
             ..default()
         },
+        build::BUILD_HELP_Z,
         BuildEntity,
     ));
     build::spawn_palette(&mut commands);
@@ -1376,7 +1379,7 @@ fn enter_test(
         commands.spawn((
             DirectionalLight {
                 illuminance: illum,
-                shadows_enabled: is_moon,
+                shadow_maps_enabled: is_moon,
                 ..default()
             },
             Transform::from_xyz(6.0, 14.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -1388,7 +1391,7 @@ fn enter_test(
         commands.spawn((
             Text::new("workshop · TEST (rover)"),
             TextFont {
-                font_size: 18.0,
+                font_size: FontSize::Px(18.0),
                 ..default()
             },
             TextColor(Color::srgb(0.9, 0.95, 1.0)),
@@ -1406,7 +1409,7 @@ fn enter_test(
                 "W/S drive · A/D steer · Space brake · pad: stick steer / triggers throttle / LB brake / right-stick look / Start pause / Back → BUILD · P pause · R replay [/] scrub · G cockpit · Backspace reset · Enter → BUILD",
             ),
             TextFont {
-                font_size: 14.0,
+                font_size: FontSize::Px(14.0),
                 ..default()
             },
             TextColor(Color::srgb(0.7, 0.75, 0.8)),
@@ -1560,7 +1563,7 @@ fn enter_test(
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_rotation(Quat::from_rotation_x(-0.5) * Quat::from_rotation_y(0.6)),
@@ -1569,7 +1572,7 @@ fn enter_test(
     commands.spawn((
         Text::new("workshop · TEST"),
         TextFont {
-            font_size: 18.0,
+            font_size: FontSize::Px(18.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),
@@ -1587,7 +1590,7 @@ fn enter_test(
             "Shift/Ctrl throttle · Z/X full/cut · WSAD QE attitude · T SAS  F off · pad: stick pitch-roll / bumpers yaw / triggers throttle / Y SAS / right-stick look / Start pause / Back → BUILD · ,/. warp · Backspace reset · Enter → BUILD",
         ),
         TextFont {
-            font_size: 14.0,
+            font_size: FontSize::Px(14.0),
             ..default()
         },
         TextColor(Color::srgb(0.7, 0.75, 0.8)),
@@ -1601,10 +1604,15 @@ fn enter_test(
     ));
 
     let cam = world.focus() + DVec3::new(14.0, 7.0, 16.0);
+    // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius` below
+    // the render origin.
+    commands.spawn((
+        Atmosphere::earth(scattering.add(ScatteringMedium::default())),
+        TestEntity,
+    ));
     commands.spawn((
         Camera3d::default(),
         Transform::from_translation(cam.as_vec3()).looking_at(Vec3::new(0.0, 2.0, 0.0), Vec3::Y),
-        Atmosphere::earthlike(scattering.add(ScatteringMedium::default())),
         AtmosphereSettings::default(),
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,

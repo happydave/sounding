@@ -17,6 +17,15 @@ use bevy::prelude::*;
 
 use crate::editor::{EditorState, HoverState, PaletteEntry, PointerOnPalette, PALETTE_GROUPS};
 
+/// Stacking of the Build-mode UI roots that overlap. Roots with equal z stack in query order, which
+/// is not stable across Bevy versions: the palette column runs down past the bottom-left help line,
+/// which draws over it, and the craft-library modal draws over both.
+pub(crate) const PALETTE_Z: GlobalZIndex = GlobalZIndex(1);
+/// See [`PALETTE_Z`].
+pub(crate) const BUILD_HELP_Z: GlobalZIndex = GlobalZIndex(2);
+/// See [`PALETTE_Z`].
+pub(crate) const MODAL_Z: GlobalZIndex = GlobalZIndex(3);
+
 /// Tags every entity owned by Build mode (despawned on leaving Build). Roots only — children of a
 /// tagged root are removed by the recursive despawn, so they must not also carry this (a double
 /// despawn warns).
@@ -61,6 +70,7 @@ pub(crate) fn spawn_palette(commands: &mut Commands) {
             },
             BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
             Interaction::default(),
+            PALETTE_Z,
             PaletteRoot,
             BuildEntity,
         ))
@@ -69,7 +79,7 @@ pub(crate) fn spawn_palette(commands: &mut Commands) {
                 root.spawn((
                     Text::new(*group),
                     TextFont {
-                        font_size: 12.0,
+                        font_size: FontSize::Px(12.0),
                         ..default()
                     },
                     TextColor(Color::srgb(0.55, 0.6, 0.68)),
@@ -109,7 +119,7 @@ pub(crate) fn spawn_palette(commands: &mut Commands) {
                         btn.spawn((
                             Text::new(entry.label()),
                             TextFont {
-                                font_size: 13.0,
+                                font_size: FontSize::Px(13.0),
                                 ..default()
                             },
                             TextColor(Color::srgb(0.88, 0.9, 0.94)),

@@ -100,7 +100,7 @@ pub fn spawn_panel(parent: &mut ChildSpawnerCommands, panel: usize, title: &str)
             w.spawn((
                 Text::new(format!("{title}: --")),
                 TextFont {
-                    font_size: 12.0,
+                    font_size: FontSize::Px(12.0),
                     ..default()
                 },
                 TextColor(Color::srgb(0.8, 0.9, 1.0)),

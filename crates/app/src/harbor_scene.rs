@@ -30,9 +30,11 @@ use std::f32::consts::FRAC_PI_4;
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{light_consts::lux, AtmosphereEnvironmentMapLight};
+use bevy::light::{
+    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+};
 use bevy::math::{DQuat, DVec3};
-use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
+use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 
@@ -547,7 +549,7 @@ fn enter_float(
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_rotation(Quat::from_rotation_x(-0.6) * Quat::from_rotation_y(0.5)),
@@ -558,7 +560,7 @@ fn enter_float(
     commands.spawn((
         Text::new("harbor — Float (Enter: Build)\nWASD: drive / steer   F/G: dive / surface   X: breach\ndraft:  --\nheel:   --\nnet buoy: --\nthrust:  --   fuel: --\nballast: --   rudder: --\nflood: --"),
         TextFont {
-            font_size: 20.0,
+            font_size: FontSize::Px(20.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),
@@ -574,10 +576,15 @@ fn enter_float(
 
     // HDR camera with the atmosphere, orbiting the hull.
     let eye = start_render + scene_cam::orbit_offset(FRAC_PI_4, 0.3, 22.0).as_dvec3();
+    // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius` below
+    // the render origin.
+    commands.spawn((
+        Atmosphere::earth(scattering.add(ScatteringMedium::default())),
+        FloatEntity,
+    ));
     commands.spawn((
         Camera3d::default(),
         Transform::from_translation(eye.as_vec3()).looking_at(start_render.as_vec3(), Vec3::Y),
-        Atmosphere::earthlike(scattering.add(ScatteringMedium::default())),
         AtmosphereSettings::default(),
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,
@@ -726,7 +733,7 @@ fn enter_build(mut commands: Commands) {
             "harbor — Build (Enter: Float)\nmouse: orbit/zoom · L-click place · R-click remove · click palette (left) to pick\nT: panel mode (thin, light) · Tab: material",
         ),
         TextFont {
-            font_size: 18.0,
+            font_size: FontSize::Px(18.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),

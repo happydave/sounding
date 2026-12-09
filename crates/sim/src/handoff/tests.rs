@@ -2,6 +2,8 @@ use super::*;
 use crate::active::{ActivePlugin, FIXED_DT};
 use crate::command::FlightControlPlugin;
 use crate::sim::{CentralBody, OrbitPlugin};
+use bevy_ecs::query::Without;
+use bevy_ecs::resource::IsResource;
 use glam::DVec2;
 
 const MU: f64 = 1.0;
@@ -201,7 +203,7 @@ fn handoff_app() -> App {
 fn craft_gear(app: &mut App) -> (bool, bool) {
     let mut q = app
         .world_mut()
-        .query::<(Option<&Craft>, Option<&ActiveBody>)>();
+        .query_filtered::<(Option<&Craft>, Option<&ActiveBody>), Without<IsResource>>();
     let (c, b) = q.single(app.world()).unwrap();
     (c.is_some(), b.is_some())
 }

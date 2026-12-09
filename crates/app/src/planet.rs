@@ -6,9 +6,11 @@
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{light_consts::lux, AtmosphereEnvironmentMapLight};
+use bevy::light::{
+    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+};
 use bevy::math::DVec3;
-use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
+use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use sounding_sim::frame::{FrameId, WorldPos};
@@ -18,7 +20,7 @@ use std::f32::consts::PI;
 use crate::floating_origin::{AnchorCamera, FloatingOriginPlugin, WorldPlacement};
 
 /// Planet (and atmosphere ground) radius, metres — the shared canonical SI body
-/// (WI 527), matching `Atmosphere::earthlike`.
+/// (WI 527), matching `Atmosphere::earth`.
 const PLANET_RADIUS_M: f64 = CentralBody::EARTHLIKE.radius;
 
 /// The Toy 4 planet scene.
@@ -85,7 +87,7 @@ fn setup_scene(
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_rotation(Quat::from_rotation_x(-0.35)),
@@ -95,10 +97,14 @@ fn setup_scene(
     // HDR camera with Bevy's physically-based atmosphere. Starts near the craft;
     // fly up (`R`) to orbit. `WorldPlacement` + `AnchorCamera` make it the
     // floating-origin anchor, pinned to the render origin in X/Z.
+    // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius` below
+    // the render origin.
+    commands.spawn(Atmosphere::earth(
+        scattering.add(ScatteringMedium::default()),
+    ));
     commands.spawn((
         Camera3d::default(),
         Transform::from_xyz(0.0, 8.0, 0.0).looking_at(Vec3::new(0.0, 3.0, -20.0), Vec3::Y),
-        Atmosphere::earthlike(scattering.add(ScatteringMedium::default())),
         AtmosphereSettings::default(),
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,

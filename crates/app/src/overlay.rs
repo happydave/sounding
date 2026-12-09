@@ -118,7 +118,7 @@ pub fn spawn_overlay(commands: &mut Commands) -> Entity {
             root.spawn((
                 Text::new("cockpit (G)"),
                 TextFont {
-                    font_size: 12.0,
+                    font_size: FontSize::Px(12.0),
                     ..default()
                 },
                 TextColor(Color::srgb(0.6, 0.7, 0.8)),

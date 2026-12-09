@@ -119,7 +119,7 @@ fn setup_view(mut commands: Commands) {
     commands.spawn((
         Text::new("B breach a compartment · R reset"),
         TextFont {
-            font_size: 20.0,
+            font_size: FontSize::Px(20.0),
             ..default()
         },
         TextColor(Color::srgb(0.85, 0.92, 1.0)),

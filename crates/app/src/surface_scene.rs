@@ -24,14 +24,16 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{light_consts::lux, AtmosphereEnvironmentMapLight};
+use bevy::light::{
+    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+};
 use bevy::math::DVec3;
 use bevy::mesh::{
     Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexFormat,
 };
 use bevy::pbr::{
-    Atmosphere, AtmosphereMode, AtmosphereSettings, ExtendedMaterial, MaterialExtension,
-    MaterialExtensionKey, MaterialExtensionPipeline, MaterialPlugin, ScatteringMedium,
+    AtmosphereMode, AtmosphereSettings, ExtendedMaterial, MaterialExtension, MaterialExtensionKey,
+    MaterialExtensionPipeline, MaterialPlugin,
 };
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
@@ -475,19 +477,21 @@ fn setup(
             warn!("terrain array {name} missing — splatting disabled (tint fallback)");
             return None;
         }
-        Some(asset_server.load_with_settings(
-            format!("materials/{name}"),
-            |s: &mut bevy::image::ImageLoaderSettings| {
-                // KTX2 carries its own transfer function; only the sampler is
-                // ours: repeat wrap (tiling), trilinear + anisotropy (terrain
-                // is mostly seen at grazing angles).
-                let mut desc = bevy::image::ImageSamplerDescriptor::linear();
-                desc.address_mode_u = bevy::image::ImageAddressMode::Repeat;
-                desc.address_mode_v = bevy::image::ImageAddressMode::Repeat;
-                desc.anisotropy_clamp = 8;
-                s.sampler = bevy::image::ImageSampler::Descriptor(desc);
-            },
-        ))
+        Some(
+            asset_server
+                .load_builder()
+                .with_settings(|s: &mut bevy::image::ImageLoaderSettings| {
+                    // KTX2 carries its own transfer function; only the sampler is
+                    // ours: repeat wrap (tiling), trilinear + anisotropy (terrain
+                    // is mostly seen at grazing angles).
+                    let mut desc = bevy::image::ImageSamplerDescriptor::linear();
+                    desc.address_mode_u = bevy::image::ImageAddressMode::Repeat;
+                    desc.address_mode_v = bevy::image::ImageAddressMode::Repeat;
+                    desc.anisotropy_clamp = 8;
+                    s.sampler = bevy::image::ImageSampler::Descriptor(desc);
+                })
+                .load(format!("materials/{name}")),
+        )
     };
     commands.insert_resource(SplatAssets {
         albedo: load_array("terrain_albedo.ktx2"),
@@ -513,7 +517,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadows_enabled: false,
+            shadow_maps_enabled: false,
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.5, 0.6, 0.0)),
@@ -542,13 +546,15 @@ fn setup(
     ));
     // Per-body atmosphere (R5, data-driven): airless bodies get no atmosphere.
     if let Some(a) = AtmosphereParams::from_asset(&asset) {
+        // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius`
+        // below the render origin, under the camera the floating origin pins there.
+        cam.commands().spawn(Atmosphere {
+            inner_radius: a.bottom_radius,
+            outer_radius: a.top_radius,
+            ground_albedo: Vec3::from_array(a.ground_albedo),
+            medium: scattering.add(ScatteringMedium::default()),
+        });
         cam.insert((
-            Atmosphere {
-                bottom_radius: a.bottom_radius,
-                top_radius: a.top_radius,
-                ground_albedo: Vec3::from_array(a.ground_albedo),
-                medium: scattering.add(ScatteringMedium::default()),
-            },
             // Raymarch the sky instead of the default lookup-texture path: the
             // sky-view LUT is singular at the zenith, so looking straight up
             // renders its texel grid as a "waffle". Raymarching integrates the
@@ -576,7 +582,7 @@ fn setup(
         Text::new(String::new()),
         HudText,
         TextFont {
-            font_size: 15.0,
+            font_size: FontSize::Px(15.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.93, 1.0)),
@@ -608,7 +614,7 @@ fn setup(
             root.spawn((
                 Text::new("telemetry (F4)"),
                 TextFont {
-                    font_size: 12.0,
+                    font_size: FontSize::Px(12.0),
                     ..default()
                 },
                 TextColor(Color::srgb(0.6, 0.7, 0.8)),
@@ -732,7 +738,7 @@ fn stream_surface(
     for (node, live) in streamer.live.iter_mut() {
         let config = boundary_config(*node, &desired, DEFAULT_MAX_LEVEL);
         if config != live.config {
-            if let Some(m) = geomorph_materials.get_mut(&live.material) {
+            if let Some(mut m) = geomorph_materials.get_mut(&live.material) {
                 m.extension.weld = weld_uniform(config);
                 live.config = config;
             }

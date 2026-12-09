@@ -137,7 +137,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: 11_000.0,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_xyz(8.0, 14.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -166,7 +166,7 @@ fn setup(
             rows
         )),
         TextFont {
-            font_size: 14.0,
+            font_size: FontSize::Px(14.0),
             ..default()
         },
         TextColor(Color::srgb(0.85, 0.9, 1.0)),
@@ -183,7 +183,7 @@ fn setup(
         Text::new("(no part selected)"),
         InspectorText,
         TextFont {
-            font_size: 15.0,
+            font_size: FontSize::Px(15.0),
             ..default()
         },
         TextColor(Color::srgb(0.95, 0.95, 0.8)),

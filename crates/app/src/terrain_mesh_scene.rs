@@ -1,5 +1,5 @@
 //! Terrain-mesh preview scene (`-- terrainmesh`): loads a generated terrain chunk (asset-harness
-//! `3d-static-props`, **heightmap-displacement** pipeline) as a glTF `SceneRoot` and shows it, to
+//! `3d-static-props`, **heightmap-displacement** pipeline) as a glTF `WorldAssetRoot` and shows it, to
 //! validate glb loading + materials in Sounding's real Bevy pipeline.
 //!
 //! The mesh is a clean displaced grid — ~10×10 units in the XZ plane, Y-up, low relief, already
@@ -27,12 +27,12 @@ impl Plugin for TerrainMeshScenePlugin {
 fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
     let scene = asset_server.load(GltfAssetLabel::Scene(0).from_asset(TERRAIN));
     // Already centered + Y-up (~10u, low relief): load near-identity and spin in place.
-    commands.spawn((SceneRoot(scene), Transform::default(), Spin(0.25)));
+    commands.spawn((WorldAssetRoot(scene), Transform::default(), Spin(0.25)));
 
     commands.spawn((
         DirectionalLight {
             illuminance: 12_000.0,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_xyz(6.0, 10.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -51,7 +51,7 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
              ~40k tris; slow-spin",
         ),
         TextFont {
-            font_size: 16.0,
+            font_size: FontSize::Px(16.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),

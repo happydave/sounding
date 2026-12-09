@@ -1,6 +1,8 @@
 use super::*;
 use crate::control::{BatterySpec, ControlComputer};
 use crate::voxel::{Device, Material, Voxel};
+use bevy_ecs::query::Without;
+use bevy_ecs::resource::IsResource;
 use glam::IVec3;
 
 /// The starter blueprint (also the shipped `content/blueprints` artifact):
@@ -615,7 +617,7 @@ fn shipped_dive_scenario_spawns_rails_and_wakes_at_the_interface() {
         app.update();
         let mut q = app
             .world_mut()
-            .query::<Option<&crate::active::ActiveBody>>();
+            .query_filtered::<Option<&crate::active::ActiveBody>, Without<IsResource>>();
         if let Some(active) = q.single(app.world()).unwrap() {
             transitioned = true;
             assert!(

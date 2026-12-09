@@ -22,9 +22,11 @@
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{light_consts::lux, AtmosphereEnvironmentMapLight};
+use bevy::light::{
+    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+};
 use bevy::math::DVec3;
-use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
+use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use sounding_sim::active::{ActiveBody, Gravity};
@@ -296,7 +298,7 @@ fn setup_scene(
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_rotation(Quat::from_rotation_x(-0.5) * Quat::from_rotation_y(0.6)),
@@ -308,7 +310,7 @@ fn setup_scene(
             "gear:       on-rails\naltitude:        0 m\nspeed:       0.0 m/s\nmedium:   vacuum\nhull P:        0.0 kPa\nram P:         0.0 kPa\nskin T:        250 K",
         ),
         TextFont {
-            font_size: 20.0,
+            font_size: FontSize::Px(20.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),
@@ -323,10 +325,14 @@ fn setup_scene(
 
     // HDR camera with Bevy's physically-based atmosphere, chasing the craft.
     let cam = start_render + DVec3::new(18.0, 8.0, 18.0);
+    // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius` below
+    // the render origin.
+    commands.spawn(Atmosphere::earth(
+        scattering.add(ScatteringMedium::default()),
+    ));
     commands.spawn((
         Camera3d::default(),
         Transform::from_translation(cam.as_vec3()).looking_at(start_render.as_vec3(), Vec3::Y),
-        Atmosphere::earthlike(scattering.add(ScatteringMedium::default())),
         AtmosphereSettings::default(),
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,
@@ -440,7 +446,7 @@ fn track_thermal(
         over_limit,
         ablator_remaining,
     });
-    if let Some(material) = materials.get_mut(&mat.0) {
+    if let Some(mut material) = materials.get_mut(&mat.0) {
         material.emissive = glow_color(max_skin);
     }
 }
@@ -614,7 +620,7 @@ fn update_steam(
         let t = puff.age / puff.lifetime;
         tf.translation += puff.vel * dt;
         tf.scale = Vec3::splat(0.8 + t * 3.0); // grow as it rises
-        if let Some(m) = materials.get_mut(&mat.0) {
+        if let Some(mut m) = materials.get_mut(&mat.0) {
             m.base_color = Color::srgba(0.9, 0.92, 0.95, (1.0 - t) * 0.5); // fade out
         }
     }
@@ -757,7 +763,7 @@ fn update_splash(
         tf.translation += puff.vel * dt;
         let t = puff.age / puff.lifetime;
         tf.scale = Vec3::splat(0.6 * (1.0 - 0.4 * t)); // shrink slightly as it fades
-        if let Some(m) = materials.get_mut(&mat.0) {
+        if let Some(mut m) = materials.get_mut(&mat.0) {
             m.base_color = Color::srgba(0.85, 0.9, 0.97, (1.0 - t) * 0.7); // fade out
         }
     }

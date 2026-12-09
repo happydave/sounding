@@ -77,7 +77,7 @@ pub fn animate_water(
     wp.0 = WorldPos::new(FrameId::CENTRAL_BODY, DVec3::new(c.x, 0.0, c.z));
     // Ripple the surface in the patch's local frame.
     let t = time.elapsed_secs();
-    let Some(mesh) = meshes.get_mut(&mesh3d.0) else {
+    let Some(mut mesh) = meshes.get_mut(&mesh3d.0) else {
         return;
     };
     if let Some(VertexAttributeValues::Float32x3(positions)) =

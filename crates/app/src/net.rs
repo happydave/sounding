@@ -1253,7 +1253,7 @@ fn net_ghosts(
             commands.spawn((
                 Text::new(String::new()),
                 TextFont {
-                    font_size: 13.0,
+                    font_size: FontSize::Px(13.0),
                     ..default()
                 },
                 TextColor(GHOST_TINT),
@@ -1401,7 +1401,7 @@ fn net_subspace_panel(
         commands.spawn((
             Text::new(String::new()),
             TextFont {
-                font_size: 13.0,
+                font_size: FontSize::Px(13.0),
                 ..default()
             },
             TextColor(GHOST_TINT),

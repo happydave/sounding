@@ -310,6 +310,7 @@ pub fn drain_input(
                     x: 0.0,
                     y: lines,
                     window,
+                    phase: bevy::input::touch::TouchPhase::Moved,
                 });
             }
         }

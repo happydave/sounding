@@ -138,13 +138,16 @@ pub fn skin_submeshes(craft: &VoxelCraft, skin: VoxelSkin) -> Vec<(Material, Mes
 /// `srgb` true for colour (albedo), false for non-colour data (normal / metallic-roughness
 /// / occlusion). Shared by the craft skins and the textured ground (WI 588).
 pub fn load_repeat(asset_server: &AssetServer, path: String, srgb: bool) -> Handle<Image> {
-    asset_server.load_with_settings(path, move |s: &mut ImageLoaderSettings| {
-        s.is_srgb = srgb;
-        let mut desc = ImageSamplerDescriptor::linear();
-        desc.address_mode_u = ImageAddressMode::Repeat;
-        desc.address_mode_v = ImageAddressMode::Repeat;
-        s.sampler = ImageSampler::Descriptor(desc);
-    })
+    asset_server
+        .load_builder()
+        .with_settings(move |s: &mut ImageLoaderSettings| {
+            s.is_srgb = srgb;
+            let mut desc = ImageSamplerDescriptor::linear();
+            desc.address_mode_u = ImageAddressMode::Repeat;
+            desc.address_mode_v = ImageAddressMode::Repeat;
+            s.sampler = ImageSampler::Descriptor(desc);
+        })
+        .load(path)
 }
 
 /// How far the skin's `base_color` is relaxed toward white over the bespoke albedo (WI 624): the

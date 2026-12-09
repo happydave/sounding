@@ -3,19 +3,19 @@ resolver = "2"
 members = ["crates/sim", "crates/app", "crates/companion", "crates/server", "crates/netclient"]
 
 [workspace.package]
-version = "0.1.238"
+version = "0.1.239"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Dave <projectbrownpants@scienceranch.com>"]
 
 [workspace.dependencies]
-bevy = { version = "0.18.1", features = ["basis-universal"] }
-bevy_app = "0.18.1"
-bevy_ecs = "0.18.1"
-bevy_time = "0.18.1"
-bevy_diagnostic = "0.18.1"
-bevy_log = "0.18.1"
-glam = { version = "0.30", features = ["serde"] }
+bevy = { version = "0.19.1", features = ["basis-universal"] }
+bevy_app = "0.19.1"
+bevy_ecs = "0.19.1"
+bevy_time = "0.19.1"
+bevy_diagnostic = "0.19.1"
+bevy_log = "0.19.1"
+glam = { version = "0.32", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: exact f64 parsing, so a serialized body reloads
 # bit-identically (WI 889 — snapshot integrity digests must hold for arbitrary

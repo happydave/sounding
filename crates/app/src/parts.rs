@@ -393,7 +393,7 @@ pub fn part_glb_scale(kind: PartKind, craft: &VoxelCraft, mount: DVec3, cell: f6
     }
 }
 
-/// Spawn a part's glb `SceneRoot` at `translation`/`rotation`, with a uniform `scale` (see
+/// Spawn a part's glb `WorldAssetRoot` at `translation`/`rotation`, with a uniform `scale` (see
 /// [`part_glb_scale`]). Returns the spawned root entity so the caller can attach markers. Assumes the
 /// part is in the catalog (`part_glb_path` is `Some`); callers handle the placeholder case themselves.
 pub fn spawn_part_mesh(
@@ -410,7 +410,7 @@ pub fn spawn_part_mesh(
     let rotation = rotation * part_up_correction();
     commands
         .spawn((
-            SceneRoot(scene),
+            WorldAssetRoot(scene),
             Transform {
                 translation,
                 rotation,

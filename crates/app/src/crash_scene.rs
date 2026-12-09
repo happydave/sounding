@@ -311,7 +311,7 @@ fn setup_view(mut commands: Commands, fixtures: Res<CrashFixtures>) {
     commands.spawn((
         Text::new("crash: ready"),
         TextFont {
-            font_size: 18.0,
+            font_size: FontSize::Px(18.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),
@@ -330,7 +330,7 @@ fn setup_view(mut commands: Commands, fixtures: Res<CrashFixtures>) {
             slot_name(&fixtures.target),
         )),
         TextFont {
-            font_size: 14.0,
+            font_size: FontSize::Px(14.0),
             ..default()
         },
         TextColor(Color::srgb(0.7, 0.75, 0.8)),

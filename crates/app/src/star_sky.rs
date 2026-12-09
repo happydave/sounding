@@ -40,8 +40,9 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::ClearColorConfig;
 use bevy::core_pipeline::Skybox;
 use bevy::image::{Image, ImageSampler};
+use bevy::light::{atmosphere::ScatteringMedium, Atmosphere};
 use bevy::math::DVec3;
-use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
+use bevy::pbr::AtmosphereSettings;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
@@ -175,7 +176,8 @@ struct StarSkyCubemap {
 /// the sprites right now — read by the F8 overlay and served by `GET /sky`.
 #[derive(Resource, Default, Clone, Serialize)]
 pub struct SkyOptics {
-    /// The sky camera carries an `Atmosphere` (false ⇒ airless: factors 1).
+    /// The renderer draws an atmosphere for the sky camera (false ⇒ airless:
+    /// factors 1).
     pub atmosphere: bool,
     /// The sprite nearest the view centre, with its numbers.
     pub nearest: Option<NearestOptics>,
@@ -433,7 +435,7 @@ fn attach_skybox(
 ) {
     for cam in &cams {
         commands.entity(cam).insert(Skybox {
-            image: ready.image.clone(),
+            image: Some(ready.image.clone()),
             brightness: ready.brightness,
             rotation: Quat::IDENTITY,
         });
@@ -482,33 +484,52 @@ fn place_sprites(
 /// twinkle deliberately beats this at meaningful amplitude (plan B2).
 const FACTOR_EPSILON: f32 = 1.0 / 512.0;
 
+/// The atmosphere Bevy's renderer draws for a camera at `cam`
+/// (`bevy_pbr::atmosphere::extract_atmosphere`): none unless the camera has
+/// `AtmosphereSettings`, else the `Atmosphere` entity nearest the camera,
+/// ties to the lower `Entity`. Returned with the camera's altitude above its
+/// `inner_radius`, measured in the atmosphere entity's (scaled) frame as the
+/// shader's view position is.
+fn rendered_atmosphere<'a>(
+    cam: Vec3,
+    has_settings: bool,
+    atmospheres: impl IntoIterator<Item = (Entity, &'a Atmosphere, &'a GlobalTransform)>,
+) -> Option<(&'a Atmosphere, f64)> {
+    if !has_settings {
+        return None;
+    }
+    let (_, atmo, tf) = atmospheres.into_iter().min_by(|(ea, _, ta), (eb, _, tb)| {
+        let da = cam.distance(ta.translation());
+        let db = cam.distance(tb.translation());
+        da.total_cmp(&db).then_with(|| ea.cmp(eb))
+    })?;
+    let (scale, _, centre) = tf.to_scale_rotation_translation();
+    let local = (cam.as_dvec3() - centre.as_dvec3()) / scale.as_dvec3();
+    Some((atmo, local.length() - atmo.inner_radius as f64))
+}
+
 /// Applies the atmosphere to every sprite (WI 1200, plan B2): colour ×
 /// `transmittance × veil × twinkle`, computed by the CPU mirror
-/// (`crate::star_optics`) from the camera's own `Atmosphere` + medium (plan
-/// I3). Airless cameras (no `Atmosphere` component) leave the sprites at
-/// their spawned colour — slice-7 behavior exactly (plan I2). Also publishes
-/// the nearest-to-centre sprite's numbers ([`SkyOptics`]) for the overlay
-/// and `GET /sky`.
-#[allow(clippy::type_complexity)]
+/// (`crate::star_optics`) from the atmosphere the renderer draws for the sky
+/// camera ([`rendered_atmosphere`]) and its medium (plan I3). Without one the
+/// sprites keep their spawned colour — slice-7 behavior exactly (plan I2).
+/// Also publishes the nearest-to-centre sprite's numbers ([`SkyOptics`]) for
+/// the overlay and `GET /sky`.
+#[allow(clippy::too_many_arguments)]
 fn apply_sprite_optics(
     time: Res<Time>,
     sun: Res<SunState>,
     mut optics: ResMut<SkyOptics>,
     media: Res<Assets<ScatteringMedium>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    cam: Query<
-        (
-            &GlobalTransform,
-            Option<&Atmosphere>,
-            Option<&AtmosphereSettings>,
-        ),
-        With<StarSkyCamera>,
-    >,
+    cam: Query<(&GlobalTransform, Has<AtmosphereSettings>), With<StarSkyCamera>>,
+    atmospheres: Query<(Entity, &Atmosphere, &GlobalTransform)>,
     mut sprites: Query<(&mut SkySprite, &MeshMaterial3d<StandardMaterial>)>,
 ) {
-    let Ok((cam_tf, atmosphere, settings)) = cam.single() else {
+    let Ok((cam_tf, has_settings)) = cam.single() else {
         return;
     };
+    let atmosphere = rendered_atmosphere(cam_tf.translation(), has_settings, atmospheres);
     let fwd = *cam_tf.forward();
     let mut best: Option<(f32, NearestOptics)> = None;
     fn consider(best: &mut Option<(f32, NearestOptics)>, d: f32, n: NearestOptics) {
@@ -516,7 +537,7 @@ fn apply_sprite_optics(
             *best = Some((d, n));
         }
     }
-    let Some(atmo) = atmosphere else {
+    let Some((atmo, altitude)) = atmosphere else {
         // Airless: sprites stay at spawn colour; report factors of 1.
         for (sp, _) in &sprites {
             let d = sp.direction.dot(fwd);
@@ -538,12 +559,7 @@ fn apply_sprite_optics(
         optics.nearest = best.map(|(_, n)| n);
         return;
     };
-    let scale = settings.map(|s| s.scene_units_to_m).unwrap_or(1.0) as f64;
-    let geo = ShellGeometry::new(
-        atmo.bottom_radius,
-        atmo.top_radius,
-        cam_tf.translation().y as f64 * scale,
-    );
+    let geo = ShellGeometry::new(atmo.inner_radius, atmo.outer_radius, altitude);
     let Some(medium) = media.get(&atmo.medium) else {
         return; // medium asset not ready yet; next frame
     };
@@ -578,7 +594,7 @@ fn apply_sprite_optics(
             },
         );
         if (factor - sp.last_factor).abs().max_element() >= FACTOR_EPSILON {
-            if let Some(m) = materials.get_mut(&mat.0) {
+            if let Some(mut m) = materials.get_mut(&mat.0) {
                 let c = sp.base * factor;
                 m.base_color = Color::linear_rgb(c.x, c.y, c.z);
                 sp.last_factor = factor;
@@ -619,7 +635,7 @@ fn update_overlay(
             Text::new(String::new()),
             StarSkyText,
             TextFont {
-                font_size: 14.0,
+                font_size: FontSize::Px(14.0),
                 ..default()
             },
             TextColor(Color::srgb(0.85, 0.9, 1.0)),
@@ -708,3 +724,6 @@ fn update_overlay(
     }
     **t = s;
 }
+
+#[cfg(test)]
+mod tests;

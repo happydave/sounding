@@ -1,13 +1,13 @@
 use super::*;
 
-/// Earth's shell (the `Atmosphere::earthlike` geometry) from sea level.
+/// Earth's shell (the `Atmosphere::earth` geometry) from sea level.
 fn earth() -> ShellGeometry {
     ShellGeometry::new(6_360_000.0, 6_460_000.0, 0.0)
 }
 
 fn earth_medium() -> ScatteringMedium {
     // Resolutions only matter for GPU LUT creation; the CPU reads terms.
-    ScatteringMedium::earthlike(16, 16)
+    ScatteringMedium::earth(16, 16)
 }
 
 /// Plan B1: 40-sample vs 400-sample quadrature agree within 1 % per

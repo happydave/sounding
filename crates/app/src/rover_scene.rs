@@ -201,7 +201,7 @@ fn setup_view(mut commands: Commands) {
     commands.spawn((
         Text::new("speed:   0.0 m/s\nheight:  0.00 m"),
         TextFont {
-            font_size: 20.0,
+            font_size: FontSize::Px(20.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),

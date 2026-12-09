@@ -1,5 +1,7 @@
 use super::*;
 use crate::active::ActiveBody;
+use bevy_ecs::query::Without;
+use bevy_ecs::resource::IsResource;
 
 #[test]
 fn wrench_composes_additively() {
@@ -674,7 +676,7 @@ fn auto_drop_to_active_fires_below_the_interface() {
 
     let mut q = app
         .world_mut()
-        .query::<(Option<&Craft>, Option<&ActiveBody>)>();
+        .query_filtered::<(Option<&Craft>, Option<&ActiveBody>), Without<IsResource>>();
     let (on_rails, active) = q.single(app.world()).unwrap();
     assert!(active.is_some(), "craft should have been woken to active");
     assert!(on_rails.is_none(), "craft should have left rails");
@@ -762,7 +764,7 @@ fn one_craft_orbits_hands_off_and_descends_in_si() {
 
         let mut q = app
             .world_mut()
-            .query::<(Option<&Craft>, Option<&ActiveBody>)>();
+            .query_filtered::<(Option<&Craft>, Option<&ActiveBody>), Without<IsResource>>();
         let (on_rails, active) = q.single(app.world()).unwrap();
         if let Some(active_body) = active {
             transitioned = true;

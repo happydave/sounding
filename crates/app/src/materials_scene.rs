@@ -35,7 +35,10 @@ fn setup(
     // Base colour is sRGB (default loader); normal / metallic-roughness / occlusion are
     // non-colour data and MUST load as linear (is_srgb = false), or lighting goes wrong.
     let linear = |path: String| {
-        asset_server.load_with_settings(path, |s: &mut ImageLoaderSettings| s.is_srgb = false)
+        asset_server
+            .load_builder()
+            .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
+            .load(path)
     };
     let material = materials.add(StandardMaterial {
         base_color_texture: Some(asset_server.load(format!("materials/{MATERIAL}_albedo.png"))),
@@ -91,7 +94,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: 10_000.0,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_xyz(5.0, 9.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -113,7 +116,7 @@ fn setup(
              if relief looks inverted, re-derive the normal with --flip-g"
         )),
         TextFont {
-            font_size: 16.0,
+            font_size: FontSize::Px(16.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),

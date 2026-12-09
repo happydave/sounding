@@ -23,9 +23,11 @@
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{light_consts::lux, AtmosphereEnvironmentMapLight};
+use bevy::light::{
+    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+};
 use bevy::math::DVec3;
-use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
+use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use sounding_sim::autopilot::{Autopilot, GravityTurn};
@@ -308,7 +310,7 @@ fn spawn_visuals(
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_rotation(Quat::from_rotation_x(-0.5) * Quat::from_rotation_y(0.6)),
@@ -319,7 +321,7 @@ fn spawn_visuals(
     commands.spawn((
         Text::new(format!("scenario: {}", flight.name)),
         TextFont {
-            font_size: 18.0,
+            font_size: FontSize::Px(18.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),
@@ -337,7 +339,7 @@ fn spawn_visuals(
             "Shift/Ctrl throttle · Z/X full/cut · WSAD QE attitude · T hold  R kill  F off · 1/2/3/0 autopilot · C/V tier · ,/. warp · P pause",
         ),
         TextFont {
-            font_size: 14.0,
+            font_size: FontSize::Px(14.0),
             ..default()
         },
         TextColor(Color::srgb(0.7, 0.75, 0.8)),
@@ -350,10 +352,14 @@ fn spawn_visuals(
     ));
 
     let cam = render_world(&flight) + DVec3::new(16.0, 7.0, 16.0);
+    // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius` below
+    // the render origin.
+    commands.spawn(Atmosphere::earth(
+        scattering.add(ScatteringMedium::default()),
+    ));
     commands.spawn((
         Camera3d::default(),
         Transform::from_translation(cam.as_vec3()).looking_at(Vec3::new(0.0, 4.0, 0.0), Vec3::Y),
-        Atmosphere::earthlike(scattering.add(ScatteringMedium::default())),
         AtmosphereSettings::default(),
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,

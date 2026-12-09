@@ -18,10 +18,12 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{light_consts::lux, AtmosphereEnvironmentMapLight};
+use bevy::light::{
+    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+};
 use bevy::math::DVec3;
 use bevy::mesh::{Indices, PrimitiveTopology};
-use bevy::pbr::{Atmosphere, AtmosphereMode, AtmosphereSettings, ScatteringMedium};
+use bevy::pbr::{AtmosphereMode, AtmosphereSettings};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
@@ -192,7 +194,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadows_enabled: false,
+            shadow_maps_enabled: false,
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.6, 0.5, 0.0)),
@@ -217,13 +219,15 @@ fn setup(
         crate::star_sky::StarSkyCamera,
     ));
     if let Some(a) = AtmosphereParams::from_asset(&asset) {
+        // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius`
+        // below the render origin, under the camera the floating origin pins there.
+        cam.commands().spawn(Atmosphere {
+            inner_radius: a.bottom_radius,
+            outer_radius: a.top_radius,
+            ground_albedo: Vec3::from_array(a.ground_albedo),
+            medium: scattering.add(ScatteringMedium::default()),
+        });
         cam.insert((
-            Atmosphere {
-                bottom_radius: a.bottom_radius,
-                top_radius: a.top_radius,
-                ground_albedo: Vec3::from_array(a.ground_albedo),
-                medium: scattering.add(ScatteringMedium::default()),
-            },
             AtmosphereSettings {
                 rendering_method: AtmosphereMode::Raymarched,
                 ..default()
@@ -242,7 +246,7 @@ fn setup(
         Text::new(String::new()),
         HudText,
         TextFont {
-            font_size: 15.0,
+            font_size: FontSize::Px(15.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.93, 1.0)),

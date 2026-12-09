@@ -88,7 +88,7 @@ fn setup_view(mut commands: Commands) {
     commands.spawn((
         Text::new("H toggle hatch · B breach hull · R reset"),
         TextFont {
-            font_size: 20.0,
+            font_size: FontSize::Px(20.0),
             ..default()
         },
         TextColor(Color::srgb(0.9, 0.95, 1.0)),

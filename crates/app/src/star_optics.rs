@@ -4,8 +4,8 @@
 //! it washed out by daylight?" — computed from **the same `ScatteringMedium`
 //! terms and `Atmosphere` geometry the GPU scattering pass consumes** (plan
 //! I3: one source of optical truth), in the shader's own frame (Bevy
-//! `functions.wgsl::get_view_position`: world origin on the surface, up = +Y,
-//! `r = bottom_radius + camera_y × scene_units_to_m`).
+//! `functions.wgsl::get_view_position`: the camera in the atmosphere entity's
+//! frame, so `r` is its distance from the planet centre; up = +Y).
 //!
 //! Why a mirror at all: the baked faint-field cubemap sits *behind*
 //! `RenderSky`, whose dual-source blend multiplies it by per-channel
@@ -21,13 +21,13 @@
 //!
 //! Everything here is plain math over plain values: no ECS, no GPU, no
 //! `Assets` — the caller (`star_sky::apply_sprite_optics`) snapshots the
-//! camera's `Atmosphere` + medium and hands them in. The falloff formulas are
-//! transcribed from `bevy_pbr::medium.rs` (its `Falloff::sample` is private),
-//! including the normalised exponential — **not** the textbook `exp(−h/H)`;
+//! rendered `Atmosphere` + medium and hands them in. The falloff formulas are
+//! transcribed from `bevy_light`'s `Falloff::sample`, including the
+//! normalised exponential — **not** the textbook `exp(−h/H)`;
 //! the medium *values* are never copied, only read from the live asset.
 
+use bevy::light::atmosphere::{Falloff, ScatteringMedium};
 use bevy::math::{Vec3, Vec3A};
-use bevy::pbr::{Falloff, ScatteringMedium};
 
 /// Quadrature sample count for one ray's optical depth. The self-consistency
 /// test pins 40 vs 400 within 1 %, so the choice is cost, not correctness;
@@ -63,29 +63,30 @@ pub const SCINT_EXP: f32 = 0.7;
 /// Amplitude ceiling — a star may flicker, never vanish-and-double.
 pub const SCINT_A_MAX: f32 = 0.35;
 
-/// The atmosphere geometry the shader uses, snapshotted from the camera's
-/// `Atmosphere` component + `AtmosphereSettings.scene_units_to_m` and the
-/// camera's world-space height. All metres, f64 for the ray geometry.
+/// The atmosphere geometry the shader uses, snapshotted from the rendered
+/// `Atmosphere` and the camera's altitude above its `inner_radius`. All
+/// metres, f64 for the ray geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct ShellGeometry {
-    /// `Atmosphere::bottom_radius`, m.
-    pub bottom_radius: f64,
-    /// `Atmosphere::top_radius`, m.
-    pub top_radius: f64,
-    /// Camera radius `r₀ = bottom + max(0, camera_y × scene_units_to_m)`,
-    /// clamped into `[bottom, ∞)` the way the shader clamps to the surface.
+    /// `Atmosphere::inner_radius`, m.
+    pub inner_radius: f64,
+    /// `Atmosphere::outer_radius`, m.
+    pub outer_radius: f64,
+    /// Camera radius `r₀ = inner + max(0, altitude)`, clamped into
+    /// `[inner, ∞)` the way the shader clamps to the surface.
     pub camera_radius: f64,
 }
 
 impl ShellGeometry {
-    /// Builds the geometry from the camera's component values, mirroring
-    /// `get_view_position` (clamp below the surface to the surface).
-    pub fn new(bottom_radius: f32, top_radius: f32, camera_y_m: f64) -> Self {
-        let bottom = bottom_radius as f64;
+    /// Builds the geometry from the atmosphere's radii and the camera's
+    /// altitude, mirroring `get_view_position` (clamp below the surface to the
+    /// surface).
+    pub fn new(inner_radius: f32, outer_radius: f32, altitude_m: f64) -> Self {
+        let inner = inner_radius as f64;
         Self {
-            bottom_radius: bottom,
-            top_radius: top_radius as f64,
-            camera_radius: (bottom + camera_y_m).max(bottom),
+            inner_radius: inner,
+            outer_radius: outer_radius as f64,
+            camera_radius: (inner + altitude_m).max(inner),
         }
     }
 }
@@ -94,7 +95,7 @@ impl ShellGeometry {
 /// and whether it ends on the ground (the star is behind the planet).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RayPath {
-    /// Never touches the shell (camera above `top_radius`, looking away).
+    /// Never touches the shell (camera above `outer_radius`, looking away).
     Misses,
     /// Crosses atmosphere over `[enter, exit]` and leaves through the top.
     Through { enter: f64, exit: f64 },
@@ -121,14 +122,14 @@ fn sphere_hits(r: f64, mu: f64, radius: f64) -> Option<(f64, f64)> {
 /// Classifies the ray against the shell.
 fn ray_path(geo: &ShellGeometry, mu: f64) -> RayPath {
     let r = geo.camera_radius;
-    let top = sphere_hits(r, mu, geo.top_radius);
+    let top = sphere_hits(r, mu, geo.outer_radius);
     let Some((_, top_exit)) = top else {
         return RayPath::Misses; // outside, aimed wide of the shell entirely
     };
     if top_exit <= 0.0 {
         return RayPath::Misses; // shell is entirely behind the camera
     }
-    let enter = if r <= geo.top_radius {
+    let enter = if r <= geo.outer_radius {
         0.0
     } else {
         match top {
@@ -136,8 +137,8 @@ fn ray_path(geo: &ShellGeometry, mu: f64) -> RayPath {
             _ => return RayPath::Misses, // inside-out grazing: no forward entry
         }
     };
-    // Ground hit: the first positive root against the bottom sphere.
-    if let Some((g0, g1)) = sphere_hits(r, mu, geo.bottom_radius) {
+    // Ground hit: the first positive root against the inner sphere.
+    if let Some((g0, g1)) = sphere_hits(r, mu, geo.inner_radius) {
         let ground = if g0 > 1e-3 {
             Some(g0)
         } else if g1 > 1e-3 && mu < 0.0 {
@@ -160,13 +161,13 @@ fn ray_path(geo: &ShellGeometry, mu: f64) -> RayPath {
 /// The falloff-parameter `p ∈ [0, 1]` at radius `r`: 1 at the surface, 0 at
 /// the shell top, linear in radius between (the medium LUT's own mapping).
 fn falloff_p(geo: &ShellGeometry, r: f64) -> f32 {
-    let span = (geo.top_radius - geo.bottom_radius).max(1.0);
-    (1.0 - (r - geo.bottom_radius) / span).clamp(0.0, 1.0) as f32
+    let span = (geo.outer_radius - geo.inner_radius).max(1.0);
+    (1.0 - (r - geo.inner_radius) / span).clamp(0.0, 1.0) as f32
 }
 
-/// `Falloff` sampled exactly as `bevy_pbr::medium.rs` samples it (the
-/// function there is private, so the formulas are transcribed — normalised
-/// exponential and all; the *values* still come from the live asset).
+/// `Falloff` sampled exactly as `bevy_light`'s `Falloff::sample` samples it
+/// (the formulas are transcribed — normalised exponential and all; the
+/// *values* still come from the live asset).
 fn sample_falloff(f: &Falloff, p: f32) -> f32 {
     match f {
         Falloff::Linear => p,
