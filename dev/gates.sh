@@ -3,11 +3,13 @@
 # tmp/gate_<tag>_<name>.log; the chain stops at the first gate that fails.
 #
 #   dev/gates.sh [tag]      tag names the log set (default: local)
+#
+# On ai, cargo is the compile guard: run this under a reeve claim with
+# REEVE_WI=<wi> and LIVE_CHECK=<wi> set (the test gate is a live check), and
+# never with ~/.cargo/bin first on PATH, which bypasses the guard.
 set -u
 
 cd "$(dirname "$0")/.." || exit 99
-# rustup's toolchain first: a distro rustc earlier on PATH can be too old to read the lockfile.
-export PATH="$HOME/.cargo/bin:$PATH"
 
 tag="${1:-local}"
 mkdir -p tmp
@@ -34,7 +36,7 @@ headless() {
   [ "$n" -eq 0 ]
 }
 
-echo "$(rustc --version) at $(git rev-parse --short HEAD)"
+echo "$(cargo --version) at $(git rev-parse --short HEAD)"
 gate fmt-check  cargo fmt --all --check
 gate build      cargo build
 gate build-dev  cargo build -p sounding --features dev
