@@ -197,8 +197,8 @@ python3 dev/lane/lane.py approve tmp/lane/<run-id>      # accept the moved/new f
 reeve release ai3 --wi <WI>
 ```
 
-- **A full run** (30 poses, 2 fresh launches each, 4 at a time) took 170 s with no rebuild; each launch
-  is about 11 s (600 frames at 60 Hz). A cold build on `ai3` adds about 3 minutes.
+- **A full run** (every enabled pose, 2 fresh launches each, 4 at a time) takes about 3 minutes without a
+  rebuild; a launch is about 11 s (600 frames at 60 Hz). A cold build on `ai3` adds about 3 minutes.
 - **Statuses:** `pass` (pixel-identical to the golden); `moved` (differs); `new` (no golden yet);
   `rebaseline` (the golden was taken on another host, GPU or driver); `unstable` (the two launches
   differ); `allowance` (a pose known not to be bit-stable, smoke-checked only, naming the work item
@@ -211,7 +211,7 @@ reeve release ai3 --wi <WI>
 - **Goldens:** `approve` is the only command that changes them. Each entry in `goldens.json` records
   the pixel hash and where it was taken; the images live outside the repo in
   `~/.local/share/sounding-lane/frames/` (`SOUNDING_LANE_STORE`), keyed by pixel hash. Approval needs
-  2 identical launches, no smoke failure, and a run of the current working tree.
+  2 identical launches, no smoke failure, no allowance, and a run of the current working tree.
 - **Capture mode** is `SOUNDING_CAPTURE=<plan.json>` on the ordinary binary: no window, a frozen
   1/60 s clock, debug commands (the `POST /debug` body) applied at fixed frames, and shots taken at
   fixed frames once streaming, the star bake and asset loads have been quiet for the plan's
