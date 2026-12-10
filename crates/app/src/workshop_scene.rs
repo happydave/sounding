@@ -1039,63 +1039,60 @@ impl Plugin for WorkshopScenePlugin {
             )
             .add_systems(
                 Update,
+                (crate::pause::toggle_pause, crate::pause::step_scene)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::SceneInput),
+            )
+            .add_systems(
+                Update,
                 (
+                    (
+                        crate::craft_library::craft_library_input,
+                        editor_input,
+                        mouse_orbit_input,
+                        update_hover,
+                        build::track_pointer_over_palette,
+                        build::palette_click,
+                        mouse_build,
+                        orbit_camera,
+                        sync_build_meshes,
+                        build::draw_build_overlays,
+                        build::update_palette_highlight,
+                        update_build_hud,
+                        crate::craft_library::draw_craft_library_overlay,
+                    )
+                        .chain()
+                        .run_if(in_state(WorkshopMode::Build)),
+                    // After the library modal, which consumes the Enter that confirms a name.
                     toggle_mode,
-                    crate::pause::toggle_pause,
-                    crate::pause::step_scene,
-                ),
-            )
-            .add_systems(
-                Update,
-                (
-                    crate::craft_library::craft_library_input,
-                    editor_input,
-                    mouse_orbit_input,
-                    update_hover,
-                    build::track_pointer_over_palette,
-                    build::palette_click,
-                    mouse_build,
-                    orbit_camera,
-                    sync_build_meshes,
-                    build::draw_build_overlays,
-                    build::update_palette_highlight,
-                    update_build_hud,
-                    crate::craft_library::draw_craft_library_overlay,
+                    (
+                        workshop_input,
+                        step_workshop,
+                        publish_rover,
+                        reconcile_meshes,
+                        track_meshes,
+                        track_rover_meshes,
+                        track_device_meshes,
+                        reconcile_rover_debris,
+                        track_rover_debris,
+                        track_ramp_mesh,
+                        accumulate_chase_look,
+                        follow_camera,
+                        rover_chase_camera,
+                        draw_rover,
+                        moon_stream.run_if(moon_active),
+                        moon_reposition_chunks.run_if(moon_active),
+                        update_test_hud,
+                        update_overlay,
+                    )
+                        .chain()
+                        .run_if(in_state(WorkshopMode::Test)),
+                    publish_moon_readiness.run_if(resource_exists::<crate::capture::Readiness>),
                 )
                     .chain()
-                    .run_if(in_state(WorkshopMode::Build)),
-            )
-            .add_systems(
-                Update,
-                (
-                    workshop_input,
-                    step_workshop,
-                    publish_rover,
-                    reconcile_meshes,
-                    track_meshes,
-                    track_rover_meshes,
-                    track_device_meshes,
-                    reconcile_rover_debris,
-                    track_rover_debris,
-                    track_ramp_mesh,
-                    accumulate_chase_look,
-                    follow_camera,
-                    rover_chase_camera,
-                    draw_rover,
-                    moon_stream.run_if(moon_active),
-                    moon_reposition_chunks.run_if(moon_active),
-                    update_test_hud,
-                    update_overlay,
-                )
-                    .chain()
-                    .run_if(in_state(WorkshopMode::Test)),
-            )
-            .add_systems(
-                Update,
-                publish_moon_readiness
-                    .after(moon_stream)
-                    .run_if(resource_exists::<crate::capture::Readiness>),
+                    .in_set(crate::frame_order::FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

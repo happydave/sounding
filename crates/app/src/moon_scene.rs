@@ -65,24 +65,27 @@ impl Plugin for MoonScenePlugin {
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
+                (crate::pause::toggle_pause, crate::pause::step_scene)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::SceneInput),
+            )
+            .add_systems(
+                Update,
                 (
-                    crate::pause::toggle_pause,
-                    crate::pause::step_scene,
                     drive_input,
                     step_rover,
                     stream_surface,
                     chase_camera,
                     draw_rover,
                     hud,
+                    publish_readiness.run_if(
+                        resource_exists::<Readiness>.and_then(resource_exists::<ChunkStreamer>),
+                    ),
                 )
-                    .chain(),
-            )
-            .add_systems(
-                Update,
-                publish_readiness.after(stream_surface).run_if(
-                    resource_exists::<Readiness>.and_then(resource_exists::<ChunkStreamer>),
-                ),
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

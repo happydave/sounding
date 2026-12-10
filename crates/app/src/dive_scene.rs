@@ -40,11 +40,12 @@ use sounding_sim::medium::{
     DivingCraft, EntryInterface,
 };
 use sounding_sim::scenario::{load_scenario, ScenarioRoots, StartPlacement};
-use sounding_sim::sim::{CentralBody, Craft, SimClock, SimSystems};
+use sounding_sim::sim::{CentralBody, Craft, SimClock};
 use sounding_sim::telemetry::ThermalTelemetry;
 
 use crate::bus::DiveThermal;
 use crate::floating_origin::{AnchorCamera, FloatingOriginPlugin, WorldPlacement};
+use crate::frame_order::FrameSystems;
 use crate::scene_cam::{self, OrbitFollowCam};
 use crate::scene_water::{self, WaterPatch, WaveSpec};
 
@@ -168,8 +169,9 @@ impl Plugin for DiveScenePlugin {
                     scene_water::animate_water,
                 )
                     .chain()
-                    .after(SimSystems::Step),
+                    .in_set(FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

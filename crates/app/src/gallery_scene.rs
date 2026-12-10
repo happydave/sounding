@@ -32,8 +32,11 @@ impl Plugin for GalleryScenePlugin {
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
-                (camera_input, orbit_camera, spin_parts, update_inspector),
+                (camera_input, orbit_camera, spin_parts, update_inspector)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

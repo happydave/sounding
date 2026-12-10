@@ -165,9 +165,13 @@ impl Plugin for RoverScenePlugin {
             .add_systems(Startup, setup_view)
             .add_systems(
                 Update,
+                (crate::pause::toggle_pause, crate::pause::step_scene)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::SceneInput),
+            )
+            .add_systems(
+                Update,
                 (
-                    crate::pause::toggle_pause,
-                    crate::pause::step_scene,
                     drive_input,
                     step_rover,
                     publish_rover,
@@ -175,8 +179,10 @@ impl Plugin for RoverScenePlugin {
                     update_hud,
                     update_overlay,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

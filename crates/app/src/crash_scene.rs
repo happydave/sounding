@@ -272,22 +272,33 @@ impl CrashWorld {
 struct Hud;
 
 /// The crash demo scene.
-pub struct CrashScenePlugin;
+pub struct CrashScenePlugin {
+    /// Read the fixture slots from the process arguments; `false` builds the
+    /// procedural defaults.
+    pub fixtures_from_args: bool,
+}
 
 impl Plugin for CrashScenePlugin {
     fn build(&self, app: &mut App) {
         // Fixture arguments resolve at build so a bad craft name fails fast (WI 843).
-        let fixtures = CrashFixtures {
-            projectile: fixture_arg(2),
-            target: fixture_arg(3),
+        let fixtures = if self.fixtures_from_args {
+            CrashFixtures {
+                projectile: fixture_arg(2),
+                target: fixture_arg(3),
+            }
+        } else {
+            CrashFixtures::default()
         };
         app.insert_resource(CrashWorld::new(&fixtures))
             .insert_resource(fixtures)
             .add_systems(Startup, setup_view)
             .add_systems(
                 Update,
-                (crash_input, step_crash, draw_scene, update_hud).chain(),
+                (crash_input, step_crash, draw_scene, update_hud)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

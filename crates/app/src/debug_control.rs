@@ -19,6 +19,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::floating_origin::WorldPlacement;
+use crate::frame_order::FrameSystems;
 use sounding_sim::surface_mesh::SurfaceView;
 
 /// How a placed camera should aim.
@@ -370,7 +371,14 @@ impl Plugin for DebugControlPlugin {
             .init_resource::<SplatState>()
             .init_resource::<StarSkyOverlay>()
             .init_resource::<DebugCameraState>()
-            .add_systems(Update, (apply_debug_commands, publish_camera_pose).chain());
+            .add_systems(Update, apply_debug_commands.in_set(FrameSystems::Controls))
+            .add_systems(
+                Update,
+                publish_camera_pose
+                    .in_set(FrameSystems::Follow)
+                    .after(crate::replay::apply_replay),
+            );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

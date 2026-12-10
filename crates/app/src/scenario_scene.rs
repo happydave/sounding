@@ -37,11 +37,12 @@ use sounding_sim::director::{DirectorPlugin, PendingSpawn, ScenarioFlight, Scena
 use sounding_sim::fluid::MediumKind;
 use sounding_sim::scenario::{load_scenario, ScenarioRoots};
 use sounding_sim::session::{Outcome, Phase};
-use sounding_sim::sim::{SimClock, SimSystems};
+use sounding_sim::sim::SimClock;
 use sounding_sim::telemetry::ActiveFlightTelemetry;
 
 use crate::bus::ActiveFlight;
 use crate::floating_origin::{AnchorCamera, FloatingOriginPlugin, WorldPlacement};
+use crate::frame_order::FrameSystems;
 use crate::gamepad::{accumulate_chase_look, orbit_offset, ChaseLook, GamepadMap, PadSample};
 use crate::voxel_skin::{panel_render_pieces, pbr_material, skin_submeshes, VoxelSkin};
 use sounding_sim::frame::{FrameId, WorldPos};
@@ -110,7 +111,7 @@ impl Plugin for ScenarioScenePlugin {
                     crate::pause::step_scene,
                 )
                     .chain()
-                    .in_set(SimSystems::Input),
+                    .in_set(FrameSystems::SceneInput),
             )
             // Presentation reads this frame's step: the craft, the camera and the HUD agree.
             .add_systems(
@@ -125,8 +126,9 @@ impl Plugin for ScenarioScenePlugin {
                     draw_attitude_gizmo,
                 )
                     .chain()
-                    .after(SimSystems::Step),
+                    .in_set(FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

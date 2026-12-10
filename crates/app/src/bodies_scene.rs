@@ -29,7 +29,13 @@ impl Plugin for BodiesScenePlugin {
         app.init_resource::<BodyView>()
             .init_resource::<BodiesCam>()
             .add_systems(Startup, setup)
-            .add_systems(Update, (bodies_input, apply_body, orbit_camera));
+            .add_systems(
+                Update,
+                (bodies_input, apply_body, orbit_camera)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
+            );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

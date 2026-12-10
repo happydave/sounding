@@ -22,16 +22,18 @@ use std::time::{Duration, Instant};
 use bevy::app::{PluginGroupBuilder, ScheduleRunnerPlugin};
 use bevy::asset::{LoadState, UntypedAssetId};
 use bevy::camera::{CameraUpdateSystems, RenderTarget};
-use bevy::diagnostic::FrameCount;
+use bevy::diagnostic::{update_frame_count, FrameCount};
+use bevy::ecs::message::message_update_system;
 use bevy::prelude::*;
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::render::RenderPlugin;
 use bevy::time::TimeUpdateStrategy;
 use bevy::ui::{IsDefaultUiCamera, UiSystems};
-use bevy::window::{PrimaryWindow, WindowRef, WindowResolution};
+use bevy::window::{exit_on_all_closed, PrimaryWindow, WindowRef, WindowResolution};
 use bevy::winit::WinitPlugin;
 use serde::Deserialize;
+use sounding_sim::sim::SimSystems;
 
 use crate::debug_control::DebugCommand;
 
@@ -321,26 +323,39 @@ impl Plugin for CapturePlugin {
                 first_ready_streak: None,
             })
             .init_resource::<Readiness>()
-            .init_resource::<ReadyTrack>()
-            .add_systems(First, clear_readiness)
-            .add_systems(PreUpdate, apply_actions)
-            .add_systems(
-                Update,
-                (
-                    publish_material_deps::<StandardMaterial>,
-                    publish_world_roots,
-                ),
-            )
-            .add_systems(
-                PostUpdate,
-                (retarget_cameras, pick_default_ui_camera)
-                    .chain()
-                    .before(CameraUpdateSystems)
-                    .before(UiSystems::Prepare),
-            )
-            .add_systems(PostUpdate, (track_readiness, take_shots).chain())
-            .add_systems(Last, (exit_when_done, log_frames));
+            .init_resource::<ReadyTrack>();
+        add_frame_systems(app);
     }
+}
+
+/// Capture's systems in the frame, apart from the runner and the render target, so a
+/// test can build a scene's schedules with them.
+pub(crate) fn add_frame_systems(app: &mut App) {
+    app.add_systems(First, clear_readiness.after(message_update_system))
+        .add_systems(PreUpdate, apply_actions)
+        .add_systems(
+            Update,
+            (
+                publish_material_deps::<StandardMaterial>,
+                publish_world_roots,
+            )
+                .chain()
+                .in_set(SimSystems::Report),
+        )
+        .add_systems(
+            PostUpdate,
+            (retarget_cameras, pick_default_ui_camera)
+                .chain()
+                .before(CameraUpdateSystems)
+                .before(UiSystems::Prepare),
+        )
+        .add_systems(PostUpdate, (track_readiness, take_shots).chain())
+        // Before the count moves on, so they read the frame `take_shots` read.
+        .add_systems(
+            Last,
+            (exit_when_done.before(exit_on_all_closed), log_frames).before(update_frame_count),
+        );
+    sounding_sim::sim::order_sim_systems(app);
 }
 
 fn clear_readiness(mut readiness: ResMut<Readiness>) {

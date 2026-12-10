@@ -56,6 +56,7 @@ mod editor;
 mod export_cli;
 mod floating_origin;
 mod flooding_scene;
+mod frame_order;
 mod galaxy_cli;
 mod gallery_scene;
 mod gamepad;
@@ -120,6 +121,7 @@ use workshop_scene::WorkshopScenePlugin;
 /// Which toy scene the windowed app shows. The flight-family flags
 /// (`play`/`launch`/`autopilot`) are **scenario aliases** (WI 739): one
 /// scenario scene, different shipped documents.
+#[derive(Clone, Copy, Debug)]
 enum Scene {
     Editor,
     Bodies,
@@ -210,20 +212,6 @@ fn main() {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(hyg_pack_cli::run(&args));
     }
-    // Toys 1–3 keep running headless: the on-rails orbit and the runtime bus stay
-    // live so the companion still works, whichever scene is shown. All SI (WI 527):
-    // the one canonical unit system, shared with the scenes via `CentralBody::EARTHLIKE`.
-    let central_body = CentralBody::EARTHLIKE;
-    // A low, eccentric Earth orbit (periapsis ~200 km, prograde, faster than
-    // circular) so the companion navigator has an orbit to circularize.
-    let initial_orbit = Orbit::from_state(
-        central_body.mu,
-        DVec2::new(central_body.radius + 200_000.0, 0.0),
-        DVec2::new(0.0, 8_200.0),
-        0.0,
-    )
-    .expect("initial orbit is bound");
-
     // The visual-test lane's capture mode (WI 2991): off-screen, frozen clock, shots at fixed
     // frames. A plan that cannot be used ends the process before any frame runs.
     let capture = match capture::plan_from_env() {
@@ -256,6 +244,38 @@ fn main() {
             app.add_plugins(DefaultPlugins);
         }
     }
+    add_shared_plugins(&mut app, bus::DEFAULT_PORT);
+    add_scene(&mut app, selected_scene(), true);
+
+    #[cfg(feature = "dev")]
+    add_dev_tools(&mut app);
+
+    let exit = app.run();
+    if capturing {
+        // The lane reads the capture's outcome from the exit status.
+        std::process::exit(match exit {
+            AppExit::Success => 0,
+            AppExit::Error(code) => i32::from(code.get()),
+        });
+    }
+}
+
+/// The plugins every scene runs: the simulation behind it (Toys 1–3), the runtime bus on
+/// `bus_port`, and the shared controls.
+fn add_shared_plugins(app: &mut App, bus_port: u16) {
+    // Toys 1–3 keep running headless: the on-rails orbit and the runtime bus stay
+    // live so the companion still works, whichever scene is shown. All SI (WI 527):
+    // the one canonical unit system, shared with the scenes via `CentralBody::EARTHLIKE`.
+    let central_body = CentralBody::EARTHLIKE;
+    // A low, eccentric Earth orbit (periapsis ~200 km, prograde, faster than
+    // circular) so the companion navigator has an orbit to circularize.
+    let initial_orbit = Orbit::from_state(
+        central_body.mu,
+        DVec2::new(central_body.radius + 200_000.0, 0.0),
+        DVec2::new(0.0, 8_200.0),
+        0.0,
+    )
+    .expect("initial orbit is bound");
     app.add_plugins(ui_font::UiFontPlugin);
     app.add_plugins(OrbitPlugin {
         central_body,
@@ -263,15 +283,19 @@ fn main() {
     })
     .add_plugins(FlightControlPlugin)
     .add_plugins(SimDiagnosticsPlugin)
-    .add_plugins(bus::BusPlugin::default())
+    .add_plugins(bus::BusPlugin { port: bus_port })
     .add_plugins(replay::ReplayPlugin)
     .add_plugins(debug_control::DebugControlPlugin)
     .add_plugins(sun_rig::SunRigPlugin)
     // Multiplayer net adapter (WI 857): dormant unless SOUNDING_SERVER/
     // SOUNDING_INVITE/SOUNDING_PLAYER are set — single-player is untouched.
     .add_plugins(net::NetPlugin);
+}
 
-    match selected_scene() {
+/// Adds `scene`'s plugin. `fixtures_from_args` lets the collide and crash scenes read their
+/// craft fixtures from the process arguments.
+fn add_scene(app: &mut App, scene: Scene, fixtures_from_args: bool) {
+    match scene {
         Scene::Editor => {
             app.add_plugins(EditorPlugin);
         }
@@ -309,10 +333,10 @@ fn main() {
             app.add_plugins(LandScenePlugin);
         }
         Scene::Collide => {
-            app.add_plugins(CollideScenePlugin);
+            app.add_plugins(CollideScenePlugin { fixtures_from_args });
         }
         Scene::Crash => {
-            app.add_plugins(CrashScenePlugin);
+            app.add_plugins(CrashScenePlugin { fixtures_from_args });
         }
         Scene::Workshop => {
             app.add_plugins(WorkshopScenePlugin);
@@ -344,18 +368,6 @@ fn main() {
                 ..Default::default()
             });
         }
-    }
-
-    #[cfg(feature = "dev")]
-    add_dev_tools(&mut app);
-
-    let exit = app.run();
-    if capturing {
-        // The lane reads the capture's outcome from the exit status.
-        std::process::exit(match exit {
-            AppExit::Success => 0,
-            AppExit::Error(code) => i32::from(code.get()),
-        });
     }
 }
 

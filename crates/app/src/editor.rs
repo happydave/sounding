@@ -670,8 +670,10 @@ impl Plugin for EditorPlugin {
                     orbit_camera,
                     crate::craft_library::draw_craft_library_overlay,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

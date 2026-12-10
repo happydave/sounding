@@ -12,6 +12,7 @@
 //! dev-gated Bevy Remote Protocol god-mode surface.
 
 use crate::debug_control::{DebugCameraState, DebugCommand};
+use crate::frame_order::FrameSystems;
 use crate::input_inject::InputCommand;
 use crate::replay::ReplayCommand;
 use crate::star_sky::{SkyOptics, StarSkyState};
@@ -22,7 +23,7 @@ use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 use serde::Serialize;
 use sounding_sim::command::Command;
 use sounding_sim::diagnostics::ENERGY_DRIFT;
-use sounding_sim::sim::{CentralBody, Craft, SimClock};
+use sounding_sim::sim::{CentralBody, Craft, SimClock, SimSystems};
 use sounding_sim::telemetry::{ActiveFlightTelemetry, RoverTelemetry, Telemetry, ThermalTelemetry};
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -238,15 +239,18 @@ impl Plugin for BusPlugin {
             .add_systems(
                 Update,
                 (
-                    publish_telemetry,
                     drain_commands,
                     drain_screenshots,
                     drain_replays,
                     drain_debug,
-                    publish_camera,
-                    publish_sky,
-                ),
+                )
+                    .in_set(FrameSystems::Receive),
+            )
+            .add_systems(
+                Update,
+                (publish_telemetry, publish_camera, publish_sky).in_set(SimSystems::Report),
             );
+        crate::frame_order::order_frame_systems(app);
 
         // The injection drain (WI 830) runs before Bevy's input folding so injected
         // events are indistinguishable from real input this same frame. Dev only.

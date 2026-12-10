@@ -258,24 +258,29 @@ impl Plugin for SurfaceScenePlugin {
             .add_systems(
                 Update,
                 (
-                    fly_camera,
-                    stream_surface,
-                    sync_splat_state,
-                    toggle_overlay,
-                    draw_overlay,
-                    update_telemetry,
-                    hud,
+                    (
+                        fly_camera,
+                        stream_surface,
+                        sync_splat_state,
+                        toggle_overlay,
+                        draw_overlay,
+                        update_telemetry,
+                        hud,
+                    )
+                        .chain(),
+                    (
+                        publish_readiness,
+                        crate::capture::publish_material_deps::<SurfaceGeomorph>,
+                    )
+                        .chain()
+                        .run_if(
+                            resource_exists::<Readiness>.and_then(resource_exists::<SplatAssets>),
+                        ),
                 )
-                    .chain(),
-            )
-            .add_systems(
-                Update,
-                (
-                    publish_readiness.after(stream_surface),
-                    crate::capture::publish_material_deps::<SurfaceGeomorph>,
-                )
-                    .run_if(resource_exists::<Readiness>.and_then(resource_exists::<SplatAssets>)),
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

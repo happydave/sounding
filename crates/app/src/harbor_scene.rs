@@ -52,7 +52,7 @@ use sounding_sim::medium::{
 };
 use sounding_sim::powertrain::MotorTier;
 use sounding_sim::scenario::{load_scenario, ScenarioRoots, StartPlacement};
-use sounding_sim::sim::{CentralBody, SimSystems};
+use sounding_sim::sim::CentralBody;
 #[cfg(test)]
 use sounding_sim::voxel::Material;
 use sounding_sim::voxel::VoxelCraft;
@@ -63,6 +63,7 @@ use crate::editor::{
     HoverState, OrbitCam, PointerOnPalette,
 };
 use crate::floating_origin::{AnchorCamera, FloatingOriginPlugin, WorldPlacement};
+use crate::frame_order::FrameSystems;
 use crate::scene_cam::{self, OrbitFollowCam};
 use crate::scene_water::{self, WaterPatch, WaveSpec};
 use crate::voxel_skin::{panel_render_pieces, pbr_material, skin_submeshes, VoxelSkin};
@@ -323,48 +324,49 @@ impl Plugin for HarborScenePlugin {
             .add_systems(OnExit(HarborMode::Float), exit_float)
             .add_systems(OnEnter(HarborMode::Build), enter_build)
             .add_systems(OnExit(HarborMode::Build), build::exit_build)
-            .add_systems(Update, toggle_mode)
             .add_systems(
                 Update,
                 (
-                    dress_vessel,
-                    harbor_drive_input,
-                    harbor_ballast_input,
-                    harbor_breach_input,
-                    raise_interior_water,
-                    track_hull,
-                    scene_cam::orbit_follow_input,
-                    scene_cam::orbit_follow_camera,
-                    update_hud,
-                    scene_water::animate_water,
+                    toggle_mode,
+                    (
+                        dress_vessel,
+                        harbor_drive_input,
+                        harbor_ballast_input,
+                        harbor_breach_input,
+                        raise_interior_water,
+                        track_hull,
+                        scene_cam::orbit_follow_input,
+                        scene_cam::orbit_follow_camera,
+                        update_hud,
+                        scene_water::animate_water,
+                    )
+                        .chain()
+                        .run_if(in_state(HarborMode::Float)),
+                    (
+                        editor_input,
+                        mouse_orbit_input,
+                        update_hover,
+                        build::track_pointer_over_palette,
+                        build::palette_click,
+                        mouse_build,
+                        orbit_camera,
+                        sync_build_meshes,
+                        // The shared Build overlays (WI 826 consistency audit): hover
+                        // highlight + panel-ghost preview + CoM/axes — the same drawer
+                        // the workshop runs. Replaces `draw_editor`, whose wireframes
+                        // duplicated the solid meshes (voxels since WI 612, plates
+                        // since WI 825) and offered no hover affordance.
+                        build::draw_build_overlays,
+                        build::update_palette_highlight,
+                        update_build_hud,
+                    )
+                        .chain()
+                        .run_if(in_state(HarborMode::Build)),
                 )
                     .chain()
-                    .after(SimSystems::Step)
-                    .run_if(in_state(HarborMode::Float)),
-            )
-            .add_systems(
-                Update,
-                (
-                    editor_input,
-                    mouse_orbit_input,
-                    update_hover,
-                    build::track_pointer_over_palette,
-                    build::palette_click,
-                    mouse_build,
-                    orbit_camera,
-                    sync_build_meshes,
-                    // The shared Build overlays (WI 826 consistency audit): hover
-                    // highlight + panel-ghost preview + CoM/axes — the same drawer
-                    // the workshop runs. Replaces `draw_editor`, whose wireframes
-                    // duplicated the solid meshes (voxels since WI 612, plates
-                    // since WI 825) and offered no hover affordance.
-                    build::draw_build_overlays,
-                    build::update_palette_highlight,
-                    update_build_hud,
-                )
-                    .chain()
-                    .run_if(in_state(HarborMode::Build)),
+                    .in_set(FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

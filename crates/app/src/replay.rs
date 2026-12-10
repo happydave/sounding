@@ -7,6 +7,7 @@
 //! While in playback the sim is paused and the live mesh-positioning systems are suppressed (a run
 //! condition), so the recorded poses are what is shown; leaving playback resumes the sim.
 
+use crate::frame_order::FrameSystems;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -200,14 +201,18 @@ impl Plugin for ReplayPlugin {
             .add_message::<ReplayCommand>()
             .add_systems(
                 Update,
-                (
-                    replay_keys,
-                    apply_replay_commands,
-                    record_replay,
-                    apply_replay,
-                )
-                    .chain(),
+                (replay_keys, apply_replay_commands)
+                    .chain()
+                    .in_set(FrameSystems::Controls),
+            )
+            // Records what the scene placed this frame, then plays back over it.
+            .add_systems(
+                Update,
+                (record_replay, apply_replay)
+                    .chain()
+                    .in_set(FrameSystems::Follow),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

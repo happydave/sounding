@@ -31,7 +31,13 @@ impl Plugin for PlanetPlugin {
         app.add_plugins(FloatingOriginPlugin)
             .init_resource::<SunPaused>()
             .add_systems(Startup, setup_scene)
-            .add_systems(Update, (fly_camera, rotate_sun, toggle_sun));
+            .add_systems(
+                Update,
+                (fly_camera, rotate_sun, toggle_sun)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
+            );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

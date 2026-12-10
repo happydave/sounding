@@ -32,6 +32,7 @@
 //! extinction is where that changes.
 
 use crate::debug_control::StarSkyOverlay;
+use crate::frame_order::FrameSystems;
 use crate::star_optics::{
     ray_optics, sprite_seed, twinkle, twinkle_amplitude, veil, zenith_tau_mean, ShellGeometry,
 };
@@ -237,19 +238,19 @@ impl Plugin for StarSkyPlugin {
                     apply_sprite_optics,
                     toggle_overlay,
                     update_overlay,
+                    publish_readiness.run_if(resource_exists::<crate::capture::Readiness>),
                 )
-                    .chain(),
-            )
-            .add_systems(
-                Update,
-                publish_readiness.run_if(resource_exists::<crate::capture::Readiness>),
+                    .chain()
+                    .in_set(FrameSystems::Follow)
+                    .after(crate::sun_rig::publish_sun),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 
 /// Reports the bake to the capture mode's readiness signal (WI 2991): pending from the scene's
 /// spec until the cubemap is built; a failed bake is an error, not pending.
-fn publish_readiness(
+pub(crate) fn publish_readiness(
     spec: Option<Res<StarSkySpec>>,
     state: Res<StarSkyState>,
     mut readiness: ResMut<crate::capture::Readiness>,

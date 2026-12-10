@@ -163,7 +163,13 @@ impl Plugin for SkinsScenePlugin {
         app.add_plugins(FloatingOriginPlugin)
             .insert_resource(SkinsWorld::new())
             .add_systems(Startup, setup_scene)
-            .add_systems(Update, (step_skins, track_skins, follow_camera).chain());
+            .add_systems(
+                Update,
+                (step_skins, track_skins, follow_camera)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
+            );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

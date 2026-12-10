@@ -186,8 +186,10 @@ impl Plugin for LandScenePlugin {
                     follow_camera,
                     update_hud,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

@@ -22,7 +22,9 @@ pub struct MaterialsScenePlugin;
 
 impl Plugin for MaterialsScenePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup).add_systems(Update, spin);
+        app.add_systems(Startup, setup)
+            .add_systems(Update, spin.in_set(crate::frame_order::FrameSystems::Scene));
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

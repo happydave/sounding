@@ -216,8 +216,12 @@ impl Plugin for NetPlugin {
                 net_labels.run_if(resource_exists::<NetLink>),
                 net_subspace_panel.run_if(resource_exists::<NetLink>),
             )
-                .chain(),
+                .chain()
+                .in_set(crate::frame_order::FrameSystems::Follow)
+                .after(crate::sun_rig::publish_sun)
+                .after(crate::star_sky::publish_readiness),
         );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

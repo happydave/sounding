@@ -100,7 +100,13 @@ impl Plugin for FloodingScenePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(FloodWorld::new())
             .add_systems(Startup, setup_view)
-            .add_systems(Update, (handle_input, step_flood, draw, update_hud).chain());
+            .add_systems(
+                Update,
+                (handle_input, step_flood, draw, update_hud)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
+            );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

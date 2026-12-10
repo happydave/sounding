@@ -53,7 +53,13 @@ impl Plugin for WindTunnelScenePlugin {
         let factor = area_ruling_factor(&craft.area_curve(Axis::X));
         app.insert_resource(WindTunnel { medium: 0, factor })
             .add_systems(Startup, setup_view)
-            .add_systems(Update, (cycle_medium, draw_plots, update_hud).chain());
+            .add_systems(
+                Update,
+                (cycle_medium, draw_plots, update_hud)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
+            );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

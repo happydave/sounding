@@ -77,11 +77,10 @@ pub struct Craft {
     pub orbit: Orbit,
 }
 
-/// The order of one frame's simulation work in `Update`, each set before the
-/// next. The multi-threaded executor runs unordered conflicting systems in
-/// whichever order thread timing allows, so without these sets the same inputs
-/// give different frames from one launch to the next. A system that reads
-/// simulation state for display runs `.after(SimSystems::Step)`.
+/// The order of one frame's work in `Update`, each set before the next. The
+/// multi-threaded executor runs unordered conflicting systems in whichever order
+/// thread timing allows, so without these sets the same inputs give different
+/// frames from one launch to the next. Every `Update` system belongs in one.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SimSystems {
     /// A scene's input, written as [`crate::command::Command`] messages.
@@ -98,6 +97,11 @@ pub enum SimSystems {
     Gear,
     /// Steps active physics.
     Step,
+    /// A scene's own work on this frame's state: its local physics, camera, HUD
+    /// and visuals.
+    Present,
+    /// Reads the finished frame to report it: diagnostics, telemetry, readiness.
+    Report,
 }
 
 /// Orders the [`SimSystems`] sets in `Update`. Every plugin that places a system
@@ -113,6 +117,8 @@ pub fn order_sim_systems(app: &mut App) {
             SimSystems::Director,
             SimSystems::Gear,
             SimSystems::Step,
+            SimSystems::Present,
+            SimSystems::Report,
         )
             .chain(),
     );
@@ -160,7 +166,7 @@ mod tests {
         assert_eq!(clock.time, 5.0);
     }
 
-    /// The plugins the dive and scenario scenes run share one `Update` frame. No
+    /// The sim plugins the scenes run share one `Update` frame. No
     /// two of their systems that conflict may be left unordered, or the executor
     /// picks their order by thread timing and a launch's frames are not repeatable.
     #[test]
@@ -199,6 +205,7 @@ mod tests {
             substep_dt: 0.002,
             max_substeps: 4_000,
         });
+        app.add_plugins(crate::diagnostics::SimDiagnosticsPlugin);
         app.world_mut().schedule_scope(Update, |world, update| {
             update.initialize(world).expect("Update builds");
             let pairs = update.graph().conflicting_systems();

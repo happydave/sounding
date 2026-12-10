@@ -62,7 +62,13 @@ impl Plugin for BreakScenePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(BreakWorld::new())
             .add_systems(Startup, setup_view)
-            .add_systems(Update, (step_break, draw_pieces, update_hud).chain());
+            .add_systems(
+                Update,
+                (step_break, draw_pieces, update_hud)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
+            );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

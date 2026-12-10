@@ -13,6 +13,7 @@
 //! overlay and `GET /sky`.
 
 use crate::debug_control::DebugCommand;
+use crate::frame_order::FrameSystems;
 use bevy::prelude::*;
 use serde::Serialize;
 
@@ -175,7 +176,7 @@ fn apply_sun(
 }
 
 /// Publishes the current sun pose each frame (overlay + `GET /sky`).
-fn publish_sun(
+pub(crate) fn publish_sun(
     mut state: ResMut<SunState>,
     suns: Query<(&Transform, &DirectionalLight, &SunAuthored), With<SceneSun>>,
 ) {
@@ -201,8 +202,14 @@ pub struct SunRigPlugin;
 
 impl Plugin for SunRigPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SunState>()
-            .add_systems(Update, (register_sun, apply_sun, publish_sun).chain());
+        app.init_resource::<SunState>().add_systems(
+            Update,
+            (register_sun, apply_sun, publish_sun)
+                .chain()
+                .in_set(FrameSystems::Follow)
+                .after(crate::debug_control::publish_camera_pose),
+        );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

@@ -249,14 +249,22 @@ struct ColliderTag(usize);
 struct Hud;
 
 /// The collide demo scene.
-pub struct CollideScenePlugin;
+pub struct CollideScenePlugin {
+    /// Read the fixture slots from the process arguments; `false` builds the
+    /// procedural defaults.
+    pub fixtures_from_args: bool,
+}
 
 impl Plugin for CollideScenePlugin {
     fn build(&self, app: &mut App) {
         // Fixture arguments resolve at build so a bad craft name fails fast (WI 843).
-        let fixtures = CollideFixtures {
-            projectile: fixture_arg(2),
-            target: fixture_arg(3),
+        let fixtures = if self.fixtures_from_args {
+            CollideFixtures {
+                projectile: fixture_arg(2),
+                target: fixture_arg(3),
+            }
+        } else {
+            CollideFixtures::default()
         };
         app.add_plugins(FloatingOriginPlugin)
             .insert_resource(CollideWorld::new(&fixtures))
@@ -264,8 +272,11 @@ impl Plugin for CollideScenePlugin {
             .add_systems(Startup, setup_scene)
             .add_systems(
                 Update,
-                (collide_input, step_collide, track_bodies, update_hud).chain(),
+                (collide_input, step_collide, track_bodies, update_hud)
+                    .chain()
+                    .in_set(crate::frame_order::FrameSystems::Scene),
             );
+        crate::frame_order::order_frame_systems(app);
     }
 }
 

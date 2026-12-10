@@ -47,7 +47,11 @@ impl Plugin for SimDiagnosticsPlugin {
     fn build(&self, app: &mut App) {
         app.register_diagnostic(Diagnostic::new(ENERGY_DRIFT))
             .register_diagnostic(Diagnostic::new(ANGULAR_MOMENTUM_DRIFT))
-            .add_systems(Update, record_invariants);
+            .add_systems(
+                Update,
+                record_invariants.in_set(crate::sim::SimSystems::Report),
+            );
+        crate::sim::order_sim_systems(app);
     }
 }
 
