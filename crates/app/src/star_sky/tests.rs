@@ -291,3 +291,55 @@ fn the_bake_is_pending_until_built_or_failed() {
         "failed: an error, not pending"
     );
 }
+
+/// A bare app running only the sky report of a scene without a star sky.
+fn report_app() -> App {
+    let mut app = App::new();
+    app.init_resource::<SkyOptics>()
+        .init_resource::<Assets<ScatteringMedium>>()
+        .add_systems(Update, report_sky_altitude);
+    app
+}
+
+/// Without a star sky the anchor camera's altitude is still the renderer's: measured from the
+/// atmosphere's centre, not the camera's `y`.
+#[test]
+fn the_sky_report_measures_from_the_atmosphere_centre() {
+    let mut app = report_app();
+    app.world_mut().spawn((
+        AnchorCamera,
+        AtmosphereSettings::default(),
+        GlobalTransform::from_translation(Vec3::new(0.0, 100.0, 0.0)),
+    ));
+    spawn_atmosphere(
+        &mut app,
+        INNER,
+        OUTER,
+        Some(Vec3::new(0.0, -(INNER + 5_000.0), 0.0)),
+    );
+    app.update();
+    let o = optics(&app);
+    assert!(o.atmosphere, "the report reads the atmosphere entity");
+    let reported = o.altitude_m.expect("an atmosphere reports its altitude");
+    assert!(
+        (reported - 5_100.0).abs() <= 1e-6,
+        "the sky reports {reported} m, not 5,100 m"
+    );
+}
+
+/// A camera the renderer draws no atmosphere for reports none, clearing an earlier altitude.
+#[test]
+fn the_sky_report_without_settings_is_airless() {
+    let mut app = report_app();
+    app.world_mut().resource_mut::<SkyOptics>().altitude_m = Some(1.0);
+    app.world_mut().resource_mut::<SkyOptics>().atmosphere = true;
+    app.world_mut().spawn((
+        AnchorCamera,
+        GlobalTransform::from_translation(Vec3::new(0.0, 100.0, 0.0)),
+    ));
+    spawn_atmosphere(&mut app, INNER, OUTER, None);
+    app.update();
+    let o = optics(&app);
+    assert!(!o.atmosphere, "no settings, no atmosphere");
+    assert_eq!(o.altitude_m, None, "an airless sky reports no altitude");
+}

@@ -22,9 +22,7 @@
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{
-    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
-};
+use bevy::light::{atmosphere::ScatteringMedium, light_consts::lux, AtmosphereEnvironmentMapLight};
 use bevy::math::DVec3;
 use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
@@ -32,7 +30,7 @@ use bevy::prelude::*;
 use sounding_sim::active::{ActiveBody, Gravity};
 use sounding_sim::command::Command;
 use sounding_sim::director::{DirectorPlugin, PendingSpawn, ScenarioSpawn};
-use sounding_sim::fluid::MediumKind;
+use sounding_sim::fluid::{FluidMedium, MediumKind};
 use sounding_sim::frame::{FrameId, WorldPos};
 use sounding_sim::handoff::{orbit_state_3d, HandoffPlugin};
 use sounding_sim::medium::{
@@ -41,6 +39,7 @@ use sounding_sim::medium::{
 };
 use sounding_sim::scenario::{load_scenario, ScenarioRoots, StartPlacement};
 use sounding_sim::sim::{CentralBody, Craft, SimClock};
+use sounding_sim::surface_mesh::AtmosphereParams;
 use sounding_sim::telemetry::ThermalTelemetry;
 
 use crate::bus::DiveThermal;
@@ -149,6 +148,7 @@ impl Plugin for DiveScenePlugin {
             .init_resource::<SteamAssets>()
             .init_resource::<SplashAssets>()
             .insert_resource(dive_cam())
+            .add_plugins(crate::star_sky::SkyReportPlugin)
             .add_systems(Startup, setup_scene)
             // Presentation reads this frame's step, in one order every frame.
             .add_systems(
@@ -331,11 +331,14 @@ fn setup_scene(
 
     // HDR camera with Bevy's physically-based atmosphere, chasing the craft.
     let cam = start_render + DVec3::new(18.0, 8.0, 18.0);
-    // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius` below
-    // the render origin.
-    commands.spawn(Atmosphere::earth(
-        scattering.add(ScatteringMedium::default()),
-    ));
+    let atmosphere = AtmosphereParams::from_medium(BODY.radius, &FluidMedium::EARTHLIKE)
+        .expect("the Earth-like medium has an atmosphere");
+    crate::body_atmosphere::spawn_body_atmosphere(
+        &mut commands,
+        &atmosphere,
+        DVec3::new(0.0, -BODY.radius, 0.0),
+        &mut scattering,
+    );
     commands.spawn((
         Camera3d::default(),
         Transform::from_translation(cam.as_vec3()).looking_at(start_render.as_vec3(), Vec3::Y),

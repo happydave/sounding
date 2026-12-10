@@ -118,3 +118,53 @@ fn named_poses_resolve_and_unknown_is_none() {
     assert!(resolve_named("grazing_horizon_6km").is_some());
     assert!(resolve_named("does_not_exist").is_none());
 }
+
+/// An app running only `apply_debug_commands`, with or without a controllable camera.
+fn command_app(controllable: bool) -> App {
+    let mut app = App::new();
+    app.add_message::<DebugCommand>()
+        .insert_resource(DebugCameraContext(Some((CENTER, R))))
+        .init_resource::<DebugOverlayState>()
+        .init_resource::<BiomeViewState>()
+        .init_resource::<SplatState>()
+        .init_resource::<StarSkyOverlay>()
+        .init_resource::<DebugCameraHeld>()
+        .add_systems(Update, apply_debug_commands);
+    if controllable {
+        app.world_mut().spawn((
+            Transform::default(),
+            WorldPlacement(sounding_sim::frame::WorldPos::new(
+                sounding_sim::frame::FrameId::CENTRAL_BODY,
+                DVec3::ZERO,
+            )),
+            DebugControllable,
+        ));
+    }
+    app
+}
+
+fn send(app: &mut App, json: &str) -> bool {
+    let cmd: DebugCommand = serde_json::from_str(json).expect("command parses");
+    app.world_mut().write_message(cmd);
+    app.update();
+    app.world().resource::<DebugCameraHeld>().0
+}
+
+const ORBIT: &str =
+    r#"{"set_orbit":{"altitude_m":2000.0,"lat_deg":0.0,"lon_deg":0.0,"look":"horizon"}}"#;
+
+#[test]
+fn a_camera_command_holds_the_camera_and_an_overlay_does_not() {
+    let mut app = command_app(true);
+    assert!(
+        !send(&mut app, r#"{"set_overlay":{"lod":true}}"#),
+        "an overlay command does not hold the camera"
+    );
+    assert!(send(&mut app, ORBIT), "a placed camera is held");
+}
+
+#[test]
+fn a_camera_command_without_a_camera_holds_nothing() {
+    let mut app = command_app(false);
+    assert!(!send(&mut app, ORBIT), "no camera was placed");
+}

@@ -1032,3 +1032,24 @@ fn atmosphere_params_airless_is_none_atmo_maps_radius() {
     airless.fluid_medium.atmosphere_surface_density = 0.0;
     assert!(AtmosphereParams::from_asset(&airless).is_none());
 }
+
+#[test]
+fn atmosphere_params_from_a_medium_follow_the_body_rule() {
+    use crate::fluid::FluidMedium;
+    let m = FluidMedium::EARTHLIKE;
+    let p = AtmosphereParams::from_medium(6_360_000.0, &m).expect("earthlike has atmosphere");
+    assert_eq!(p.bottom_radius, 6_360_000.0);
+    assert_eq!(p.scale_height, m.atmosphere_scale_height as f32);
+    let shell = (p.top_radius - p.bottom_radius) as f64;
+    assert!(
+        (shell - ATMO_TOP_SCALE_HEIGHTS * m.atmosphere_scale_height).abs() <= 1.0,
+        "the shell is {shell} m, not 12 scale heights of {} m",
+        m.atmosphere_scale_height
+    );
+    assert_eq!(
+        p.ground_albedo,
+        [0.10, 0.20, 0.40],
+        "an ocean body's albedo"
+    );
+    assert!(AtmosphereParams::from_medium(6_360_000.0, &FluidMedium::VACUUM).is_none());
+}

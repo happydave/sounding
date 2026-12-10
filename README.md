@@ -147,10 +147,15 @@ actual path from the `GET /screenshot` response either way). Defaults unchanged.
   sky scene's sun (night on demand; lenient no-op elsewhere), the multiplayer
   join/hand-off ops (WIs 1203/1220), and `{"engage":{}}` / `{"disengage":{}}`
   (WI 1331 — the explicit engagement flag; lenient no-op without a net link).
+  Camera commands (`set_orbit`, `set_pose`, `nudge`, `named_pose`) move the
+  camera in `-- surface`, `-- planet` and the scenario scenes (WI 3003); in a
+  scenario scene the chase camera then stays where the command put it.
 - `GET /sky` — the star-sky snapshot (WI 1200): bake state, sun
   elevation/azimuth/preset, the camera's altitude in the rendered atmosphere
   (`optics.altitude_m`, `null` when airless; WI 2987), and the nearest-to-centre
   sprite's optics (per-channel transmittance, veil, twinkle amplitude, net factor).
+  `-- dive` and `-- planet` have no star sky but report the atmosphere and its
+  altitude here too (WI 3003).
 
 ```bash
 curl -s localhost:8787/telemetry

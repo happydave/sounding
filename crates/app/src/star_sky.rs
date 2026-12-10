@@ -32,6 +32,7 @@
 //! extinction is where that changes.
 
 use crate::debug_control::StarSkyOverlay;
+use crate::floating_origin::AnchorCamera;
 use crate::frame_order::FrameSystems;
 use crate::star_optics::{
     ray_optics, sprite_seed, twinkle, twinkle_amplitude, veil, zenith_tau_mean, ShellGeometry,
@@ -246,6 +247,36 @@ impl Plugin for StarSkyPlugin {
             );
         crate::frame_order::order_frame_systems(app);
     }
+}
+
+/// The sky report without a star sky (`-- dive`, `-- planet`): [`SkyOptics`]'s atmosphere and
+/// altitude for the scene's [`AnchorCamera`], so `GET /sky` reports the altitude the renderer
+/// uses. A scene with [`StarSkyPlugin`] does not add it.
+pub struct SkyReportPlugin;
+
+impl Plugin for SkyReportPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<StarSkyState>()
+            .init_resource::<SkyOptics>()
+            .add_systems(Update, report_sky_altitude.in_set(FrameSystems::Follow));
+        crate::frame_order::order_frame_systems(app);
+    }
+}
+
+/// Writes the atmosphere the renderer draws for the anchor camera, and the camera's altitude in
+/// it ([`rendered_atmosphere`]), into [`SkyOptics`].
+fn report_sky_altitude(
+    mut optics: ResMut<SkyOptics>,
+    cam: Query<(&GlobalTransform, Has<AtmosphereSettings>), With<AnchorCamera>>,
+    atmospheres: Query<(Entity, &Atmosphere, &GlobalTransform)>,
+) {
+    let Ok((cam_tf, has_settings)) = cam.single() else {
+        return;
+    };
+    let altitude = rendered_atmosphere(cam_tf.translation(), has_settings, atmospheres)
+        .map(|(_, altitude)| altitude);
+    optics.atmosphere = altitude.is_some();
+    optics.altitude_m = altitude;
 }
 
 /// Reports the bake to the capture mode's readiness signal (WI 2991): pending from the scene's

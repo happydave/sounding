@@ -27,6 +27,46 @@
       "args": [
         "planet"
       ],
+      "golden": true,
+      "expect": {
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          6,
+          10
+        ]
+      }
+    },
+    {
+      "id": "planet@limb_1000km",
+      "args": [
+        "planet"
+      ],
+      "actions": [
+        {
+          "frame": 1,
+          "debug": {
+            "set_orbit": {
+              "altitude_m": 1000000.0,
+              "lat_deg": 45.0,
+              "lon_deg": 0.0,
+              "look": {
+                "direction": [
+                  -0.906,
+                  0.4226,
+                  0.0
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          999000,
+          1001000
+        ]
+      },
       "golden": true
     },
     {
@@ -41,7 +81,14 @@
       "args": [
         "dive"
       ],
-      "golden": true
+      "golden": true,
+      "expect": {
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          98041,
+          99041
+        ]
+      }
     },
     {
       "id": "break@start",
@@ -151,7 +198,11 @@
       ],
       "golden": true,
       "expect": {
-        "atmosphere": true
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          5.4,
+          9.4
+        ]
       }
     },
     {
@@ -161,8 +212,45 @@
       ],
       "golden": true,
       "expect": {
-        "atmosphere": true
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          7.4,
+          11.4
+        ]
       }
+    },
+    {
+      "id": "play@limb_1000km",
+      "args": [
+        "play"
+      ],
+      "actions": [
+        {
+          "frame": 60,
+          "debug": {
+            "set_orbit": {
+              "altitude_m": 1000000.0,
+              "lat_deg": 45.0,
+              "lon_deg": 0.0,
+              "look": {
+                "direction": [
+                  -0.906,
+                  0.4226,
+                  0.0
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          999000,
+          1001000
+        ]
+      },
+      "golden": true
     },
     {
       "id": "launch@start",
@@ -171,7 +259,11 @@
       ],
       "golden": true,
       "expect": {
-        "atmosphere": true
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          192.5,
+          196.5
+        ]
       }
     },
     {
@@ -181,7 +273,11 @@
       ],
       "golden": true,
       "expect": {
-        "atmosphere": true
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          192.5,
+          196.5
+        ]
       }
     },
     {

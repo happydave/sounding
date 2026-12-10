@@ -11,8 +11,9 @@
 //! it. An `Atmosphere` left at Bevy's default placement (`inner_radius` below the
 //! render origin) therefore stays under the camera and takes the camera's Y as
 //! its altitude, which holds over flat ground or near a body's +Y pole. The
-//! generated-body scenes give theirs a [`WorldPlacement`] at the body centre
-//! instead (`crate::body_atmosphere`), so it is rebased like the terrain.
+//! spherical-body scenes (`surface`, `moon`, `dive`, the scenario scenes, `planet`)
+//! give theirs a [`WorldPlacement`] at the body centre instead
+//! (`crate::body_atmosphere`), so it is rebased like the terrain.
 //!
 //! Used by the Toy 4 planet scene (`planet.rs`), one of the selectable scenes.
 

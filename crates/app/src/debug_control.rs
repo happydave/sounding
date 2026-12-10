@@ -177,6 +177,11 @@ pub struct DebugCameraState {
 #[derive(Component)]
 pub struct DebugControllable;
 
+/// True once a camera command has placed the controllable camera. A scene that drives its own
+/// camera (the scenario scenes' chase camera) leaves it where the command put it from then on.
+#[derive(Resource, Default)]
+pub struct DebugCameraHeld(pub bool);
+
 /// Body-relative unit direction for a latitude/longitude (degrees). Convention: `+Y` is the
 /// body "north pole", longitude 0 along `+X`, increasing toward `+Z` (documented so an agent
 /// can predict framings; the body's terrain has no intrinsic lat/long, this is just a frame).
@@ -247,6 +252,7 @@ fn orbit_pose(
 /// Applies queued [`DebugCommand`]s to the controllable camera + overlay state. No-ops in
 /// scenes without a [`DebugControllable`] camera or [`DebugCameraContext`] (overlay-only
 /// commands still apply).
+#[allow(clippy::too_many_arguments)]
 pub fn apply_debug_commands(
     mut reader: MessageReader<DebugCommand>,
     ctx: Res<DebugCameraContext>,
@@ -254,6 +260,7 @@ pub fn apply_debug_commands(
     mut view: ResMut<BiomeViewState>,
     mut splat_state: ResMut<SplatState>,
     mut sky_overlay: ResMut<StarSkyOverlay>,
+    mut held: ResMut<DebugCameraHeld>,
     mut q: Query<(&mut Transform, &mut WorldPlacement), With<DebugControllable>>,
 ) {
     let mut camera = q.single_mut().ok();
@@ -296,12 +303,14 @@ pub fn apply_debug_commands(
                 let (pos, rot) = orbit_pose(center, radius, *altitude_m, *lat_deg, *lon_deg, *look);
                 placement.0.pos = pos;
                 tf.rotation = rot;
+                held.0 = true;
             }
             DebugCommand::SetPose { position, look_at } => {
                 let pos = center + DVec3::from_array(*position);
                 let target = center + DVec3::from_array(*look_at);
                 placement.0.pos = pos;
                 tf.rotation = aim_rotation(pos, target, center);
+                held.0 = true;
             }
             DebugCommand::Nudge {
                 forward_m,
@@ -316,12 +325,14 @@ pub fn apply_debug_commands(
                     + (up.as_dvec3() * *up_m);
                 tf.rotate_y(yaw_deg.to_radians() as f32);
                 tf.rotate_local_x(pitch_deg.to_radians() as f32);
+                held.0 = true;
             }
             DebugCommand::NamedPose(name) => {
                 if let Some((alt, lat, lon, look)) = resolve_named(name) {
                     let (pos, rot) = orbit_pose(center, radius, alt, lat, lon, look);
                     placement.0.pos = pos;
                     tf.rotation = rot;
+                    held.0 = true;
                 }
             }
             // Sun commands are consumed by `crate::sun_rig::apply_sun` (its own
@@ -371,6 +382,7 @@ impl Plugin for DebugControlPlugin {
             .init_resource::<SplatState>()
             .init_resource::<StarSkyOverlay>()
             .init_resource::<DebugCameraState>()
+            .init_resource::<DebugCameraHeld>()
             .add_systems(Update, apply_debug_commands.in_set(FrameSystems::Controls))
             .add_systems(
                 Update,

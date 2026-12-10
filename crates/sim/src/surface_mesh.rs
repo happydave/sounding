@@ -1016,11 +1016,16 @@ impl AtmosphereParams {
     /// Derives per-body atmosphere parameters, or `None` for an **airless** body
     /// (no atmospheric density) — which then renders with no atmosphere component.
     pub fn from_asset(asset: &crate::body_asset::BodyAsset) -> Option<Self> {
-        let m = &asset.fluid_medium;
+        Self::from_medium(asset.radius, &asset.fluid_medium)
+    }
+
+    /// The same parameters for a body of sea-level radius `radius` (metres) and medium `m`;
+    /// `None` when `m` has no atmosphere.
+    pub fn from_medium(radius: f64, m: &crate::fluid::FluidMedium) -> Option<Self> {
         if m.atmosphere_surface_density <= 0.0 {
             return None;
         }
-        let bottom = asset.radius;
+        let bottom = radius;
         let thickness = (m.atmosphere_scale_height * ATMO_TOP_SCALE_HEIGHTS).max(1.0);
         let ground_albedo = if m.ocean_surface_density > 0.0 {
             [0.10, 0.20, 0.40]

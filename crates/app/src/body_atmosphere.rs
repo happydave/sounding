@@ -1,6 +1,6 @@
-//! The atmosphere of a generated body (`-- surface`, `-- moon`, WI 2987): Bevy's `Atmosphere`
-//! entity placed at the body centre, and the scattering medium derived from the body's scale
-//! height.
+//! The atmosphere of a spherical body (`surface` and `moon`, WI 2987; `dive`, the scenario scenes
+//! and `planet`, WI 3003): Bevy's `Atmosphere` entity placed at the body centre, and the
+//! scattering medium derived from the body's scale height.
 //!
 //! The renderer measures the camera's altitude from the atmosphere entity's translation
 //! (`bevy_pbr` `extract_atmosphere`). The floating origin pins the camera to render X/Z = 0, so an

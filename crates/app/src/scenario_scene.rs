@@ -23,9 +23,7 @@
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{
-    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
-};
+use bevy::light::{atmosphere::ScatteringMedium, light_consts::lux, AtmosphereEnvironmentMapLight};
 use bevy::math::DVec3;
 use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
@@ -38,9 +36,11 @@ use sounding_sim::fluid::MediumKind;
 use sounding_sim::scenario::{load_scenario, ScenarioRoots};
 use sounding_sim::session::{Outcome, Phase};
 use sounding_sim::sim::SimClock;
+use sounding_sim::surface_mesh::AtmosphereParams;
 use sounding_sim::telemetry::ActiveFlightTelemetry;
 
 use crate::bus::ActiveFlight;
+use crate::debug_control::{DebugCameraContext, DebugCameraHeld, DebugControllable};
 use crate::floating_origin::{AnchorCamera, FloatingOriginPlugin, WorldPlacement};
 use crate::frame_order::FrameSystems;
 use crate::gamepad::{accumulate_chase_look, orbit_offset, ChaseLook, GamepadMap, PadSample};
@@ -363,25 +363,36 @@ fn spawn_visuals(
     ));
 
     let cam = render_world(&flight) + DVec3::new(16.0, 7.0, 16.0);
-    // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius` below
-    // the render origin.
-    commands.spawn(Atmosphere::earth(
-        scattering.add(ScatteringMedium::default()),
-    ));
-    commands.spawn((
+    let radius = flight.params.surface_radius;
+    let centre = DVec3::new(0.0, -radius, 0.0);
+    commands.insert_resource(DebugCameraContext(Some((centre, radius))));
+    let mut camera = commands.spawn((
         Camera3d::default(),
         Transform::from_translation(cam.as_vec3()).looking_at(Vec3::new(0.0, 4.0, 0.0), Vec3::Y),
-        AtmosphereSettings::default(),
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,
         Bloom::NATURAL,
-        AtmosphereEnvironmentMapLight::default(),
         WorldPlacement(WorldPos::new(FrameId::CENTRAL_BODY, cam)),
         AnchorCamera,
+        // Drivable over the bus (`POST /camera`); the chase camera then stays where it was put.
+        DebugControllable,
         // The star sky attaches here (WI 1138); the atmosphere composites
         // over it, so the stars fade with daylight.
         crate::star_sky::StarSkyCamera,
     ));
+    // The world's atmosphere, centred on the body; an airless world has none.
+    if let Some(atmosphere) = AtmosphereParams::from_medium(radius, &flight.params.medium) {
+        crate::body_atmosphere::spawn_body_atmosphere(
+            &mut camera.commands(),
+            &atmosphere,
+            centre,
+            &mut scattering,
+        );
+        camera.insert((
+            AtmosphereSettings::default(),
+            AtmosphereEnvironmentMapLight::default(),
+        ));
+    }
 }
 
 /// The craft's render-frame position (pad-local: the world minus the surface
@@ -599,9 +610,13 @@ fn track_craft(
 fn follow_camera(
     flight: Option<Res<ScenarioFlight>>,
     look: Res<ChaseLook>,
+    held: Res<DebugCameraHeld>,
     mut camera: Query<(&mut Transform, &mut WorldPlacement), With<AnchorCamera>>,
 ) {
     let Some(flight) = flight else { return };
+    if held.0 {
+        return;
+    }
     if let Ok((mut tf, mut placement)) = camera.single_mut() {
         let target = render_world(&flight);
         // Default chase offset, orbited by the gamepad free-look (WI 665).

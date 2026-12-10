@@ -6,17 +6,18 @@
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{
-    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
-};
+use bevy::light::{atmosphere::ScatteringMedium, light_consts::lux, AtmosphereEnvironmentMapLight};
 use bevy::math::DVec3;
 use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+use sounding_sim::fluid::FluidMedium;
 use sounding_sim::frame::{FrameId, WorldPos};
 use sounding_sim::sim::CentralBody;
+use sounding_sim::surface_mesh::AtmosphereParams;
 use std::f32::consts::PI;
 
+use crate::debug_control::{DebugCameraContext, DebugControllable};
 use crate::floating_origin::{AnchorCamera, FloatingOriginPlugin, WorldPlacement};
 
 /// Planet (and atmosphere ground) radius, metres — the shared canonical SI body
@@ -29,6 +30,7 @@ pub struct PlanetPlugin;
 impl Plugin for PlanetPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(FloatingOriginPlugin)
+            .add_plugins(crate::star_sky::SkyReportPlugin)
             .init_resource::<SunPaused>()
             .add_systems(Startup, setup_scene)
             .add_systems(
@@ -100,14 +102,19 @@ fn setup_scene(
         Sun,
     ));
 
-    // HDR camera with Bevy's physically-based atmosphere. Starts near the craft;
-    // fly up (`R`) to orbit. `WorldPlacement` + `AnchorCamera` make it the
+    // HDR camera with Bevy's physically-based atmosphere, centred on the planet. Starts near
+    // the craft; fly up (`R`) to orbit. `WorldPlacement` + `AnchorCamera` make it the
     // floating-origin anchor, pinned to the render origin in X/Z.
-    // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius` below
-    // the render origin.
-    commands.spawn(Atmosphere::earth(
-        scattering.add(ScatteringMedium::default()),
-    ));
+    let centre = DVec3::new(0.0, -PLANET_RADIUS_M, 0.0);
+    let atmosphere = AtmosphereParams::from_medium(PLANET_RADIUS_M, &FluidMedium::EARTHLIKE)
+        .expect("the Earth-like medium has an atmosphere");
+    crate::body_atmosphere::spawn_body_atmosphere(
+        &mut commands,
+        &atmosphere,
+        centre,
+        &mut scattering,
+    );
+    commands.insert_resource(DebugCameraContext(Some((centre, PLANET_RADIUS_M))));
     commands.spawn((
         Camera3d::default(),
         Transform::from_xyz(0.0, 8.0, 0.0).looking_at(Vec3::new(0.0, 3.0, -20.0), Vec3::Y),
@@ -121,6 +128,8 @@ fn setup_scene(
             DVec3::new(0.0, 8.0, 20.0),
         )),
         AnchorCamera,
+        // Drivable over the bus (`POST /camera`).
+        DebugControllable,
     ));
 }
 
