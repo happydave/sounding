@@ -126,7 +126,7 @@ pub struct StarSkyCamera;
 /// One live sprite star: its render-frame direction and apparent radius,
 /// plus what the optics pass (WI 1200) needs — the spawn-time material
 /// colour to scale from, a stable twinkle seed, and the last factor written
-/// (so unchanged frames skip the material touch).
+/// (so frames whose rounded factor is unchanged skip the material touch).
 #[derive(Component)]
 pub struct SkySprite {
     pub direction: Vec3,
@@ -140,7 +140,7 @@ pub struct SkySprite {
     pub base: Vec3,
     /// Per-sprite scintillation seed (FNV-1a of the address).
     pub seed: u64,
-    /// The optics factor last written to the material (starts at 1).
+    /// The rounded factor last written to the material (starts at 1).
     pub last_factor: Vec3,
 }
 
@@ -501,10 +501,18 @@ fn place_sprites(
     }
 }
 
-/// The material-write threshold: a factor that moved less than this (max
-/// channel) since the last write is not re-uploaded. The sun crawls slowly;
-/// twinkle deliberately beats this at meaningful amplitude (plan B2).
+/// The grid a sprite's optics factor is rounded to before it reaches the
+/// material: a factor that stays in one cell is not re-uploaded. The sun crawls
+/// slowly; twinkle deliberately crosses cells at meaningful amplitude (plan B2).
 const FACTOR_EPSILON: f32 = 1.0 / 512.0;
+
+/// The factor a sprite's material shows: each channel rounded to the nearest
+/// multiple of [`FACTOR_EPSILON`]. A function of the current factor alone, so the
+/// colour does not depend on which frames wrote before (the frame the bake
+/// arrived on varies with wall time).
+fn material_factor(factor: Vec3) -> Vec3 {
+    (factor / FACTOR_EPSILON).round() * FACTOR_EPSILON
+}
 
 /// The atmosphere Bevy's renderer draws for a camera at `cam`
 /// (`bevy_pbr::atmosphere::extract_atmosphere`): none unless the camera has
@@ -615,11 +623,12 @@ fn apply_sprite_optics(
                 factor: factor.to_array(),
             },
         );
-        if (factor - sp.last_factor).abs().max_element() >= FACTOR_EPSILON {
+        let shown = material_factor(factor);
+        if shown != sp.last_factor {
             if let Some(mut m) = materials.get_mut(&mat.0) {
-                let c = sp.base * factor;
+                let c = sp.base * shown;
                 m.base_color = Color::linear_rgb(c.x, c.y, c.z);
-                sp.last_factor = factor;
+                sp.last_factor = shown;
             }
         }
     }

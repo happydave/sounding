@@ -77,6 +77,8 @@ mod rover_scene;
 mod scenario_scene;
 mod scene_cam;
 mod scene_water;
+#[cfg(test)]
+mod schedule_check;
 mod skins_scene;
 mod sparkline;
 mod star_optics;

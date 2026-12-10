@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "companion"
-version = "0.1.242"
+version = "0.1.243"
 dependencies = [
  "glam 0.32.1",
  "serde_json",
@@ -5124,7 +5124,7 @@ dependencies = [
 
 [[package]]
 name = "sounding"
-version = "0.1.242"
+version = "0.1.243"
 dependencies = [
  "bevy",
  "serde",
@@ -5137,7 +5137,7 @@ dependencies = [
 
 [[package]]
 name = "sounding_netclient"
-version = "0.1.242"
+version = "0.1.243"
 dependencies = [
  "glam 0.32.1",
  "serde",
@@ -5150,7 +5150,7 @@ dependencies = [
 
 [[package]]
 name = "sounding_server"
-version = "0.1.242"
+version = "0.1.243"
 dependencies = [
  "glam 0.32.1",
  "serde",
@@ -5164,7 +5164,7 @@ dependencies = [
 
 [[package]]
 name = "sounding_sim"
-version = "0.1.242"
+version = "0.1.243"
 dependencies = [
  "bevy_app",
  "bevy_diagnostic",

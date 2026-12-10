@@ -52,7 +52,7 @@ use sounding_sim::medium::{
 };
 use sounding_sim::powertrain::MotorTier;
 use sounding_sim::scenario::{load_scenario, ScenarioRoots, StartPlacement};
-use sounding_sim::sim::CentralBody;
+use sounding_sim::sim::{CentralBody, SimSystems};
 #[cfg(test)]
 use sounding_sim::voxel::Material;
 use sounding_sim::voxel::VoxelCraft;
@@ -339,6 +339,7 @@ impl Plugin for HarborScenePlugin {
                     scene_water::animate_water,
                 )
                     .chain()
+                    .after(SimSystems::Step)
                     .run_if(in_state(HarborMode::Float)),
             )
             .add_systems(

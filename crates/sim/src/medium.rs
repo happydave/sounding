@@ -963,8 +963,11 @@ pub struct DiveTriggerPlugin {
 
 impl Plugin for DiveTriggerPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(self.interface)
-            .add_systems(Update, auto_drop_to_active);
+        app.insert_resource(self.interface).add_systems(
+            Update,
+            auto_drop_to_active.in_set(crate::sim::SimSystems::Trigger),
+        );
+        crate::sim::order_sim_systems(app);
     }
 }
 
@@ -1108,7 +1111,8 @@ impl Plugin for DescentPlugin {
             max: self.max_substeps,
             accumulator: 0.0,
         })
-        .add_systems(Update, advance_descent);
+        .add_systems(Update, advance_descent.in_set(crate::sim::SimSystems::Step));
+        crate::sim::order_sim_systems(app);
     }
 }
 

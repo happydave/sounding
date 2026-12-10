@@ -225,3 +225,40 @@ fn fill_cuboid_rises_from_the_floor() {
 }
 
 // The wave-height unit test moved to `scene_water` (WI 714).
+
+/// The hull's frame is the same in every launch only if nothing that reads or
+/// writes the simulation runs in an order left to the executor.
+#[test]
+fn the_harbor_leaves_no_simulation_data_to_system_order() {
+    let mut app = App::new();
+    app.add_plugins(bevy::state::app::StatesPlugin)
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .add_plugins(sounding_sim::sim::OrbitPlugin {
+            central_body: BODY,
+            initial_orbit: sounding_sim::orbit::Orbit::from_state(
+                BODY.mu,
+                bevy::math::DVec2::new(BODY.radius + 200_000.0, 0.0),
+                bevy::math::DVec2::new(0.0, 8_200.0),
+                0.0,
+            )
+            .unwrap(),
+        })
+        .add_plugins(sounding_sim::command::FlightControlPlugin)
+        .add_plugins(HarborScenePlugin);
+    let conflicts = crate::schedule_check::unordered_conflicts(&mut app);
+    let c = app.world().components();
+    let watched = [
+        (c.component_id::<sounding_sim::sim::SimClock>(), "SimClock"),
+        (
+            c.component_id::<bevy::ecs::message::Messages<Command>>(),
+            "Messages<Command>",
+        ),
+        (c.component_id::<HarborReadout>(), "HarborReadout"),
+        (c.component_id::<ActiveBody>(), "ActiveBody"),
+        (c.component_id::<MarinePropulsion>(), "MarinePropulsion"),
+    ];
+    assert!(watched.iter().all(|(id, _)| id.is_some()), "{watched:?}");
+    let pairs = crate::schedule_check::on_watched(&conflicts, &watched);
+    assert!(pairs.is_empty(), "unordered pairs on {pairs:?}");
+}

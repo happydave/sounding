@@ -37,7 +37,7 @@ use sounding_sim::director::{DirectorPlugin, PendingSpawn, ScenarioFlight, Scena
 use sounding_sim::fluid::MediumKind;
 use sounding_sim::scenario::{load_scenario, ScenarioRoots};
 use sounding_sim::session::{Outcome, Phase};
-use sounding_sim::sim::SimClock;
+use sounding_sim::sim::{SimClock, SimSystems};
 use sounding_sim::telemetry::ActiveFlightTelemetry;
 
 use crate::bus::ActiveFlight;
@@ -104,11 +104,19 @@ impl Plugin for ScenarioScenePlugin {
             .add_systems(
                 Update,
                 (
-                    spawn_visuals.run_if(resource_added::<ScenarioFlight>),
                     scenario_input,
                     world_quicksave,
                     crate::pause::toggle_pause,
                     crate::pause::step_scene,
+                )
+                    .chain()
+                    .in_set(SimSystems::Input),
+            )
+            // Presentation reads this frame's step: the craft, the camera and the HUD agree.
+            .add_systems(
+                Update,
+                (
+                    spawn_visuals.run_if(resource_added::<ScenarioFlight>),
                     publish_active_flight,
                     track_craft,
                     accumulate_chase_look,
@@ -116,7 +124,8 @@ impl Plugin for ScenarioScenePlugin {
                     update_hud,
                     draw_attitude_gizmo,
                 )
-                    .chain(),
+                    .chain()
+                    .after(SimSystems::Step),
             );
     }
 }
@@ -834,4 +843,45 @@ fn update_hud(
         energy = specific_energy(&flight) / 1.0e6,
         tilt = tilt_degrees(&flight),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sounding_sim::sim::CentralBody;
+
+    /// The flight's frame is the same in every launch only if nothing that reads
+    /// or writes the flight runs in an order left to the executor.
+    #[test]
+    fn the_scenario_scene_leaves_no_flight_data_to_system_order() {
+        let body = CentralBody::EARTHLIKE;
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_plugins(sounding_sim::sim::OrbitPlugin {
+                central_body: body,
+                initial_orbit: sounding_sim::orbit::Orbit::from_state(
+                    body.mu,
+                    bevy::math::DVec2::new(body.radius + 200_000.0, 0.0),
+                    bevy::math::DVec2::new(0.0, 8_200.0),
+                    0.0,
+                )
+                .unwrap(),
+            })
+            .add_plugins(sounding_sim::command::FlightControlPlugin)
+            .add_plugins(ScenarioScenePlugin::default());
+        let conflicts = crate::schedule_check::unordered_conflicts(&mut app);
+        let c = app.world().components();
+        let watched = [
+            (c.component_id::<SimClock>(), "SimClock"),
+            (
+                c.component_id::<bevy::ecs::message::Messages<Command>>(),
+                "Messages<Command>",
+            ),
+            (c.component_id::<ScenarioFlight>(), "ScenarioFlight"),
+        ];
+        assert!(watched.iter().all(|(id, _)| id.is_some()), "{watched:?}");
+        let pairs = crate::schedule_check::on_watched(&conflicts, &watched);
+        assert!(pairs.is_empty(), "unordered pairs on {pairs:?}");
+    }
 }

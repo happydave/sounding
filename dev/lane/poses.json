@@ -41,10 +41,7 @@
       "args": [
         "dive"
       ],
-      "allowance": {
-        "wi": "2992",
-        "reason": "frames differ between launches under the frozen clock (1 of 3 launches in WI 2991's measurement)"
-      }
+      "golden": true
     },
     {
       "id": "break@start",
@@ -172,10 +169,7 @@
       "args": [
         "launch"
       ],
-      "allowance": {
-        "wi": "2992",
-        "reason": "frames differ between launches under the frozen clock (1 of 3 launches in WI 2991's measurement)"
-      },
+      "golden": true,
       "expect": {
         "atmosphere": true
       }
@@ -185,10 +179,7 @@
       "args": [
         "autopilot"
       ],
-      "allowance": {
-        "wi": "2992",
-        "reason": "frames differ between launches under the frozen clock (1 of 3 launches in WI 2991's measurement)"
-      },
+      "golden": true,
       "expect": {
         "atmosphere": true
       }
@@ -307,10 +298,7 @@
       "expect": {
         "atmosphere": true
       },
-      "allowance": {
-        "wi": "2992",
-        "reason": "frames differ between launches under the frozen clock (3 distinct frames in 8 launches, WI 2994's measurement)"
-      }
+      "golden": true
     },
     {
       "id": "surface-7-ocean@high_orbit",

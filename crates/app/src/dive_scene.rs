@@ -40,7 +40,7 @@ use sounding_sim::medium::{
     DivingCraft, EntryInterface,
 };
 use sounding_sim::scenario::{load_scenario, ScenarioRoots, StartPlacement};
-use sounding_sim::sim::{CentralBody, Craft, SimClock};
+use sounding_sim::sim::{CentralBody, Craft, SimClock, SimSystems};
 use sounding_sim::telemetry::ThermalTelemetry;
 
 use crate::bus::DiveThermal;
@@ -149,6 +149,7 @@ impl Plugin for DiveScenePlugin {
             .init_resource::<SplashAssets>()
             .insert_resource(dive_cam())
             .add_systems(Startup, setup_scene)
+            // Presentation reads this frame's step, in one order every frame.
             .add_systems(
                 Update,
                 (
@@ -157,15 +158,18 @@ impl Plugin for DiveScenePlugin {
                     scene_cam::orbit_follow_input,
                     scene_cam::orbit_follow_camera,
                     update_hud,
+                    // Phase-change spike (WI 695): steam when the hot craft hits the ocean.
+                    emit_steam,
+                    update_steam,
+                    // Water-entry splash (WI 699, temporary): a one-shot spray burst on splashdown.
+                    emit_splash,
+                    update_splash,
+                    // Water surface (WI 703): a local animated patch ripples + follows the camera (WI 714).
+                    scene_water::animate_water,
                 )
-                    .chain(),
-            )
-            // Phase-change spike (WI 695): steam when the hot craft hits the ocean.
-            .add_systems(Update, (emit_steam, update_steam))
-            // Water-entry splash (WI 699, temporary): a one-shot spray burst on splashdown.
-            .add_systems(Update, (emit_splash, update_splash))
-            // Water surface (WI 703): a local animated patch ripples + follows the camera (WI 714).
-            .add_systems(Update, scene_water::animate_water);
+                    .chain()
+                    .after(SimSystems::Step),
+            );
     }
 }
 
@@ -807,4 +811,40 @@ mod tests {
         assert!((splash_intensity(SPLASH_FULL) - 1.0).abs() < 1e-9);
     }
     // The orbit-camera and wave-height unit tests moved to `scene_cam` / `scene_water` (WI 714).
+
+    /// The dive's frame is the same in every launch only if nothing that reads or
+    /// writes the simulation runs in an order left to the executor.
+    #[test]
+    fn the_dive_leaves_no_simulation_data_to_system_order() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_plugins(sounding_sim::sim::OrbitPlugin {
+                central_body: BODY,
+                initial_orbit: sounding_sim::orbit::Orbit::from_state(
+                    BODY.mu,
+                    bevy::math::DVec2::new(BODY.radius + 200_000.0, 0.0),
+                    bevy::math::DVec2::new(0.0, 8_200.0),
+                    0.0,
+                )
+                .unwrap(),
+            })
+            .add_plugins(sounding_sim::command::FlightControlPlugin)
+            .add_plugins(DiveScenePlugin);
+        let conflicts = crate::schedule_check::unordered_conflicts(&mut app);
+        let c = app.world().components();
+        let watched = [
+            (c.component_id::<SimClock>(), "SimClock"),
+            (
+                c.component_id::<bevy::ecs::message::Messages<Command>>(),
+                "Messages<Command>",
+            ),
+            (c.component_id::<DiveReadout>(), "DiveReadout"),
+            (c.component_id::<ActiveBody>(), "ActiveBody"),
+            (c.component_id::<Craft>(), "Craft"),
+        ];
+        assert!(watched.iter().all(|(id, _)| id.is_some()), "{watched:?}");
+        let pairs = crate::schedule_check::on_watched(&conflicts, &watched);
+        assert!(pairs.is_empty(), "unordered pairs on {pairs:?}");
+    }
 }

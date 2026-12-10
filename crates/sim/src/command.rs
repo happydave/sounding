@@ -178,8 +178,11 @@ pub struct FlightControlPlugin;
 
 impl Plugin for FlightControlPlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<Command>()
-            .add_systems(Update, execute_commands);
+        app.add_message::<Command>().add_systems(
+            Update,
+            execute_commands.in_set(crate::sim::SimSystems::Command),
+        );
+        crate::sim::order_sim_systems(app);
     }
 }
 

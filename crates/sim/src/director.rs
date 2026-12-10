@@ -907,8 +907,10 @@ impl Plugin for DirectorPlugin {
                     step_vessel_flooding,
                     evaluate_missions,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(crate::sim::SimSystems::Director),
             );
+        crate::sim::order_sim_systems(app);
     }
 }
 

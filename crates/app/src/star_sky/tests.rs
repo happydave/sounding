@@ -211,6 +211,61 @@ fn ties_go_to_the_lower_entity() {
     assert_eq!(picked.inner_radius, INNER, "the lower Entity's atmosphere");
 }
 
+/// The one sprite's material colour, as linear RGBA bits.
+fn sprite_colour(app: &mut App) -> [u32; 4] {
+    let mut q = app.world_mut().query::<&MeshMaterial3d<StandardMaterial>>();
+    let handle = q.single(app.world()).expect("one sprite").0.clone();
+    let m = app.world().resource::<Assets<StandardMaterial>>();
+    m.get(&handle)
+        .expect("the sprite's material")
+        .base_color
+        .to_linear()
+        .to_f32_array()
+        .map(f32::to_bits)
+}
+
+/// The star bake arrives on a frame set by wall time, so a sprite's colour must
+/// depend on the optics of the current frame alone, not on the frame its
+/// sprite began on. Two sprites under the same twinkling sky, one updated from
+/// the first step and one from a later step, show the same colour at the end.
+/// The time step keeps each update's change in the factor below
+/// `FACTOR_EPSILON` while the run as a whole moves it by many times that.
+#[test]
+fn a_sprite_colour_does_not_depend_on_the_frame_it_began() {
+    let mut early = optics_app();
+    let mut late = optics_app();
+    for app in [&mut early, &mut late] {
+        spawn_camera(app, 100.0, true);
+        spawn_atmosphere(app, INNER, OUTER, None);
+    }
+    let step = std::time::Duration::from_micros(20);
+    let (steps, late_start) = (600, 237);
+    let mut midway = None;
+    for i in 0..steps {
+        for app in [&mut early, &mut late] {
+            app.world_mut().resource_mut::<Time>().advance_by(step);
+        }
+        early.update();
+        if i >= late_start {
+            late.update();
+        }
+        if i == steps / 2 {
+            midway = Some(sprite_colour(&mut early));
+        }
+    }
+    let end = sprite_colour(&mut early);
+    assert_ne!(
+        midway,
+        Some(end),
+        "the fixture must move the factor across the run"
+    );
+    assert_eq!(
+        end,
+        sprite_colour(&mut late),
+        "the colour must not depend on the frame the sprite began"
+    );
+}
+
 #[test]
 fn the_bake_is_pending_until_built_or_failed() {
     let mut state = StarSkyState::default();

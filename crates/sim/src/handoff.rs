@@ -148,8 +148,11 @@ impl Plugin for HandoffPlugin {
             .register_diagnostic(Diagnostic::new(HANDOFF_DISCONTINUITY))
             .add_systems(
                 Update,
-                (apply_gear_switch, record_handoff_diagnostic).chain(),
+                (apply_gear_switch, record_handoff_diagnostic)
+                    .chain()
+                    .in_set(crate::sim::SimSystems::Gear),
             );
+        crate::sim::order_sim_systems(app);
     }
 }
 
