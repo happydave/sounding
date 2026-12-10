@@ -3,9 +3,15 @@
 
 On `ai`:
   lane.py run --wi WI [--pose ID ...] [--repeat N] [--jobs N] [--extra-shots F,F] [--no-compare]
+              [--against RUN]
       copy the tree to ai3, build there, capture every pose off-screen on the RTX 5090, judge
       smoke, compare exactly with the goldens, fetch the run to tmp/lane/<run-id>/ and make a sheet
-      of what moved. Exit 0 pass, 1 fail, 2 a precondition refused the run.
+      of what moved. Exit 0 pass, 1 fail, 2 a precondition refused the run. With --against (a run
+      id under tmp/lane/ or a path), also classify each pose against that run's frames by hash
+      (against-<run>.json, and against-<run>.jpg with crops of each changed region), and exit by
+      that verdict instead of the goldens'.
+  lane.py compare RUN --against RUN
+      the same comparison for two runs already fetched; no ai3, no claim.
   lane.py approve RUN_DIR [--pose ID ...]
       make the run's frames goldens (default: every moved, rebaseline or new pose); the only
       command that changes dev/lane/goldens.json or the frame store.
@@ -307,6 +313,12 @@ def cmd_run(a):
         print(f"REFUSED: {msg}", flush=True)
         sys.exit(2)
 
+    ref_dir = None
+    if a.against:
+        try:
+            ref_dir = load_run(resolve_run(a.against))[0]
+        except ValueError as e:
+            refuse(f"--against: {e}")
     if not claim_live(a.wi):
         refuse(f"no live claim: `reeve claims {REMOTE} --wi {a.wi}` did not exit 0")
     rels, code_hash = local_tree()
@@ -388,9 +400,21 @@ def cmd_run(a):
         if e["status"] != "pass":
             print(f"  {e['status']:10s} {pid} {'; '.join(e.get('failures', [])) or ''}"
                   f"{' ' + str(report['moved'].get(pid, '')) if pid in report['moved'] else ''}", flush=True)
-    if a.no_compare:
-        sys.exit(1 if compare["counts"].get("smoke-fail") else 0)
-    sys.exit(0 if compare["passed"] else 1)
+    against = None
+    if ref_dir:
+        against = against_report(local_run, ref_dir)
+        print_against(against)
+    sys.exit(run_exit(compare, against, a.no_compare))
+
+
+def run_exit(compare, against, no_compare):
+    """`run`'s exit status: with --no-compare, 1 only on a smoke failure; with --against, the
+    verdict against the earlier run; otherwise the verdict against the goldens."""
+    if no_compare:
+        return 1 if compare["counts"].get("smoke-fail") else 0
+    if against is not None:
+        return 0 if against["passed"] else 1
+    return 0 if compare["passed"] else 1
 
 
 def main_png(run_dir, pid):
@@ -427,6 +451,126 @@ def make_report(run_dir, compare):
     with open(os.path.join(run_dir, "report.json"), "w") as f:
         json.dump(report, f, indent=1)
     return report
+
+
+# ==== against an earlier run (ai) =================================================================
+
+def resolve_run(arg):
+    """A run directory from a path, or from a run id under tmp/lane/."""
+    return os.path.abspath(arg) if os.path.isdir(arg) else os.path.join(REPO, "tmp", "lane", arg)
+
+
+def load_run(run_dir):
+    """`(run_dir, manifest, compare)` of a fetched run. Raises ValueError naming what is missing."""
+    if not os.path.isdir(run_dir):
+        raise ValueError(f"no run directory {run_dir}")
+    docs = []
+    for name in ("manifest.json", "compare.json"):
+        path = os.path.join(run_dir, name)
+        try:
+            docs.append(json.loads(core.read_text(path)))
+        except (OSError, ValueError) as e:
+            raise ValueError(f"cannot read {path}: {e}")
+    return run_dir, docs[0], docs[1]
+
+
+def checked_frame(run_dir, pid, hashes, laneimg):
+    """The first launch's main frame when its pixels are the ones `compare.json` recorded:
+    `(path, None)`, or `(None, why)`."""
+    if not hashes or hashes[0] is None:
+        return None, "no frame recorded"
+    path = main_png(run_dir, pid) if os.path.isdir(os.path.join(run_dir, pid)) else None
+    if not path or not os.path.exists(path):
+        return None, "frame missing"
+    if laneimg.pixel_hash(path)[0] != hashes[0]:
+        return None, "frame differs from its recorded hash"
+    return path, None
+
+
+def against_report(run_dir, ref_dir):
+    """Classifies each pose of a run against an earlier run and writes `against-<ref>.json` and,
+    when anything did not stay the same, `against-<ref>.jpg` into the run directory. Reads the
+    earlier run and writes nothing else."""
+    import laneimg
+    _, manifest, compare = load_run(run_dir)
+    _, ref_manifest, ref_compare = load_run(ref_dir)
+    ref_id = ref_manifest.get("run_id") or os.path.basename(ref_dir.rstrip("/"))
+    same_hw = core.hw_key(manifest["hardware"]) == core.hw_key(ref_manifest["hardware"])
+    result = {"run_id": compare["run_id"], "against": ref_id, "against_commit": ref_manifest.get("commit"),
+              "against_code_tree_sha256": ref_manifest.get("code_tree_sha256"), "same_hardware": same_hw,
+              "poses": {}}
+    rows = []
+    for pid, entry in sorted(compare["poses"].items()):
+        ref_entry = ref_compare["poses"].get(pid)
+        e = core.classify_against(entry, ref_entry, same_hw)
+        new, why_new = checked_frame(run_dir, pid, e["hashes"], laneimg)
+        old, why_old = (checked_frame(ref_dir, pid, e["reference_hashes"], laneimg) if ref_entry
+                        else (None, "absent"))
+        e["frame_mismatch"] = [f"{who}: {why}" for who, why in (("this run", why_new), ("earlier run", why_old))
+                               if why and why not in ("no frame recorded", "absent")]
+        if e["status"] in ("moved", "new", "unstable", "rebaseline") and new and old:
+            e["diff"] = laneimg.diff_stats(old, new)
+            e["regions"] = laneimg.changed_regions(old, new)
+        result["poses"][pid] = e
+        if e["status"] in ("unchanged", "allowance") or (e["status"] == "smoke-fail" and not new):
+            continue
+        d = e.get("diff", {})
+        stats = (f"  px>0 {d['n_gt0']}  px>16 {d['n_gt16']}  max {d['max']}" if "n_gt0" in d
+                 else "  sizes differ" if d else "")
+        regions = e.get("regions")
+        label = (f"{pid}  [{e['status']}]" + (f" earlier run: {e['reference']}" if e["reference"] != "ok" else "")
+                 + stats + (f"  {len(regions)} region(s)" if regions else "") + "\n"
+                 + "; ".join(entry.get("failures", []) + e["frame_mismatch"])[:110])
+        cells = [old, new, ("diff", old, new) if old and new else None]
+        rows.append((label, cells, (old, new, regions) if regions else None))
+    counts = {}
+    for e in result["poses"].values():
+        counts[e["status"]] = counts.get(e["status"], 0) + 1
+    result["counts"] = counts
+    result["not_in_this_run"] = sorted(set(ref_compare["poses"]) - set(compare["poses"]))
+    result["passed"] = core.against_passes(result)
+    result["sheet"] = None
+    if rows:
+        path = os.path.join(run_dir, f"against-{ref_id}.jpg")
+        laneimg.against_sheet(rows, path, f"Sounding lane run {compare['run_id']} against run {ref_id}: "
+                                          f"frames that did not stay the same",
+                              (f"earlier run {ref_id}", f"this run {compare['run_id']}",
+                               f"|earlier - this| x {laneimg.GAIN}"))
+        result["sheet"] = path
+    with open(os.path.join(run_dir, f"against-{ref_id}.json"), "w") as f:
+        json.dump(result, f, indent=1)
+    return result
+
+
+def print_against(result):
+    print(f"against {result['against']}: {result['counts']}"
+          f"{'' if result['same_hardware'] else ' (other hardware)'}; "
+          f"{'nothing moved' if result['passed'] else 'frames moved'}", flush=True)
+    if result["sheet"]:
+        print(f"against sheet: {result['sheet']}", flush=True)
+    for pid, e in sorted(result["poses"].items()):
+        if e["status"] in ("unchanged", "allowance"):
+            continue
+        d = e.get("diff", {})
+        print(f"  {e['status']:10s} {pid}"
+              + (f" earlier run: {e['reference']}" if e["reference"] != "ok" else "")
+              + (f" px>0 {d['n_gt0']} px>16 {d['n_gt16']} max {d['max']}" if "n_gt0" in d else "")
+              + (f" regions {len(e['regions'])}" if e.get("regions") else "")
+              + (f" ({'; '.join(e['frame_mismatch'])})" if e["frame_mismatch"] else ""), flush=True)
+    if result["not_in_this_run"]:
+        print(f"  only in the earlier run: {result['not_in_this_run']}", flush=True)
+
+
+def cmd_compare(a):
+    try:
+        run_dir = load_run(resolve_run(a.run))[0]
+        ref_dir = load_run(resolve_run(a.against))[0]
+    except ValueError as e:
+        print(f"REFUSED: {e}", flush=True)
+        sys.exit(2)
+    result = against_report(run_dir, ref_dir)
+    print_against(result)
+    sys.exit(0 if result["passed"] else 1)
 
 
 # ==== approve (ai) ================================================================================
@@ -476,7 +620,12 @@ def main(argv=None):
     r.add_argument("--jobs", type=int, default=4, choices=range(1, len(PORTS) + 1))
     r.add_argument("--extra-shots", default="")
     r.add_argument("--no-compare", action="store_true")
+    r.add_argument("--against", default="")
     r.set_defaults(fn=cmd_run)
+    cp = sub.add_parser("compare")
+    cp.add_argument("run")
+    cp.add_argument("--against", required=True)
+    cp.set_defaults(fn=cmd_compare)
     c = sub.add_parser("capture")
     for k in ("--tree", "--target", "--out", "--code-hash", "--commit", "--dirty"):
         c.add_argument(k, required=True)

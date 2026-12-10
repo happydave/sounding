@@ -197,6 +197,11 @@ python3 dev/lane/lane.py approve tmp/lane/<run-id>      # accept the moved/new f
 reeve release ai3 --wi <WI>
 ```
 
+```sh
+python3 dev/lane/lane.py run --wi <WI> --against <earlier-run-id>    # also compare with an earlier run
+python3 dev/lane/lane.py compare <run-id> --against <earlier-run-id> # the same, for two fetched runs
+```
+
 - **A full run** (every enabled pose, 2 fresh launches each, 4 at a time) takes about 3 minutes without a
   rebuild; a launch is about 11 s (600 frames at 60 Hz). A cold build on `ai3` adds about 3 minutes.
 - **Statuses:** `pass` (pixel-identical to the golden); `moved` (differs); `new` (no golden yet);
@@ -212,6 +217,19 @@ reeve release ai3 --wi <WI>
   the pixel hash and where it was taken; the images live outside the repo in
   `~/.local/share/sounding-lane/frames/` (`SOUNDING_LANE_STORE`), keyed by pixel hash. Approval needs
   2 identical launches, no smoke failure, no allowance, and a run of the current working tree.
+- **Against an earlier run** (WI 3001): `--against` (a run id under `tmp/lane/`, or a path) classifies each
+  pose by pixel hash against that run's frames as well as against the goldens: `unchanged`, `moved`, `new`
+  (the earlier run has no single stable frame for it: absent, smoke-failed, no frame, or its launches
+  differed), `rebaseline` (other host, GPU or driver), `unstable`, `allowance` or `smoke-fail`. It writes
+  `against-<earlier-run-id>.json` and, when anything did not stay the same, `against-<earlier-run-id>.jpg`:
+  one row per such pose (earlier, this, difference ×8) followed by enlarged crops of each changed region (8
+  px cells holding any channel difference of 1 or more, touching cells, corners included, grouped). The exit
+  status then follows this comparison; the goldens comparison, `sheet.jpg` and approval are unchanged.
+  `compare` does the same for two runs already on `ai`, with no claim and no GPU.
+- **A sequence of frame-moving items:** each runs `--against` the previous item's run (the first against the
+  newest approved run), so its against sheet shows only its own changes. The goldens sheet of each run is
+  the cumulative picture, and the final run of the finished tree is the one approved, once. The steps are in
+  the tickets runbook `docs/projects/sounding/runbooks/visual-lane.md`.
 - **Capture mode** is `SOUNDING_CAPTURE=<plan.json>` on the ordinary binary: no window, a frozen
   1/60 s clock, debug commands (the `POST /debug` body) applied at fixed frames, and shots taken at
   fixed frames once streaming, the star bake and asset loads have been quiet for the plan's

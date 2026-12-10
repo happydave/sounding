@@ -261,6 +261,49 @@ def run_passes(compare):
     return bool(statuses) and "pass" in statuses and all(s in ("pass", "allowance") for s in statuses)
 
 
+# ---- comparison against an earlier run -----------------------------------------------------------
+
+def reference_problem(ref_entry):
+    """Why an earlier run's entry holds no single stable frame for its pose, or None when it does."""
+    if ref_entry is None:
+        return "absent"
+    if ref_entry["status"] == "smoke-fail":
+        return "smoke-fail"
+    hashes = ref_entry.get("hashes") or []
+    if not hashes or any(h is None for h in hashes):
+        return "no frame"
+    if len(set(hashes)) > 1:
+        return "unstable"
+    return None
+
+
+def classify_against(entry, ref_entry, same_hardware):
+    """One pose's status against an earlier run, from this run's `compare.json` entry, the earlier
+    run's entry (or None) and whether both runs had the same host, GPU and driver."""
+    hashes = entry.get("hashes") or []
+    ref_hashes = (ref_entry or {}).get("hashes") or []
+    base = {"hashes": hashes, "reference_hashes": ref_hashes, "reference": "ok"}
+    if entry["status"] == "smoke-fail":
+        return dict(base, status="smoke-fail")
+    if entry["status"] == "allowance":
+        return dict(base, status="allowance")
+    if len(set(hashes)) > 1:
+        return dict(base, status="unstable")
+    problem = reference_problem(ref_entry)
+    if problem:
+        return dict(base, status="new", reference=problem)
+    if not same_hardware:
+        return dict(base, status="rebaseline")
+    return dict(base, status="unchanged" if hashes[0] == ref_hashes[0] else "moved")
+
+
+def against_passes(result):
+    """Nothing moved against the earlier run: every pose unchanged or under an allowance, at least
+    one unchanged."""
+    statuses = [p["status"] for p in result["poses"].values()]
+    return "unchanged" in statuses and all(s in ("unchanged", "allowance") for s in statuses)
+
+
 # ---- goldens -------------------------------------------------------------------------------------
 
 def load_goldens(text):

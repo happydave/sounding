@@ -6,6 +6,7 @@ create: the predicates are called directly.
 """
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -282,13 +283,16 @@ class Goldens(unittest.TestCase):
             self.assertIn(k, e)
         self.assertEqual(e["resolution"], "8x8")
 
-    def _approve(self, compare, current_hash="t"):
+    def _approve(self, compare, current_hash="t", against_files=False):
         d = tempfile.mkdtemp()
         run = os.path.join(d, "run")
         os.makedirs(os.path.join(run, "p@start", "r0", "out"))
         png(os.path.join(run, "p@start", "r0", "out", "main.png"))
         write_json(os.path.join(run, "manifest.json"), self.MANIFEST)
         write_json(os.path.join(run, "compare.json"), compare)
+        if against_files:
+            write_json(os.path.join(run, "against-r0.json"), {"poses": {"p@start": {"status": "moved"}}})
+            png(os.path.join(run, "against-r0.jpg"))
         repo = os.path.join(d, "repo")
         os.makedirs(os.path.join(repo, "dev", "lane"))
         write_json(os.path.join(repo, core.POSES_REL), {"poses": [POSE]})
@@ -318,6 +322,14 @@ class Goldens(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(d, "store", "h.png")))
         self.assertEqual(after, core.dump_goldens(doc))
 
+    def test_approval_ignores_a_comparison_against_an_earlier_run(self):
+        code, before, after, d = self._approve(compare_with("moved"), against_files=True)
+        self.assertIn(code, (0, None))
+        doc = json.loads(after)
+        self.assertEqual(sorted(doc["goldens"]), ["other@start", "p@start"])
+        self.assertEqual(doc["goldens"]["p@start"]["pixel_sha256"], "h")
+        self.assertEqual(sorted(os.listdir(os.path.join(d, "store"))), ["h.png"])
+
     def test_a_refused_approval_leaves_the_manifest_byte_identical(self):
         code, before, after, d = self._approve(compare_with("moved"), current_hash="changed")
         self.assertEqual(code, 1)
@@ -344,6 +356,262 @@ class Goldens(unittest.TestCase):
             finally:
                 lane.REPO = saved
             os.chmod(gold, stat.S_IRUSR | stat.S_IWUSR)
+
+
+
+def entry(status, hashes=("h", "h"), failures=()):
+    return {"status": status, "repeats": len(hashes), "hashes": list(hashes), "failures": list(failures)}
+
+
+class ClassifyAgainst(unittest.TestCase):
+    def s(self, e, ref, same=True):
+        return core.classify_against(e, ref, same)
+
+    def test_each_rule_in_order(self):
+        self.assertEqual(self.s(entry("smoke-fail", failures=["exit 3"]), entry("pass"))["status"], "smoke-fail")
+        self.assertEqual(self.s(entry("allowance", ("a", "b")), entry("pass"))["status"], "allowance")
+        self.assertEqual(self.s(entry("moved", ("x", "y")), entry("pass", ("x", "x")))["status"], "unstable")
+        for ref, why in ((None, "absent"), (entry("smoke-fail", ("x", "x"), ["exit 3"]), "smoke-fail"),
+                         (entry("unstable", ("x", "y")), "unstable"), (entry("new", ()), "no frame"),
+                         (entry("smoke-fail", (None,), ["no image"]), "smoke-fail"),
+                         (entry("new", (None, None)), "no frame")):
+            got = self.s(entry("pass", ("x", "x")), ref)
+            self.assertEqual((got["status"], got["reference"]), ("new", why), ref)
+        self.assertEqual(self.s(entry("pass", ("x", "x")), entry("pass", ("x", "x")), False)["status"], "rebaseline")
+        got = self.s(entry("moved", ("x", "x")), entry("pass", ("x", "x")))
+        self.assertEqual((got["status"], got["reference"]), ("unchanged", "ok"))
+        self.assertEqual(self.s(entry("pass", ("x", "x")), entry("pass", ("y", "y")))["status"], "moved")
+
+    def test_the_reference_status_does_not_matter_only_its_frames(self):
+        for st in ("pass", "moved", "new", "rebaseline", "allowance"):
+            self.assertEqual(self.s(entry("pass", ("x", "x")), entry(st, ("x", "x")))["status"], "unchanged", st)
+
+    def test_against_passes(self):
+        mk = lambda *s: {"poses": {str(i): {"status": x} for i, x in enumerate(s)}}  # noqa: E731
+        self.assertTrue(core.against_passes(mk("unchanged", "allowance")))
+        self.assertFalse(core.against_passes(mk("allowance")))
+        self.assertFalse(core.against_passes(mk()))
+        for bad in ("moved", "new", "rebaseline", "unstable", "smoke-fail"):
+            self.assertFalse(core.against_passes(mk("unchanged", bad)), bad)
+
+
+class Regions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def pair(self, pokes, size=(64, 64)):
+        a = png(os.path.join(self.d, "a.png"), size=size)
+        im = Image.open(a).convert("RGB")
+        for xy, colour in pokes:
+            im.putpixel(xy, colour)
+        b = os.path.join(self.d, "b.png")
+        im.save(b)
+        return a, b
+
+    def test_identical_frames_have_no_region(self):
+        self.assertEqual(laneimg.changed_regions(*self.pair([])), [])
+
+    def test_one_level_in_one_channel_is_a_region(self):
+        self.assertEqual(laneimg.changed_regions(*self.pair([((3, 4), (11, 20, 30))])), [[0, 0, 16, 16]])
+
+    def test_cells_two_apart_are_two_regions_and_adjacent_cells_one(self):
+        two = laneimg.changed_regions(*self.pair([((3, 4), (0, 0, 0)), ((20, 20), (0, 0, 0))]))
+        self.assertEqual(two, [[0, 0, 16, 16], [8, 8, 32, 32]])
+        one = laneimg.changed_regions(*self.pair([((3, 4), (0, 0, 0)), ((12, 12), (0, 0, 0))]))
+        self.assertEqual(one, [[0, 0, 24, 24]])
+
+    def test_a_partial_last_cell_is_clipped_to_the_frame(self):
+        self.assertEqual(laneimg.changed_regions(*self.pair([((60, 60), (0, 0, 0))], size=(61, 61))),
+                         [[48, 48, 61, 61]])
+
+    def test_sizes_differ(self):
+        a = png(os.path.join(self.d, "a.png"), size=(8, 8))
+        b = png(os.path.join(self.d, "b.png"), size=(8, 9))
+        self.assertIsNone(laneimg.changed_regions(a, b))
+
+
+class AgainstSheet(unittest.TestCase):
+    def test_crops_are_drawn_and_capped(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = png(os.path.join(d, "a.png"), size=(64, 64))
+            b = png(os.path.join(d, "b.png"), size=(64, 64), poke=((3, 4), (0, 0, 0)))
+            cols = ("earlier", "this", "diff")
+            plain = os.path.join(d, "plain.jpg")
+            self.assertEqual(laneimg.against_sheet([("p", [a, b, ("diff", a, b)], None)], plain, "t", cols), [0])
+            boxes = [[0, 0, 16, 16]] * 30
+            out = os.path.join(d, "crops.jpg")
+            drawn = laneimg.against_sheet([("p", [a, b, ("diff", a, b)], (a, b, boxes)),
+                                           ("q", [a, None, None], None)], out, "t", cols)
+            self.assertEqual(drawn, [24, 0])
+            with Image.open(out) as o, Image.open(plain) as p:
+                self.assertGreater(o.size[1], p.size[1])
+
+    def test_a_region_larger_than_a_tile_is_shrunk(self):
+        self.assertEqual(laneimg._zoom([0, 0, 20, 10], 172, 178), 8)
+        self.assertEqual(laneimg._zoom([0, 0, 60, 10], 172, 178), 2)
+        self.assertLess(laneimg._zoom([0, 0, 1280, 720], 172, 178), 1)
+
+
+class RunExit(unittest.TestCase):
+    def test_without_against_the_rule_is_unchanged(self):
+        for passed in (True, False):
+            for smoke in (0, 2):
+                for no_compare in (True, False):
+                    comp = {"passed": passed, "counts": {"smoke-fail": smoke} if smoke else {"pass": 1}}
+                    old = (1 if smoke else 0) if no_compare else (0 if passed else 1)
+                    self.assertEqual(lane.run_exit(comp, None, no_compare), old, (passed, smoke, no_compare))
+
+    def test_with_against_its_verdict_decides_unless_no_compare(self):
+        comp = {"passed": False, "counts": {"moved": 3}}
+        self.assertEqual(lane.run_exit(comp, {"passed": True}, False), 0)
+        self.assertEqual(lane.run_exit(dict(comp, passed=True), {"passed": False}, False), 1)
+        self.assertEqual(lane.run_exit(comp, {"passed": False}, True), 0)
+        self.assertEqual(lane.run_exit({"passed": True, "counts": {"smoke-fail": 1}}, {"passed": True}, True), 1)
+
+
+def make_run(root, run_id, frames, hw=HW, statuses=None):
+    """A fetched run directory: `frames` maps a pose to one (colour, poke) per launch."""
+    run = os.path.join(root, run_id)
+    poses = {}
+    for pid, launches in frames.items():
+        hashes = []
+        for r, (colour, poke) in enumerate(launches):
+            out = os.path.join(run, pid, f"r{r}", "out")
+            os.makedirs(out)
+            size = poke.pop("size", (64, 64)) if isinstance(poke, dict) else (64, 64)
+            path = png(os.path.join(out, "main.png"), colour, size, None if isinstance(poke, dict) else poke)
+            hashes.append(laneimg.pixel_hash(path)[0])
+        status = (statuses or {}).get(pid, "pass")
+        poses[pid] = {"status": status, "repeats": len(hashes), "hashes": hashes, "failures": []}
+    write_json(os.path.join(run, "manifest.json"), {"run_id": run_id, "hardware": hw, "commit": "c",
+                                                     "code_tree_sha256": "t" + run_id, "launches": []})
+    write_json(os.path.join(run, "compare.json"), {"run_id": run_id, "poses": poses, "counts": {}, "passed": True})
+    return run
+
+
+def snapshot(root):
+    return {rel: core.file_digest(os.path.join(root, rel)) for rel in core.walk_files(root)}
+
+
+GREY = ((90, 90, 90), None)
+
+
+class CompareRuns(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.repo = os.path.join(self.d, "repo")
+        os.makedirs(os.path.join(self.repo, "dev", "lane"))
+        self.gold = os.path.join(self.repo, core.GOLDENS_REL)
+        with open(self.gold, "w") as f:
+            f.write(core.dump_goldens({"version": 1, "goldens": {"a@start": {"x": 1}}}))
+        os.chmod(self.gold, stat.S_IRUSR)
+        self.saved = lane.REPO, lane.STORE
+        lane.REPO, lane.STORE = self.repo, os.path.join(self.d, "store")
+
+    def tearDown(self):
+        lane.REPO, lane.STORE = self.saved
+        os.chmod(self.gold, stat.S_IRUSR | stat.S_IWUSR)
+        self.tmp.cleanup()
+
+    def compare(self, run, ref):
+        before = core.read_text(self.gold), snapshot(ref), core.read_text(os.path.join(run, "compare.json"))
+        code = 0
+        try:
+            lane.main(["compare", run, "--against", ref])
+        except SystemExit as e:
+            code = e.code
+        self.assertEqual(before, (core.read_text(self.gold),
+                                  snapshot(ref) if ref != run else before[1],
+                                  core.read_text(os.path.join(run, "compare.json"))))
+        self.assertFalse(os.path.exists(lane.STORE))
+        name = json.loads(core.read_text(os.path.join(ref, "manifest.json")))["run_id"]
+        return code, json.loads(core.read_text(os.path.join(run, f"against-{name}.json"))), name
+
+    def test_a_run_against_itself_moves_nothing(self):
+        run = make_run(self.d, "r1", {"a@start": [GREY, GREY], "b@start": [((10, 200, 30), None)] * 2,
+                                      "c@start": [GREY, GREY], "extra@start": [GREY, GREY]})
+        ref_only = os.path.join(self.d, "r1copy")
+        shutil.copytree(run, ref_only)
+        # This run lacks one of the reference's poses, one reference frame is gone from disk, and one
+        # of this run's frames no longer matches its recorded hash.
+        compare = json.loads(core.read_text(os.path.join(run, "compare.json")))
+        del compare["poses"]["extra@start"]
+        write_json(os.path.join(run, "compare.json"), compare)
+        os.remove(os.path.join(ref_only, "c@start", "r0", "out", "main.png"))
+        png(os.path.join(run, "a@start", "r0", "out", "main.png"), (91, 90, 90))
+        code, res, name = self.compare(run, ref_only)
+        self.assertEqual(code, 0)
+        self.assertEqual({p: e["status"] for p, e in res["poses"].items()},
+                         {"a@start": "unchanged", "b@start": "unchanged", "c@start": "unchanged"})
+        self.assertEqual(res["poses"]["c@start"]["frame_mismatch"], ["earlier run: frame missing"])
+        self.assertEqual(res["poses"]["a@start"]["frame_mismatch"], ["this run: frame differs from its recorded hash"])
+        self.assertEqual(res["poses"]["b@start"]["frame_mismatch"], [])
+        self.assertEqual(res["not_in_this_run"], ["extra@start"])
+        self.assertTrue(res["passed"])
+        self.assertIsNone(res["sheet"])
+        self.assertFalse(os.path.exists(os.path.join(run, f"against-{name}.jpg")))
+
+    def test_the_same_directory_as_both_runs(self):
+        run = make_run(self.d, "r1", {"a@start": [GREY, GREY]})
+        code, res, _ = self.compare(run, run)
+        self.assertEqual((code, res["counts"]), (0, {"unchanged": 1}))
+
+    def test_one_moved_pose_shows_and_nothing_else(self):
+        ref = make_run(self.d, "r0", {"a@start": [GREY, GREY], "b@start": [GREY, GREY], "c@start": [GREY, GREY]})
+        poke = ((40, 41), (91, 90, 90))
+        run = make_run(self.d, "r1", {"a@start": [GREY, GREY], "b@start": [((90, 90, 90), poke)] * 2,
+                                      "c@start": [GREY, GREY]})
+        code, res, name = self.compare(run, ref)
+        self.assertEqual(code, 1)
+        self.assertEqual({p: e["status"] for p, e in res["poses"].items()},
+                         {"a@start": "unchanged", "b@start": "moved", "c@start": "unchanged"})
+        self.assertEqual(res["poses"]["b@start"]["regions"], [[32, 32, 56, 56]])
+        self.assertEqual(res["poses"]["b@start"]["diff"], {"n_gt0": 1, "n_gt16": 0, "max": 1})
+        self.assertNotIn("regions", res["poses"]["a@start"])
+        self.assertEqual(res["sheet"], os.path.join(run, f"against-{name}.jpg"))
+        self.assertTrue(os.path.exists(res["sheet"]))
+
+    def test_a_frame_that_changed_size(self):
+        ref = make_run(self.d, "r0", {"a@start": [GREY, GREY], "b@start": [GREY, GREY]})
+        run = make_run(self.d, "r1", {"a@start": [GREY, GREY],
+                                      "b@start": [((90, 90, 90), {"size": (64, 32)}),
+                                                  ((90, 90, 90), {"size": (64, 32)})]})
+        code, res, _ = self.compare(run, ref)
+        b = res["poses"]["b@start"]
+        self.assertEqual((code, b["status"], b["regions"]), (1, "moved", None))
+        self.assertIn("size_mismatch", b["diff"])
+        self.assertTrue(os.path.exists(res["sheet"]))
+
+    def test_a_missing_reference_refuses(self):
+        run = make_run(self.d, "r1", {"a@start": [GREY, GREY]})
+        for missing in (os.path.join(self.d, "nope"), "no-such-run-id"):
+            with self.assertRaises(SystemExit) as cm:
+                lane.main(["compare", run, "--against", missing])
+            self.assertEqual(cm.exception.code, 2)
+        broken = os.path.join(self.d, "broken")
+        os.makedirs(broken)
+        write_json(os.path.join(broken, "manifest.json"), {"run_id": "broken", "hardware": HW})
+        with self.assertRaises(SystemExit) as cm:
+            lane.main(["compare", run, "--against", broken])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_run_against_a_missing_reference_refuses_before_the_claim_check(self):
+        calls = []
+        saved = lane.claim_live
+        # The double refuses, so a reference check moved after the claim still stops before ssh.
+        lane.claim_live = lambda wi: calls.append(wi) and False
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                lane.main(["run", "--wi", "3001", "--against", os.path.join(self.d, "nope")])
+        finally:
+            lane.claim_live = saved
+        self.assertEqual((cm.exception.code, calls), (2, []))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "tmp")))
 
 
 if __name__ == "__main__":
