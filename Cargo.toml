@@ -3,20 +3,20 @@ resolver = "2"
 members = ["crates/sim", "crates/app", "crates/companion", "crates/server", "crates/netclient"]
 
 [workspace.package]
-version = "0.1.246"
+version = "0.1.247"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Dave <projectbrownpants@scienceranch.com>"]
 
 [workspace.dependencies]
 # `jpeg`: glTF assets may embed JPEG textures (models/terrain.glb does).
-bevy = { version = "0.19.1", features = ["basis-universal", "jpeg"] }
-bevy_app = "0.19.1"
-bevy_ecs = "0.19.1"
-bevy_time = "0.19.1"
-bevy_diagnostic = "0.19.1"
-bevy_log = "0.19.1"
-glam = { version = "0.32", features = ["serde"] }
+bevy = { version = "0.20.1", features = ["basis-universal", "jpeg"] }
+bevy_app = "0.20.1"
+bevy_ecs = "0.20.1"
+bevy_time = "0.20.1"
+bevy_diagnostic = "0.20.1"
+bevy_log = "0.20.1"
+glam = { version = "0.33", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: exact f64 parsing, so a serialized body reloads
 # bit-identically (WI 889 — snapshot integrity digests must hold for arbitrary

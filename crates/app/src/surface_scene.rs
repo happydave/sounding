@@ -171,13 +171,13 @@ struct GeomorphExt {
 
 impl MaterialExtension for GeomorphExt {
     fn vertex_shader() -> ShaderRef {
-        "shaders/surface_geomorph.wgsl".into()
+        "shaders/surface_geomorph.wesl".into()
     }
 
     fn fragment_shader() -> ShaderRef {
         // WI 872: the splat blend lives fragment-side in the same file; the
         // untouched path reproduces the standard PBR pipeline exactly.
-        "shaders/surface_geomorph.wgsl".into()
+        "shaders/surface_geomorph.wesl".into()
     }
 
     fn specialize(

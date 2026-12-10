@@ -23,20 +23,20 @@
 // sim and must match: the terrain-UV period (`TERRAIN_UV_PERIOD` = 2048 tiles)
 // and the slot count (8 = two vec4 attributes).
 
-#import bevy_pbr::{
+import bevy_pbr::render::{
     mesh_functions,
     view_transformations::position_world_to_clip,
     mesh_view_bindings::view,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
     forward_io::{VertexOutput, FragmentOutput},
-}
+};
 
 // Extension uniforms. `morph_range` = (start, end, _, _) morph-ramp distances in
 // metres; `weld` = (coarser-edge bitmask, finer-edge bitmask, grid res, band rows),
-// edge bit order v0, u1, v1, u0. The material bind group index is substituted by
-// Bevy (`MATERIAL_BIND_GROUP`), not hardcoded — a literal @group(2) is the mesh
-// group in this Bevy version.
+// edge bit order v0, u1, v1, u0. The material bind group index comes from Bevy
+// (`constants::MATERIAL_BIND_GROUP`), not hardcoded: a literal group number names
+// another of Bevy's bind groups.
 struct GeomorphExt {
     morph_range: vec4<f32>,
 }
@@ -53,11 +53,11 @@ struct SplatUniform {
     anchors: array<vec4<f32>, 8>,
     params: vec4<f32>,
 }
-@group(#{MATERIAL_BIND_GROUP}) @binding(100)
+@group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> geomorph: GeomorphExt;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101)
+@group(constants::MATERIAL_BIND_GROUP) @binding(101)
 var<uniform> geomorph_weld: GeomorphWeld;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102)
+@group(constants::MATERIAL_BIND_GROUP) @binding(102)
 var<uniform> splat: SplatUniform;
 // WI 873 (gate iteration): the chunk's young-crater ray systems for the
 // per-pixel ray pass. origin = (chunk anchor, body frame, metres | count);
@@ -71,16 +71,16 @@ struct EjectaUniform {
     sys_b: array<vec4<f32>, 8>,
     sys_t: array<vec4<f32>, 8>,
 }
-@group(#{MATERIAL_BIND_GROUP}) @binding(107)
+@group(constants::MATERIAL_BIND_GROUP) @binding(107)
 var<uniform> ejecta: EjectaUniform;
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(103)
+@group(constants::MATERIAL_BIND_GROUP) @binding(103)
 var terrain_albedo: texture_2d_array<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104)
+@group(constants::MATERIAL_BIND_GROUP) @binding(104)
 var terrain_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(105)
+@group(constants::MATERIAL_BIND_GROUP) @binding(105)
 var terrain_normal: texture_2d_array<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(106)
+@group(constants::MATERIAL_BIND_GROUP) @binding(106)
 var terrain_surface: texture_2d_array<f32>;
 
 // Must equal sounding_sim::surface_mesh::TERRAIN_UV_PERIOD (tiles): chunk UV
@@ -98,12 +98,11 @@ struct Vertex {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
-#ifdef VERTEX_COLORS
     // Per-vertex biome tint (WI 869) — computed headless in sounding_sim and
     // passed through untouched (no color math on the shader side: the WI 795
     // one-side-only lockstep rule). The standard PBR fragment multiplies it.
+    @if(VERTEX_COLORS)
     @location(5) color: vec4<f32>,
-#endif
     @location(8) morph_target: vec3<f32>,
     // WI 872: terrain UV (tile units, chunk-anchored, f32-safe) + slot weights.
     @location(9) terrain_uv: vec2<f32>,
@@ -119,15 +118,12 @@ struct SplatVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) world_position: vec4<f32>,
     @location(1) world_normal: vec3<f32>,
-#ifdef VERTEX_UVS_A
+    @if(VERTEX_UVS_A)
     @location(2) uv: vec2<f32>,
-#endif
-#ifdef VERTEX_COLORS
+    @if(VERTEX_COLORS)
     @location(5) color: vec4<f32>,
-#endif
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     @location(6) @interpolate(flat) instance_index: u32,
-#endif
     @location(9) terrain_uv: vec2<f32>,
     @location(10) splat_a: vec4<f32>,
     @location(11) splat_b: vec4<f32>,
@@ -196,24 +192,20 @@ fn vertex(vertex: Vertex) -> SplatVertexOutput {
     );
     out.position = position_world_to_clip(out.world_position.xyz);
 
-#ifdef VERTEX_NORMALS
+    @if(VERTEX_NORMALS)
     out.world_normal = mesh_functions::mesh_normal_local_to_world(
         vertex.normal,
         vertex.instance_index,
     );
-#endif
 
-#ifdef VERTEX_UVS_A
+    @if(VERTEX_UVS_A)
     out.uv = vertex.uv;
-#endif
 
-#ifdef VERTEX_COLORS
+    @if(VERTEX_COLORS)
     out.color = vertex.color;
-#endif
 
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     out.instance_index = vertex.instance_index;
-#endif
 
     out.terrain_uv = vertex.terrain_uv;
     out.splat_a = vertex.splat_a;
@@ -382,15 +374,12 @@ fn fragment(
     std_in.position = in.position;
     std_in.world_position = in.world_position;
     std_in.world_normal = in.world_normal;
-#ifdef VERTEX_UVS_A
+    @if(VERTEX_UVS_A)
     std_in.uv = in.uv;
-#endif
-#ifdef VERTEX_COLORS
+    @if(VERTEX_COLORS)
     std_in.color = in.color;
-#endif
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     std_in.instance_index = in.instance_index;
-#endif
     var pbr_input = pbr_input_from_standard_material(std_in, is_front);
 
     // WI 872 splat, before lighting. Gradients are taken up front (uniform
@@ -523,7 +512,11 @@ fn fragment(
     }
 
     var out: FragmentOutput;
-    pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
+    pbr_input.material.base_color = alpha_discard(
+        pbr_input.material.flags,
+        pbr_input.material.alpha_cutoff,
+        pbr_input.material.base_color,
+    );
     out.color = apply_pbr_lighting(pbr_input);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;

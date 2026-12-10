@@ -8,7 +8,7 @@
 //! verifier for the catalog. App-side only; touches no `sounding_sim` state.
 
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
-use bevy::picking::events::{Click, Pointer};
+use bevy::picking::events::PointerClick;
 use bevy::picking::mesh_picking::MeshPickingPlugin;
 use bevy::prelude::*;
 
@@ -129,7 +129,7 @@ fn setup(
                 Quat::IDENTITY,
             );
             commands.entity(root).insert(GallerySpin).observe(
-                move |_click: On<Pointer<Click>>, mut sel: ResMut<Selected>| {
+                move |_click: On<PointerClick>, mut sel: ResMut<Selected>| {
                     sel.0 = Some(idx);
                 },
             );

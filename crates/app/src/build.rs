@@ -70,6 +70,10 @@ pub(crate) fn palette_column_split(group_sizes: &[usize]) -> usize {
 /// Wheels, Parts — one [`PaletteButton`] per buildable item, in two columns so it fits a 720 px window (WI 2994).
 /// The root carries an `Interaction` so hovering its background (between buttons) still registers as "over the
 /// palette". Call from a scene's `enter_build`.
+#[expect(
+    deprecated,
+    reason = "the palette stays on Interaction: its replacement (ui_widgets::Button, Hovered, Pressed) is driven by picking, which reads window events that the dev input injection does not write"
+)]
 pub(crate) fn spawn_palette(commands: &mut Commands) {
     let sizes: Vec<usize> = PALETTE_GROUPS.iter().map(|(_, e)| e.len()).collect();
     let (left, right) = PALETTE_GROUPS.split_at(palette_column_split(&sizes));
@@ -108,6 +112,7 @@ pub(crate) fn spawn_palette(commands: &mut Commands) {
 }
 
 /// One palette group: its header, then a button per entry.
+#[expect(deprecated, reason = "see spawn_palette")]
 fn spawn_palette_group(column: &mut ChildSpawnerCommands, group: &str, entries: &[PaletteEntry]) {
     let idle = Color::srgb(0.16, 0.16, 0.18);
     column.spawn((
@@ -125,7 +130,9 @@ fn spawn_palette_group(column: &mut ChildSpawnerCommands, group: &str, entries: 
     for &entry in entries {
         column
             .spawn((
-                Button,
+                // What `bevy::ui::widget::Button` required; the marker itself cannot be constructed outside `bevy_ui`.
+                bevy::ui::FocusPolicy::Block,
+                Interaction::default(),
                 Node {
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
@@ -165,6 +172,7 @@ fn spawn_palette_group(column: &mut ChildSpawnerCommands, group: &str, entries: 
 
 /// Sets [`PointerOnPalette`] when the cursor is over the palette root or any entry (WI 613), so
 /// `editor::mouse_build` skips a click that lands on the UI.
+#[expect(deprecated, reason = "see spawn_palette")]
 pub(crate) fn track_pointer_over_palette(
     mut flag: ResMut<PointerOnPalette>,
     roots: Query<&Interaction, With<PaletteRoot>>,
@@ -176,6 +184,7 @@ pub(crate) fn track_pointer_over_palette(
 }
 
 /// Applies a palette entry to the editor selection when its button is pressed (WI 613).
+#[expect(deprecated, reason = "see spawn_palette")]
 pub(crate) fn palette_click(
     buttons: Query<(&PaletteButton, &Interaction), Changed<Interaction>>,
     mut editor: ResMut<EditorState>,
@@ -194,6 +203,7 @@ pub(crate) fn palette_click(
 
 /// Highlights the active palette entry and reflects hover (WI 613): selected reads from the editor
 /// state, so keyboard shortcuts and palette clicks stay in sync through the one source of truth.
+#[expect(deprecated, reason = "see spawn_palette")]
 pub(crate) fn update_palette_highlight(
     editor: Res<EditorState>,
     mut buttons: Query<(&PaletteButton, &Interaction, &mut BackgroundColor)>,

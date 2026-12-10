@@ -4,7 +4,7 @@
 //! it washed out by daylight?" — computed from **the same `ScatteringMedium`
 //! terms and `Atmosphere` geometry the GPU scattering pass consumes** (plan
 //! I3: one source of optical truth), in the shader's own frame (Bevy
-//! `functions.wgsl::get_view_position`: the camera in the atmosphere entity's
+//! `functions.wesl::get_view_position`: the camera in the atmosphere entity's
 //! frame, so `r` is its distance from the planet centre; up = +Y).
 //!
 //! Why a mirror at all: the baked faint-field cubemap sits *behind*
@@ -183,7 +183,7 @@ fn sample_falloff(f: &Falloff, p: f32) -> f32 {
         }
         Falloff::Tent { center, width } => (1.0 - (p - center).abs() / (0.5 * width)).max(0.0),
         // Curves carry their own sample; out-of-range → no density.
-        Falloff::Curve(curve) => bevy::math::Curve::sample(&**curve, p).unwrap_or(0.0),
+        Falloff::Curve(curve) => bevy::curve::Curve::sample(&**curve, p).unwrap_or(0.0),
     }
 }
 
