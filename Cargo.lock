@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "companion"
-version = "0.1.240"
+version = "0.1.241"
 dependencies = [
  "glam 0.32.1",
  "serde_json",
@@ -3345,6 +3345,8 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5122,7 +5124,7 @@ dependencies = [
 
 [[package]]
 name = "sounding"
-version = "0.1.240"
+version = "0.1.241"
 dependencies = [
  "bevy",
  "serde",
@@ -5134,7 +5136,7 @@ dependencies = [
 
 [[package]]
 name = "sounding_netclient"
-version = "0.1.240"
+version = "0.1.241"
 dependencies = [
  "glam 0.32.1",
  "serde",
@@ -5147,7 +5149,7 @@ dependencies = [
 
 [[package]]
 name = "sounding_server"
-version = "0.1.240"
+version = "0.1.241"
 dependencies = [
  "glam 0.32.1",
  "serde",
@@ -5161,7 +5163,7 @@ dependencies = [
 
 [[package]]
 name = "sounding_sim"
-version = "0.1.240"
+version = "0.1.241"
 dependencies = [
  "bevy_app",
  "bevy_diagnostic",
@@ -6733,3 +6735,18 @@ name = "zmij"
 version = "1.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
+
+[[package]]
+name = "zune-core"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+dependencies = [
+ "zune-core",
+]

@@ -3,13 +3,14 @@ resolver = "2"
 members = ["crates/sim", "crates/app", "crates/companion", "crates/server", "crates/netclient"]
 
 [workspace.package]
-version = "0.1.240"
+version = "0.1.241"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Dave <projectbrownpants@scienceranch.com>"]
 
 [workspace.dependencies]
-bevy = { version = "0.19.1", features = ["basis-universal"] }
+# `jpeg`: glTF assets may embed JPEG textures (models/terrain.glb does).
+bevy = { version = "0.19.1", features = ["basis-universal", "jpeg"] }
 bevy_app = "0.19.1"
 bevy_ecs = "0.19.1"
 bevy_time = "0.19.1"

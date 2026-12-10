@@ -121,11 +121,7 @@
       "args": [
         "terrainmesh"
       ],
-      "golden": true,
-      "disabled": {
-        "wi": "2993",
-        "reason": "models/terrain.glb fails to load (JPEG textures, no jpeg feature): an ERROR line and a load error every launch"
-      }
+      "golden": true
     },
     {
       "id": "gallery@start",
