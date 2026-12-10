@@ -24,9 +24,7 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::{
-    atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
-};
+use bevy::light::{atmosphere::ScatteringMedium, light_consts::lux, AtmosphereEnvironmentMapLight};
 use bevy::math::DVec3;
 use bevy::mesh::{
     Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexFormat,
@@ -575,14 +573,12 @@ fn setup(
     ));
     // Per-body atmosphere (R5, data-driven): airless bodies get no atmosphere.
     if let Some(a) = AtmosphereParams::from_asset(&asset) {
-        // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius`
-        // below the render origin, under the camera the floating origin pins there.
-        cam.commands().spawn(Atmosphere {
-            inner_radius: a.bottom_radius,
-            outer_radius: a.top_radius,
-            ground_albedo: Vec3::from_array(a.ground_albedo),
-            medium: scattering.add(ScatteringMedium::default()),
-        });
+        crate::body_atmosphere::spawn_body_atmosphere(
+            &mut cam.commands(),
+            &a,
+            center_world,
+            &mut scattering,
+        );
         cam.insert((
             // Raymarch the sky instead of the default lookup-texture path: the
             // sky-view LUT is singular at the zenith, so looking straight up

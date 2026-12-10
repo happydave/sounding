@@ -148,8 +148,9 @@ actual path from the `GET /screenshot` response either way). Defaults unchanged.
   join/hand-off ops (WIs 1203/1220), and `{"engage":{}}` / `{"disengage":{}}`
   (WI 1331 — the explicit engagement flag; lenient no-op without a net link).
 - `GET /sky` — the star-sky snapshot (WI 1200): bake state, sun
-  elevation/azimuth/preset, and the nearest-to-centre sprite's optics
-  (per-channel transmittance, veil, twinkle amplitude, net factor).
+  elevation/azimuth/preset, the camera's altitude in the rendered atmosphere
+  (`optics.altitude_m`, `null` when airless; WI 2987), and the nearest-to-centre
+  sprite's optics (per-channel transmittance, veil, twinkle amplitude, net factor).
 
 ```bash
 curl -s localhost:8787/telemetry
@@ -208,8 +209,9 @@ python3 dev/lane/lane.py compare <run-id> --against <earlier-run-id> # the same,
   `rebaseline` (the golden was taken on another host, GPU or driver); `unstable` (the two launches
   differ); `allowance` (a pose known not to be bit-stable, smoke-checked only, naming the work item
   that removes it); `smoke-fail` (the app exited non-zero, logged `Path not found`, a panic or an
-  `ERROR`, was not ready at its shot, its bus port was not its own, reported the wrong atmosphere, or
-  rendered one flat colour). A disabled pose is skipped and listed, under its work item.
+  `ERROR`, was not ready at its shot, its bus port was not its own, reported the wrong atmosphere or an
+  atmosphere altitude outside the pose's `expect.atmosphere_altitude_m` range, or rendered one flat
+  colour). A disabled pose is skipped and listed, under its work item.
 - **Outputs** go to `tmp/lane/<run-id>/`: the run's manifest (host, GPU, driver, VBIOS, kernel,
   commit, tree hash, Bevy version), every frame and sidecar, the app logs, and `sheet.jpg`, one
   labelled row per frame that did not pass: golden, new, and their difference ×8.

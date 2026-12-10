@@ -179,6 +179,9 @@ pub struct SkyOptics {
     /// The renderer draws an atmosphere for the sky camera (false ⇒ airless:
     /// factors 1).
     pub atmosphere: bool,
+    /// The camera's altitude above that atmosphere's `inner_radius`, metres,
+    /// as the renderer measures it; `None` when airless.
+    pub altitude_m: Option<f64>,
     /// The sprite nearest the view centre, with its numbers.
     pub nearest: Option<NearestOptics>,
 }
@@ -586,6 +589,7 @@ fn apply_sprite_optics(
             );
         }
         optics.atmosphere = false;
+        optics.altitude_m = None;
         optics.nearest = best.map(|(_, n)| n);
         return;
     };
@@ -633,6 +637,7 @@ fn apply_sprite_optics(
         }
     }
     optics.atmosphere = true;
+    optics.altitude_m = Some(altitude);
     optics.nearest = best.map(|(_, n)| n);
 }
 

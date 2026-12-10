@@ -147,6 +147,13 @@ fn altitude_is_measured_from_the_atmosphere_centre() {
         "the fixture must tell the two altitudes apart: {at_5100:?} vs {at_100:?}"
     );
     assert_close(n.transmittance, at_5100, "altitude 5,100 m");
+    let reported = optics(&app)
+        .altitude_m
+        .expect("an atmosphere reports its altitude");
+    assert!(
+        (reported - 5_100.0).abs() <= 1e-6,
+        "the sky reports {reported} m, not 5,100 m"
+    );
 }
 
 /// Two atmospheres: the renderer draws the nearer one, so the optics use it.
@@ -179,9 +186,12 @@ fn camera_without_settings_is_airless() {
     let mut app = optics_app();
     spawn_camera(&mut app, 100.0, false);
     spawn_atmosphere(&mut app, INNER, OUTER, None);
+    // A stale altitude from an earlier frame must not survive into an airless one.
+    app.world_mut().resource_mut::<SkyOptics>().altitude_m = Some(1.0);
     app.update();
     let o = optics(&app);
     assert!(!o.atmosphere, "no AtmosphereSettings ⇒ airless");
+    assert_eq!(o.altitude_m, None, "an airless sky reports no altitude");
     assert_eq!(o.nearest.expect("one sprite").factor, [1.0; 3]);
 }
 

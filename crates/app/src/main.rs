@@ -39,6 +39,7 @@ use sounding_sim::orbit::Orbit;
 use sounding_sim::sim::{CentralBody, OrbitPlugin};
 
 mod bodies_scene;
+mod body_atmosphere;
 mod break_scene;
 mod build;
 mod bus;

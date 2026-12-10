@@ -6,10 +6,13 @@
 //! and each entity's f32 [`Transform`] is derived relative to it, so the focus
 //! keeps full precision regardless of absolute world position.
 //!
-//! Bevy's atmosphere treats +Y as up with sea level at world Y = 0 and derives
-//! viewing altitude from the camera's Y. So the anchor rebases the **horizontal
-//! plane (X, Z) only** and leaves Y as the true altitude — the camera is pinned
-//! to the render origin in X/Z while the world moves around it.
+//! The anchor rebases the **horizontal plane (X, Z) only** and leaves Y as it is:
+//! the camera is pinned to the render origin in X/Z while the world moves around
+//! it. An `Atmosphere` left at Bevy's default placement (`inner_radius` below the
+//! render origin) therefore stays under the camera and takes the camera's Y as
+//! its altitude, which holds over flat ground or near a body's +Y pole. The
+//! generated-body scenes give theirs a [`WorldPlacement`] at the body centre
+//! instead (`crate::body_atmosphere`), so it is rebased like the terrain.
 //!
 //! Used by the Toy 4 planet scene (`planet.rs`), one of the selectable scenes.
 
@@ -55,9 +58,8 @@ impl Plugin for FloatingOriginPlugin {
     }
 }
 
-/// Tracks the anchor to the camera's horizontal position (X, Z); Y stays at sea
-/// level (0) so the atmosphere's altitude (the camera's render-space Y) stays
-/// correct.
+/// Tracks the anchor to the camera's horizontal position (X, Z); Y stays 0, so a
+/// default-placed atmosphere reads the camera's render-space Y as its altitude.
 fn track_anchor(
     mut origin: ResMut<FloatingOrigin>,
     camera: Query<&WorldPlacement, With<AnchorCamera>>,

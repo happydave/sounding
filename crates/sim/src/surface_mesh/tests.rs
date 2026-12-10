@@ -1020,6 +1020,13 @@ fn atmosphere_params_airless_is_none_atmo_maps_radius() {
     let p = AtmosphereParams::from_asset(&earth).expect("earthlike has atmosphere");
     assert_eq!(p.bottom_radius, earth.radius as f32);
     assert!(p.top_radius > p.bottom_radius);
+    let h = earth.fluid_medium.atmosphere_scale_height;
+    assert_eq!(p.scale_height, h as f32);
+    assert!(
+        ((p.top_radius - p.bottom_radius) as f64 - ATMO_TOP_SCALE_HEIGHTS * h).abs() <= 1.0,
+        "the shell is {} m, not 12 scale heights of {h} m",
+        p.top_radius - p.bottom_radius
+    );
     // An airless body → None.
     let mut airless = BodyAsset::earthlike();
     airless.fluid_medium.atmosphere_surface_density = 0.0;

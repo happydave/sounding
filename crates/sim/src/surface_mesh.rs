@@ -1004,6 +1004,9 @@ pub struct AtmosphereParams {
     pub top_radius: f32,
     /// Approximate ground albedo/colour, linear RGB — `ground_albedo`.
     pub ground_albedo: [f32; 3],
+    /// The body's atmospheric scale height, metres; the shell is
+    /// `ATMO_TOP_SCALE_HEIGHTS` of them thick.
+    pub scale_height: f32,
 }
 
 /// The number of scale heights at which the atmosphere is treated as ended.
@@ -1028,6 +1031,7 @@ impl AtmosphereParams {
             bottom_radius: bottom as f32,
             top_radius: (bottom + thickness) as f32,
             ground_albedo,
+            scale_height: m.atmosphere_scale_height as f32,
         })
     }
 }

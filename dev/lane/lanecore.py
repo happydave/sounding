@@ -223,6 +223,11 @@ def judge(pose, exit_code, bus_owner, launched_pid, log, sidecar, flat, require_
         got = (sidecar.get("sky") or {}).get("optics", {}).get("atmosphere")
         if got != want:
             out.append(f"atmosphere {got} (expected {want})")
+    span = pose.get("expect", {}).get("atmosphere_altitude_m")
+    if span is not None:
+        got = (sidecar.get("sky") or {}).get("optics", {}).get("altitude_m")
+        if not isinstance(got, (int, float)) or not span[0] <= got <= span[1]:
+            out.append(f"atmosphere altitude {got} m (expected {span[0]} to {span[1]})")
     if pose.get("expect", {}).get("content", True) and flat:
         out.append("flat frame")
     return out

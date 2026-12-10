@@ -138,11 +138,11 @@ class Approval(unittest.TestCase):
 
 
 LOG_OK = 'INFO AdapterInfo { name: "NVIDIA GeForce RTX 5090", vendor: 1, driver_info: "615.71.09", backend: Vulkan }\n'
-SIDE_OK = {"ready": True, "errors": [], "sky": {"optics": {"atmosphere": True}}}
+SIDE_OK = {"ready": True, "errors": [], "sky": {"optics": {"atmosphere": True, "altitude_m": 2000.0}}}
 
 
 class Judge(unittest.TestCase):
-    pose = dict(POSE, expect={"atmosphere": True})
+    pose = dict(POSE, expect={"atmosphere": True, "atmosphere_altitude_m": [1990, 2010]})
 
     def j(self, exit_code=0, owner=7, log=LOG_OK, side=SIDE_OK, flat=False, allow=()):
         return core.judge(self.pose, exit_code, owner, 7, core.scan_log(log, list(allow)), side, flat, True)
@@ -160,7 +160,10 @@ class Judge(unittest.TestCase):
             "adapter": dict(log='AdapterInfo { name: "llvmpipe", driver_info: "x" }\n'),
             "not ready": dict(side=dict(SIDE_OK, ready=False, not_ready=[{"source": "s", "last_pending_frame": 5}])),
             "load error": dict(side=dict(SIDE_OK, errors=["asset load failed"])),
-            "atmosphere": dict(side=dict(SIDE_OK, sky={"optics": {"atmosphere": False}})),
+            "atmosphere False": dict(side=dict(SIDE_OK, sky={"optics": {"atmosphere": False, "altitude_m": 2000.0}})),
+            "altitude -7971160.5 m": dict(side=dict(SIDE_OK, sky={"optics": {"atmosphere": True,
+                                                                          "altitude_m": -7971160.5}})),
+            "altitude None m": dict(side=dict(SIDE_OK, sky={"optics": {"atmosphere": True}})),
             "flat": dict(flat=True),
             "no sidecar": dict(side=None),
         }
@@ -168,6 +171,11 @@ class Judge(unittest.TestCase):
             got = self.j(**kw)
             self.assertEqual(len(got), 1, (word, got))
             self.assertIn(word, got[0])
+
+    def test_a_pose_without_an_altitude_range_ignores_the_altitude(self):
+        side = dict(SIDE_OK, sky={"optics": {"atmosphere": True, "altitude_m": -1.0}})
+        self.assertEqual(core.judge(dict(POSE, expect={"atmosphere": True}), 0, 7, 7,
+                                    core.scan_log(LOG_OK, []), side, False, True), [])
 
     def test_an_allowlisted_error_line_passes(self):
         self.assertEqual(self.j(log=LOG_OK + "x ERROR gilrs: no device\n",

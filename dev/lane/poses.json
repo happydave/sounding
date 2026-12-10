@@ -256,7 +256,11 @@
         "ocean"
       ],
       "expect": {
-        "atmosphere": true
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          4920000,
+          4930000
+        ]
       },
       "golden": true
     },
@@ -296,7 +300,11 @@
         }
       ],
       "expect": {
-        "atmosphere": true
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          1990,
+          2010
+        ]
       },
       "golden": true
     },
@@ -316,7 +324,11 @@
         }
       ],
       "expect": {
-        "atmosphere": true
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          399000,
+          401000
+        ]
       },
       "golden": true
     },
@@ -341,7 +353,75 @@
         }
       ],
       "expect": {
-        "atmosphere": true
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          1990,
+          2010
+        ]
+      },
+      "golden": true
+    },
+    {
+      "id": "surface-7-ocean@equator_horizon_2km",
+      "args": [
+        "surface",
+        "7",
+        "ocean"
+      ],
+      "actions": [
+        {
+          "frame": 1,
+          "debug": {
+            "set_orbit": {
+              "altitude_m": 2000.0,
+              "lat_deg": 0.0,
+              "lon_deg": 0.0,
+              "look": "horizon"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          1990,
+          2010
+        ]
+      },
+      "golden": true
+    },
+    {
+      "id": "surface-7-ocean@limb_1000km",
+      "args": [
+        "surface",
+        "7",
+        "ocean"
+      ],
+      "actions": [
+        {
+          "frame": 1,
+          "debug": {
+            "set_orbit": {
+              "altitude_m": 1000000.0,
+              "lat_deg": 45.0,
+              "lon_deg": 0.0,
+              "look": {
+                "direction": [
+                  -0.906,
+                  0.4226,
+                  0.0
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "atmosphere": true,
+        "atmosphere_altitude_m": [
+          999000,
+          1001000
+        ]
       },
       "golden": true
     }
