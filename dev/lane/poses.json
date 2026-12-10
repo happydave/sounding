@@ -307,7 +307,10 @@
       "expect": {
         "atmosphere": true
       },
-      "golden": true
+      "allowance": {
+        "wi": "2992",
+        "reason": "frames differ between launches under the frozen clock (3 distinct frames in 8 launches, WI 2994's measurement)"
+      }
     },
     {
       "id": "surface-7-ocean@high_orbit",
