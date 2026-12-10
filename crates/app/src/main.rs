@@ -85,6 +85,7 @@ mod sun_rig;
 mod surface_scene;
 mod surface_stream;
 mod terrain_mesh_scene;
+mod ui_font;
 #[cfg(test)]
 mod ui_layout;
 mod voxel_skin;
@@ -252,6 +253,7 @@ fn main() {
             app.add_plugins(DefaultPlugins);
         }
     }
+    app.add_plugins(ui_font::UiFontPlugin);
     app.add_plugins(OrbitPlugin {
         central_body,
         initial_orbit,

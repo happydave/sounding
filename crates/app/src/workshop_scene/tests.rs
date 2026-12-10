@@ -183,7 +183,6 @@ mod build_ui_layout {
     }
 
     #[test]
-    #[ignore = "WI 2994: the palette lays out 931 px tall in a 720 px window"]
     fn the_palette_fits_the_window() {
         let (app, [palette, ..]) = build_ui();
         let r = rect(&app, palette);
@@ -192,6 +191,43 @@ mod build_ui_layout {
             "palette laid out: {r:?}"
         );
         assert!(fits(r, W, H), "palette {r:?} leaves the {W}x{H} window");
+    }
+
+    #[test]
+    fn the_palette_ends_above_the_help_line() {
+        let (app, [palette, help, ..]) = build_ui();
+        let (p, h) = (rect(&app, palette), rect(&app, help));
+        assert!(h.height() > 0.0, "help line laid out: {h:?}");
+        assert!(!overlap(p, h), "palette {p:?} under the help line {h:?}");
+    }
+
+    /// Each palette entry is one button, in `PALETTE_GROUPS` order down the left column, then the right.
+    #[test]
+    fn the_palette_holds_every_entry_once_in_order() {
+        let (app, [palette, ..]) = build_ui();
+        let world = app.world();
+        let mut found = Vec::new();
+        let mut stack = vec![palette];
+        while let Some(e) = stack.pop() {
+            if let Some(b) = world.get::<crate::build::PaletteButton>(e) {
+                found.push(b.0);
+            }
+            if let Some(children) = world.get::<Children>(e) {
+                stack.extend(children.iter().rev());
+            }
+        }
+        let expected: Vec<_> = crate::editor::PALETTE_GROUPS
+            .iter()
+            .flat_map(|(_, entries)| entries.iter().copied())
+            .collect();
+        let labels =
+            |v: &[crate::editor::PaletteEntry]| v.iter().map(|e| e.label()).collect::<Vec<_>>();
+        assert!(
+            found == expected,
+            "palette {:?}, groups {:?}",
+            labels(&found),
+            labels(&expected)
+        );
     }
 
     #[test]

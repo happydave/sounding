@@ -10,8 +10,8 @@ use bevy::ui::{ComputedNode, UiGlobalTransform, UiStack};
 use bevy::window::WindowResolution;
 use bevy::winit::WinitPlugin;
 
-/// An app with `DefaultPlugins` and no render backend, a `w`×`h` primary window at scale 1 and a
-/// `Camera2d`. Logging is left out: it installs a process-wide subscriber, and tests share a process.
+/// An app with `DefaultPlugins` and no render backend, a `w`×`h` primary window at scale 1, the app's UI font and
+/// a `Camera2d`. Logging is left out: it installs a process-wide subscriber, and tests share a process.
 pub fn headless_ui_app(w: u32, h: u32) -> App {
     let mut app = App::new();
     app.add_plugins(
@@ -33,6 +33,7 @@ pub fn headless_ui_app(w: u32, h: u32) -> App {
             .disable::<WinitPlugin>()
             .disable::<LogPlugin>(),
     );
+    app.add_plugins(crate::ui_font::UiFontPlugin);
     app.world_mut().spawn(Camera2d);
     app
 }

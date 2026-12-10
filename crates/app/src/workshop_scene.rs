@@ -1168,7 +1168,7 @@ fn enter_build(mut commands: Commands) {
     ));
     commands.spawn((
         Text::new(
-            "left-click place · right-click remove · middle-drag orbit · scroll zoom · pad: right-stick orbit / bumpers zoom · Tab material · X rotate shape · H solid/shell fill · T panel mode (thin plates on faces) · K save vehicle · O load vehicle · P pause · Enter → TEST (4 wheels ⇒ drive it)",
+            "left-click place · right-click remove · middle-drag orbit · scroll zoom · pad: right-stick orbit / bumpers zoom · Tab material · X rotate shape · H solid/shell fill · T panel mode (thin plates on faces) · K save vehicle · O load vehicle · P pause · Enter → TEST (4 wheels → drive it)",
         ),
         TextFont {
             font_size: FontSize::Px(14.0),
@@ -1210,7 +1210,7 @@ fn update_build_hud(
         let m = editor.motor.spec();
         // Controller indicator (WI 617): confirms a pad is detected; input is additive over kb/mouse.
         let pad = if pad_map.sample(&gamepads).connected {
-            "\ngamepad: connected 🎮"
+            "\ngamepad: connected"
         } else {
             ""
         };
@@ -2854,7 +2854,7 @@ fn update_test_hud(
     // A clear paused banner (WI 638); during replay (WI 648) show the scrub position instead.
     let paused = if cam.is_playback() {
         format!(
-            "\n⏪ REPLAY {}/{} (R live · [ ] scrub)",
+            "\n« REPLAY {}/{} (R live · [ ] scrub)",
             cam.cursor() + 1,
             cam.len()
         )
@@ -2867,11 +2867,7 @@ fn update_test_hud(
     let paused = format!(
         "{paused} · {:.0} fps{}",
         *fps,
-        if loading {
-            "\n⏳ Loading terrain…"
-        } else {
-            ""
-        }
+        if loading { "\nLoading terrain…" } else { "" }
     );
     if let Ok(mut text) = hud.single_mut() {
         if let Some(rs) = &world.rover {
@@ -2884,7 +2880,7 @@ fn update_test_hud(
                     .map(|r| format!("\n{}", r.hud_line()))
                     .unwrap_or_default();
                 text.0 = format!(
-                    "workshop · TEST ({scene_tag}){paused}\n💥 CHASSIS FRACTURED — {pieces} piece(s)\ndriving ended · Backspace → BUILD to rebuild{impact}"
+                    "workshop · TEST ({scene_tag}){paused}\nCHASSIS FRACTURED — {pieces} piece(s)\ndriving ended · Backspace → BUILD to rebuild{impact}"
                 );
                 return;
             }

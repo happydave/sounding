@@ -70,7 +70,7 @@ pub(crate) fn frame_step_dt(clock: &mut SimClock, time: &Time) -> Option<f64> {
 /// A HUD suffix marking the paused state (empty when running), so the freeze is unmistakable.
 pub(crate) fn paused_banner(clock: &SimClock) -> &'static str {
     if clock.paused {
-        "\n⏸ PAUSED (P · . step)"
+        "\nPAUSED (P · . step)"
     } else {
         ""
     }

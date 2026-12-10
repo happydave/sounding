@@ -50,21 +50,37 @@ pub(crate) struct PaletteRoot;
 #[derive(Component)]
 pub(crate) struct PaletteButton(pub(crate) PaletteEntry);
 
-/// Spawns the left-edge Build palette (WI 613): a docked column of grouped, clickable swatch+label
-/// entries — Blocks, Devices, Wheels, Parts — one [`PaletteButton`] per buildable item. The root
-/// carries an `Interaction` so hovering its background (between buttons) still registers as "over the
+/// Width of one palette column; a longer label wraps.
+const PALETTE_COLUMN_W: f32 = 152.0;
+
+/// Where the palette's groups split between its two columns: the number that go in the left one. A group is never
+/// split; each weighs its entries plus one for its header, and the split minimises the taller column, the left one
+/// taking the larger share on a tie.
+pub(crate) fn palette_column_split(group_sizes: &[usize]) -> usize {
+    let weight = |sizes: &[usize]| sizes.iter().map(|n| n + 1).sum::<usize>();
+    (1..=group_sizes.len())
+        .min_by_key(|&k| {
+            let (left, right) = group_sizes.split_at(k);
+            (weight(left).max(weight(right)), weight(right))
+        })
+        .unwrap_or(0)
+}
+
+/// Spawns the left-edge Build palette (WI 613): grouped, clickable swatch+label entries — Blocks, Shapes, Devices,
+/// Wheels, Parts — one [`PaletteButton`] per buildable item, in two columns so it fits a 720 px window (WI 2994).
+/// The root carries an `Interaction` so hovering its background (between buttons) still registers as "over the
 /// palette". Call from a scene's `enter_build`.
 pub(crate) fn spawn_palette(commands: &mut Commands) {
-    let idle = Color::srgb(0.16, 0.16, 0.18);
+    let sizes: Vec<usize> = PALETTE_GROUPS.iter().map(|(_, e)| e.len()).collect();
+    let (left, right) = PALETTE_GROUPS.split_at(palette_column_split(&sizes));
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
                 top: Val::Px(10.0),
                 left: Val::Px(12.0),
-                width: Val::Px(168.0),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(4.0),
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(8.0),
                 padding: UiRect::all(Val::Px(8.0)),
                 ..default()
             },
@@ -75,59 +91,76 @@ pub(crate) fn spawn_palette(commands: &mut Commands) {
             BuildEntity,
         ))
         .with_children(|root| {
-            for (group, entries) in PALETTE_GROUPS {
-                root.spawn((
-                    Text::new(*group),
-                    TextFont {
-                        font_size: FontSize::Px(12.0),
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.55, 0.6, 0.68)),
-                    Node {
-                        margin: UiRect::top(Val::Px(4.0)),
-                        ..default()
-                    },
-                ));
-                for &entry in *entries {
-                    root.spawn((
-                        Button,
-                        Node {
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: Val::Px(8.0),
-                            padding: UiRect::all(Val::Px(4.0)),
-                            ..default()
-                        },
-                        BackgroundColor(idle),
-                        PaletteButton(entry),
-                        // No BuildEntity here: buttons are children of the PaletteRoot, so the
-                        // recursive despawn in exit_build removes them with the root (avoids a
-                        // double-despawn warning on each Build→Test switch).
-                    ))
-                    .with_children(|btn| {
-                        // Identity swatch.
-                        btn.spawn((
-                            Node {
-                                width: Val::Px(16.0),
-                                height: Val::Px(16.0),
-                                ..default()
-                            },
-                            BackgroundColor(entry.swatch_color()),
-                            BorderColor::all(Color::srgb(0.0, 0.0, 0.0)),
-                        ));
-                        // Label (so identity never rests on colour alone).
-                        btn.spawn((
-                            Text::new(entry.label()),
-                            TextFont {
-                                font_size: FontSize::Px(13.0),
-                                ..default()
-                            },
-                            TextColor(Color::srgb(0.88, 0.9, 0.94)),
-                        ));
-                    });
-                }
+            for groups in [left, right] {
+                root.spawn(Node {
+                    width: Val::Px(PALETTE_COLUMN_W),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(4.0),
+                    ..default()
+                })
+                .with_children(|column| {
+                    for (group, entries) in groups {
+                        spawn_palette_group(column, group, entries);
+                    }
+                });
             }
         });
+}
+
+/// One palette group: its header, then a button per entry.
+fn spawn_palette_group(column: &mut ChildSpawnerCommands, group: &str, entries: &[PaletteEntry]) {
+    let idle = Color::srgb(0.16, 0.16, 0.18);
+    column.spawn((
+        Text::new(group),
+        TextFont {
+            font_size: FontSize::Px(12.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.55, 0.6, 0.68)),
+        Node {
+            margin: UiRect::top(Val::Px(4.0)),
+            ..default()
+        },
+    ));
+    for &entry in entries {
+        column
+            .spawn((
+                Button,
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.0),
+                    padding: UiRect::all(Val::Px(4.0)),
+                    ..default()
+                },
+                BackgroundColor(idle),
+                PaletteButton(entry),
+                // No BuildEntity here: buttons are descendants of the PaletteRoot, so the
+                // recursive despawn in exit_build removes them with the root (avoids a
+                // double-despawn warning on each Build→Test switch).
+            ))
+            .with_children(|btn| {
+                // Identity swatch.
+                btn.spawn((
+                    Node {
+                        width: Val::Px(16.0),
+                        height: Val::Px(16.0),
+                        ..default()
+                    },
+                    BackgroundColor(entry.swatch_color()),
+                    BorderColor::all(Color::srgb(0.0, 0.0, 0.0)),
+                ));
+                // Label (so identity never rests on colour alone).
+                btn.spawn((
+                    Text::new(entry.label()),
+                    TextFont {
+                        font_size: FontSize::Px(13.0),
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.88, 0.9, 0.94)),
+                ));
+            });
+    }
 }
 
 /// Sets [`PointerOnPalette`] when the cursor is over the palette root or any entry (WI 613), so
@@ -263,3 +296,6 @@ pub(crate) fn draw_build_overlays(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
