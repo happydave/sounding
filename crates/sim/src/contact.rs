@@ -28,6 +28,11 @@ pub struct ContactParams {
     pub normal_damping: f64,
     /// Coulomb friction coefficient (μ); the friction magnitude is capped at `μ·N`.
     pub friction: f64,
+    /// Per-point cap on friction's slope, N·s/m: its magnitude never exceeds `slip_damping·|v_t|`.
+    /// Below `FRICTION_V_EPS` the regularised friction is a damper of slope `μN/ε`, too steep for
+    /// an explicit substep: on a resting body it reverses every step and the body creeps (WI 3067).
+    /// Uncapped (infinite) by default.
+    pub slip_damping: f64,
 }
 
 impl Default for ContactParams {
@@ -36,6 +41,7 @@ impl Default for ContactParams {
             normal_stiffness: 2.0e6,
             normal_damping: 8.0e4,
             friction: 0.8,
+            slip_damping: f64::INFINITY,
         }
     }
 }
@@ -72,7 +78,11 @@ fn penalty_contact_force(
     // Regularized Coulomb friction opposing the tangential relative velocity, capped at μ·N by
     // construction (magnitude → μ·N as |v_t| grows, →0 at rest).
     let v_t = v_rel - vn * normal;
-    let f_t = -(params.friction * fn_mag) * v_t / (v_t.length() + FRICTION_V_EPS);
+    let mut f_t = -(params.friction * fn_mag) * v_t / (v_t.length() + FRICTION_V_EPS);
+    // `∞·0` is NaN and compares false, so a zero slip under the default cap keeps its zero force.
+    if f_t.length() > params.slip_damping * v_t.length() {
+        f_t = -params.slip_damping * v_t;
+    }
     Some(f_normal + f_t)
 }
 

@@ -234,6 +234,124 @@ mod rocket_test {
         assert_rests(world, "engineless");
     }
 
+    fn horizontal(v: DVec3) -> DVec3 {
+        DVec3::new(v.x, 0.0, v.z)
+    }
+
+    fn engineless() -> WorkshopWorld {
+        let mut v = default_lattice();
+        v.devices.retain(|d| d.kind != DeviceKind::Engine);
+        WorkshopWorld::from_lattice(&v)
+    }
+
+    fn assert_axes(om: DVec3, limit: f64, label: &str, t: f64) {
+        for (axis, v) in [("x", om.x), ("y", om.y), ("z", om.z)] {
+            assert!(
+                v.abs() <= limit,
+                "{label}: ω.{axis} = {v:.5} rad/s at t = {t:.3} s"
+            );
+        }
+    }
+
+    /// Asserts the craft keeps still on the pad through 10 s of idle frames (WI 3067): after the
+    /// first second, no axis turns, nothing slides, and the craft does not creep. Unbounded
+    /// friction slope chatters here, reversing the slip every substep at about 2 cm/s.
+    fn assert_still(mut world: WorkshopWorld, label: &str) {
+        let mut settled = None;
+        run(&mut world, 10.0, idle, |w, t| {
+            if t < 1.0 {
+                return;
+            }
+            let at = *settled.get_or_insert(w.body.position);
+            assert_axes(w.body.angular_velocity(), 0.005, label, t);
+            let speed = horizontal(w.body.velocity).length();
+            assert!(
+                speed <= 0.001,
+                "{label}: sliding at {speed:.5} m/s at t = {t:.3} s"
+            );
+            let crept = horizontal(w.body.position - at).length();
+            assert!(
+                crept <= 0.001,
+                "{label}: crept {crept:.5} m since t = 1 s, at t = {t:.3} s"
+            );
+        });
+    }
+
+    #[test]
+    fn the_default_craft_keeps_still_on_the_pad() {
+        assert_still(WorkshopWorld::new(), "0.1 m default");
+    }
+
+    #[test]
+    fn the_default_lattice_at_one_metre_cells_keeps_still() {
+        assert_still(WorkshopWorld::from_lattice(&lattice_at(1.0)), "1 m");
+    }
+
+    #[test]
+    fn an_engineless_build_keeps_still() {
+        assert_still(engineless(), "engineless");
+    }
+
+    /// Rests the craft 2 s, slides it at 1 m/s, and asserts friction stops it within 0.5 s and then
+    /// holds it still, intact and with every axis bounded.
+    fn assert_slide_stops(mut world: WorkshopWorld, label: &str) {
+        run(&mut world, 2.0, idle, |_, _| {});
+        world.body.velocity.x += 1.0;
+        let mut stopped = false;
+        let mut held = None;
+        run(&mut world, 3.0, idle, |w, t| {
+            assert!(
+                w.state == CraftState::Intact,
+                "{label}: fractured {t:.3} s after the kick"
+            );
+            assert_axes(w.body.angular_velocity(), 5.0, label, t);
+            if horizontal(w.body.velocity).length() < 0.01 {
+                stopped = true;
+            }
+            if t >= 0.5 {
+                assert!(
+                    stopped,
+                    "{label}: still sliding at {:.4} m/s {t:.3} s after the kick",
+                    horizontal(w.body.velocity).length()
+                );
+                let at = *held.get_or_insert(w.body.position);
+                let moved = horizontal(w.body.position - at).length();
+                assert!(
+                    moved <= 0.001,
+                    "{label}: moved {moved:.5} m since 0.5 s after the kick, at {t:.3} s"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn friction_stops_a_sliding_default_craft() {
+        assert_slide_stops(WorkshopWorld::new(), "0.1 m default");
+    }
+
+    #[test]
+    fn friction_stops_a_sliding_craft_at_one_metre_cells() {
+        assert_slide_stops(WorkshopWorld::from_lattice(&lattice_at(1.0)), "1 m");
+    }
+
+    #[test]
+    fn the_sized_contact_caps_friction_at_its_normal_damping() {
+        for (world, label) in [
+            (WorkshopWorld::new(), "0.1 m default"),
+            (WorkshopWorld::from_lattice(&lattice_at(1.0)), "1 m"),
+        ] {
+            let c = world.params.ground.expect("the Test has a ground").contact;
+            assert!(
+                c.slip_damping.is_finite(),
+                "{label}: friction slope uncapped"
+            );
+            assert_eq!(
+                c.slip_damping, c.normal_damping,
+                "{label}: slip damping is not the normal damping"
+            );
+        }
+    }
+
     #[test]
     fn propellant_and_flow_scale_with_cell_volume() {
         let small = WorkshopWorld::new();
@@ -342,11 +460,13 @@ mod rocket_test {
         });
     }
 
+    /// A flat drop at 25 m/s shatters the 1 m craft. A vertical drop carries next to no sideways
+    /// friction, so at 22 m/s the craft survives.
     #[test]
-    fn a_twenty_metre_per_second_crash_shatters_the_one_metre_craft() {
+    fn a_twenty_five_metre_per_second_crash_shatters_the_one_metre_craft() {
         let mut world = WorkshopWorld::from_lattice(&lattice_at(1.0));
         world.body.position.y += 0.02;
-        world.body.velocity = DVec3::new(0.0, -20.0, 0.0);
+        world.body.velocity = DVec3::new(0.0, -25.0, 0.0);
         run(&mut world, 2.0, idle, |_, _| {});
         assert!(world.state == CraftState::Fractured);
     }

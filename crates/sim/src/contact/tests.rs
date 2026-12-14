@@ -338,3 +338,64 @@ fn craft_dropped_under_gravity_settles_to_rest() {
     );
     assert!(body.position.is_finite());
 }
+
+/// One ground contact pressed 1 mm in, sliding along +x at `speed` (WI 3067).
+fn sliding_contact(speed: f64, params: &ContactParams) -> (DVec3, f64) {
+    let depth = 1.0e-3;
+    let f = penalty_contact_force(DVec3::Y, depth, DVec3::new(speed, 0.0, 0.0), params)
+        .expect("pressed in, so pushed out");
+    (f, params.normal_stiffness * depth)
+}
+
+#[test]
+fn default_friction_is_the_regularised_coulomb_force() {
+    let params = ContactParams::default();
+    for speed in [0.0, 1.0e-4, 1.0e-2, 1.0] {
+        let (f, n) = sliding_contact(speed, &params);
+        let v_t = DVec3::new(speed, 0.0, 0.0);
+        let expected = -(params.friction * n) * v_t / (v_t.length() + FRICTION_V_EPS);
+        assert_eq!(
+            f.x, expected.x,
+            "default friction changed at |v_t| = {speed}"
+        );
+        assert_eq!(f.y, n, "normal force at |v_t| = {speed}");
+        assert_eq!(f.z, 0.0);
+    }
+}
+
+#[test]
+fn slip_damping_caps_friction_at_low_slip_only() {
+    let base = ContactParams::default();
+    let n = base.normal_stiffness * 1.0e-3;
+    // At 1 mm/s the regularised slope is μN/(2ε); a cap a hundredth of that binds.
+    let slope = 0.01 * base.friction * n / (2.0 * FRICTION_V_EPS);
+    let params = ContactParams {
+        slip_damping: slope,
+        ..base
+    };
+
+    let (f, _) = sliding_contact(1.0e-3, &params);
+    assert!(
+        (f.x + slope * 1.0e-3).abs() <= 1e-12 * slope,
+        "below the knee friction is the damper −s·v_t: {} N, expected {} N",
+        f.x,
+        -slope * 1.0e-3
+    );
+
+    // Far above the knee the regularised Coulomb force is the smaller and stands, below μN.
+    let fast = 10.0;
+    let (f, _) = sliding_contact(fast, &params);
+    let coulomb = -(base.friction * n) * fast / (fast + FRICTION_V_EPS);
+    assert_eq!(f.x, coulomb, "Coulomb friction at high slip");
+    assert!(f.x.abs() < base.friction * n);
+
+    for speed in [1.0e-3, fast] {
+        let (f, n) = sliding_contact(speed, &params);
+        assert!(f.x < 0.0, "friction opposes the slip at {speed} m/s");
+        assert_eq!(f.y, n, "the cap leaves the normal force alone");
+        assert_eq!(f.z, 0.0);
+    }
+
+    let (f, _) = sliding_contact(0.0, &params);
+    assert_eq!(f.x, 0.0, "no slip, no friction");
+}

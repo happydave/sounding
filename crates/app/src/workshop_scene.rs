@@ -721,8 +721,9 @@ fn assemble_from_lattice(voxels: &VoxelCraft) -> Option<(FlightCraft, ActiveBody
 /// is [`CRAFT_CONTACT_OMEGA`]: per point `k = ω²·m_eff / n` and critical damping `c = 2ω·m_eff / n`,
 /// where `m_eff = 1 / (1/m + r²/I_min)` is the mass a point at the shape's farthest vertex sees and `n`
 /// the most shape vertices on any one extreme face. A point at lever `r` adds at most `k / m_eff` to
-/// the stiffest mode, so `n` points give at most `ω²`; fewer touching points are softer. Returns the
-/// parameters and `n`; `None` for a body without mass, inertia or shape.
+/// the stiffest mode, so `n` points give at most `ω²`; fewer touching points are softer. The same
+/// `c` caps friction's slope, so a resting body's slip stays inside the damping's bound. Returns
+/// the parameters and `n`; `None` for a body without mass, inertia or shape.
 fn size_contact(mass: f64, voxels: &VoxelCraft) -> Option<(ContactParams, usize)> {
     let mp = voxels.mass_properties()?;
     let i_min = mp.principal_moments.min_element();
@@ -770,6 +771,7 @@ fn size_contact(mass: f64, voxels: &VoxelCraft) -> Option<(ContactParams, usize)
         normal_stiffness: CRAFT_CONTACT_OMEGA * CRAFT_CONTACT_OMEGA * effective_mass / n,
         normal_damping: 2.0 * CRAFT_CONTACT_OMEGA * effective_mass / n,
         friction: ContactParams::default().friction,
+        slip_damping: 2.0 * CRAFT_CONTACT_OMEGA * effective_mass / n,
     };
     Some((params, points))
 }
