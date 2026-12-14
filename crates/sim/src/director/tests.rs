@@ -1013,3 +1013,38 @@ fn reconcile_missions_handles_drift() {
     assert!(text.contains("ghost"), "{text}");
     assert!(text.contains("`b` objective changed"), "{text}");
 }
+
+/// A scenario flight that comes back down rests still on its ground plane (WI 3070): the light
+/// 0.35 m starter craft, released 1 m above the plane, from 3 s to 13 s.
+#[test]
+fn a_landed_flight_keeps_still_on_the_ground() {
+    let mut f = instantiate(&spawn_payload()).expect("the starter assembles");
+    f.pad.released = true;
+    f.body.position.y += 1.0;
+    let mut start = None;
+    let (mut speed, mut spin) = (0.0_f64, DVec3::ZERO);
+    for k in 0..(13.0 / SUBSTEP_DT).round() as usize {
+        let ScenarioFlight {
+            body,
+            craft,
+            params,
+            pad,
+            ..
+        } = &mut f;
+        flight_step(body, craft, params, pad, SUBSTEP_DT);
+        if (k + 1) as f64 * SUBSTEP_DT >= 3.0 {
+            let b = &f.body;
+            start.get_or_insert(b.position);
+            speed = speed.max(DVec3::new(b.velocity.x, 0.0, b.velocity.z).length());
+            spin = spin.max(b.angular_velocity().abs());
+        }
+    }
+    let d = f.body.position - start.expect("stepped past 3 s");
+    let drift = DVec3::new(d.x, 0.0, d.z).length();
+    assert!(speed <= 1e-3, "horizontal speed {speed} m/s at rest");
+    assert!(
+        spin.max_element() <= 5e-3,
+        "angular velocity {spin} rad/s at rest"
+    );
+    assert!(drift <= 1e-3, "crept {drift} m in 10 s");
+}

@@ -22,7 +22,9 @@
 
 use crate::active::ActiveBody;
 use crate::collision::{craft_bounds, craft_collision_shape, Bounds, CollisionShape};
-use crate::contact::{body_contact_wrench, ground_contact_wrench, ContactParams};
+use crate::contact::{
+    body_contact_wrench, body_slip_damping, ground_contact_wrench, pair_slip_damping, ContactParams,
+};
 use crate::panel_mesh::{edge_cells, panel_edges};
 use crate::voxel::{Axis, VoxelCraft, PANEL_FILL};
 use glam::{DVec3, IVec3};
@@ -502,6 +504,8 @@ pub struct StaticCollider<'a> {
 /// analogue of the rocket Test's app-side `step_fragments`: the rover Test calls it with
 /// `gravity = (0, -g, 0)` and a flat-pad `HalfSpace` ground. Fragments with degenerate mass
 /// properties contribute no shape/contact but are still integrated (gravity only), never panicking.
+/// Each fragment's friction slope is capped at its own [`body_slip_damping`] and each pair's at
+/// their [`pair_slip_damping`], below any cap `params` already carries (WI 3070).
 pub fn step_debris(
     fragments: &mut [(VoxelCraft, ActiveBody)],
     ground: &CollisionShape,
@@ -525,11 +529,20 @@ pub fn step_debris(
         })
         .collect();
 
+    let caps: Vec<f64> = fragments
+        .iter()
+        .map(|(v, b)| body_slip_damping(b.mass, v, dt))
+        .collect();
+
     let mut acc = vec![(DVec3::ZERO, DVec3::ZERO); n];
     for (i, item) in acc.iter_mut().enumerate() {
         let (_, b) = &fragments[i];
+        let own = ContactParams {
+            slip_damping: params.slip_damping.min(caps[i]),
+            ..*params
+        };
         item.0 += gravity * b.mass;
-        let (gf, gt) = ground_contact_wrench(b, &shapes[i], bounds[i], coms[i], ground, params);
+        let (gf, gt) = ground_contact_wrench(b, &shapes[i], bounds[i], coms[i], ground, &own);
         item.0 += gf;
         item.1 += gt;
         // Static obstacle contact (WI 674): each fragment is pushed out of the pad obstacles so the
@@ -545,7 +558,7 @@ pub fn step_debris(
                 ob.shape,
                 ob.bounds,
                 DVec3::ZERO,
-                params,
+                &own,
             );
             item.0 += f;
             item.1 += t;
@@ -555,8 +568,12 @@ pub fn step_debris(
         for j in (i + 1)..n {
             let (_, bi) = &fragments[i];
             let (_, bj) = &fragments[j];
+            let pair = ContactParams {
+                slip_damping: params.slip_damping.min(pair_slip_damping(caps[i], caps[j])),
+                ..*params
+            };
             let ((fa, ta), (fb, tb)) = body_contact_wrench(
-                bi, &shapes[i], bounds[i], coms[i], bj, &shapes[j], bounds[j], coms[j], params,
+                bi, &shapes[i], bounds[i], coms[i], bj, &shapes[j], bounds[j], coms[j], &pair,
             );
             acc[i].0 += fa;
             acc[i].1 += ta;

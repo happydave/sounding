@@ -17,7 +17,7 @@ use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use sounding_sim::active::ActiveBody;
 use sounding_sim::attitude::{AttitudeControl, AttitudePilot, ReactionWheels, Sas};
-use sounding_sim::contact::ContactParams;
+use sounding_sim::contact::{body_slip_damping, ContactParams};
 use sounding_sim::control::ControlSystem;
 use sounding_sim::flight::{flight_step, FlightCraft, FlightParams, GroundContact};
 use sounding_sim::fluid::FluidMedium;
@@ -67,6 +67,7 @@ impl LandWorld {
         }
         let mp = voxels.mass_properties().expect("non-empty craft");
         let drag_area = max_cross_section(&voxels);
+        let slip_damping = body_slip_damping(mp.mass, &voxels, SUBSTEP_DT);
 
         let propulsion = Propulsion {
             graph: ResourceGraph::default(),
@@ -110,7 +111,10 @@ impl LandWorld {
                 ground: Some(GroundContact {
                     normal: DVec3::Y,
                     offset: surface,
-                    contact: ContactParams::default(),
+                    contact: ContactParams {
+                        slip_damping,
+                        ..ContactParams::default()
+                    },
                 }),
             },
             craft: FlightCraft {
@@ -342,6 +346,62 @@ fn update_hud(world: Res<LandWorld>, mut hud: Query<&mut Text, With<Hud>>) {
             "land: {state}\ndrop:     {drop} ({h:.0} m)\naltitude: {alt:6.2} m\nspeed:    {speed:6.2} m/s",
             h = world.drop_height,
             alt = world.altitude(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rest_probe::RestProbe;
+
+    /// Steps `secs` of substeps as `step_land` does, calling `each(world, t)` after each.
+    fn run(world: &mut LandWorld, secs: f64, mut each: impl FnMut(&mut LandWorld, f64)) {
+        for k in 0..(secs / SUBSTEP_DT).round() as usize {
+            let LandWorld {
+                body,
+                craft,
+                params,
+                pad,
+                ..
+            } = world;
+            flight_step(body, craft, params, pad, SUBSTEP_DT);
+            each(world, (k + 1) as f64 * SUBSTEP_DT);
+        }
+    }
+
+    /// The dropped cube, landed, keeps still on the ground (WI 3070): its capped friction does not
+    /// reverse the slip every substep.
+    #[test]
+    fn the_dropped_craft_keeps_still_on_the_ground() {
+        let mut world = LandWorld::new();
+        let mut probe = RestProbe::from(4.0);
+        run(&mut world, 14.0, |w, t| probe.sample(t, &w.body));
+        probe.assert_still("landed cube");
+    }
+
+    /// Capped friction still stops a slide: kicked to 1 m/s along x at rest, the cube is below
+    /// 1 cm/s within 0.5 s and then holds its place.
+    #[test]
+    fn friction_stops_a_sliding_craft() {
+        let mut world = LandWorld::new();
+        run(&mut world, 4.0, |_, _| {});
+        world.body.velocity.x += 1.0;
+        let mut stopped = None;
+        let mut hold = RestProbe::from(0.5);
+        run(&mut world, 3.0, |w, t| {
+            let v = w.body.velocity;
+            if stopped.is_none() && DVec3::new(v.x, 0.0, v.z).length() < 0.01 {
+                stopped = Some(t);
+            }
+            hold.sample(t, &w.body);
+        });
+        let stopped = stopped.expect("the slide never stopped");
+        assert!(stopped <= 0.5, "still sliding {stopped} s after the kick");
+        assert!(
+            hold.drift() <= 1e-3,
+            "moved {} m after stopping",
+            hold.drift()
         );
     }
 }

@@ -27,7 +27,9 @@ use sounding_sim::breakage::fracture_on_impact;
 use sounding_sim::collision::{
     craft_bounds, craft_collision_shape, ground_half_space, Bounds, CollisionShape,
 };
-use sounding_sim::contact::{body_contact_wrench, ground_contact_wrench, ContactParams};
+use sounding_sim::contact::{
+    body_contact_wrench, body_slip_damping, ground_contact_wrench, pair_slip_damping, ContactParams,
+};
 use sounding_sim::shape::form_outline;
 use sounding_sim::voxel::{Axis, Material, Thermal, Voxel, VoxelCraft};
 
@@ -55,14 +57,25 @@ const FRAGMENT_PALETTE: [Color; 5] = [
     Color::srgb(0.95, 0.45, 0.55),
 ];
 
-/// One collidable piece: its lattice, rigid state, and draw colour.
+/// One collidable piece: its lattice, rigid state, draw colour, and its friction slope cap.
 struct Piece {
     voxels: VoxelCraft,
     body: ActiveBody,
     color: Color,
+    /// `body_slip_damping` for this piece (WI 3070); a pair takes the series value of its two.
+    slip_damping: f64,
 }
 
 impl Piece {
+    fn new(voxels: VoxelCraft, body: ActiveBody, color: Color) -> Self {
+        let slip_damping = body_slip_damping(body.mass, &voxels, SUBSTEP_DT);
+        Self {
+            voxels,
+            body,
+            color,
+            slip_damping,
+        }
+    }
     fn shape(&self) -> CollisionShape {
         craft_collision_shape(&self.voxels)
     }
@@ -168,11 +181,7 @@ impl CrashWorld {
         Self {
             pieces: initial_pieces(fixtures)
                 .into_iter()
-                .map(|(voxels, body, color)| Piece {
-                    voxels,
-                    body,
-                    color,
-                })
+                .map(|(voxels, body, color)| Piece::new(voxels, body, color))
                 .collect(),
             ground: ground_half_space(0.0),
             params: ContactParams::default(),
@@ -198,19 +207,30 @@ impl CrashWorld {
         // the load actually transmitted through the structure).
         let mut contact = vec![(DVec3::ZERO, DVec3::ZERO); n];
         for i in 0..n {
+            let own = ContactParams {
+                slip_damping: self.pieces[i].slip_damping,
+                ..self.params
+            };
             let (gf, gt) = ground_contact_wrench(
                 &self.pieces[i].body,
                 &shapes[i],
                 bounds[i],
                 coms[i],
                 &self.ground,
-                &self.params,
+                &own,
             );
             contact[i].0 += gf;
             contact[i].1 += gt;
         }
         for i in 0..n {
             for j in (i + 1)..n {
+                let pair = ContactParams {
+                    slip_damping: pair_slip_damping(
+                        self.pieces[i].slip_damping,
+                        self.pieces[j].slip_damping,
+                    ),
+                    ..self.params
+                };
                 let ((fa, ta), (fb, tb)) = body_contact_wrench(
                     &self.pieces[i].body,
                     &shapes[i],
@@ -220,7 +240,7 @@ impl CrashWorld {
                     &shapes[j],
                     bounds[j],
                     coms[j],
-                    &self.params,
+                    &pair,
                 );
                 contact[i].0 += fa;
                 contact[i].1 += ta;
@@ -247,10 +267,8 @@ impl CrashWorld {
                 self.pieces = frags
                     .into_iter()
                     .enumerate()
-                    .map(|(i, (voxels, body))| Piece {
-                        voxels,
-                        body,
-                        color: FRAGMENT_PALETTE[i % FRAGMENT_PALETTE.len()],
+                    .map(|(i, (voxels, body))| {
+                        Piece::new(voxels, body, FRAGMENT_PALETTE[i % FRAGMENT_PALETTE.len()])
                     })
                     .chain(rest)
                     .collect();
@@ -468,6 +486,7 @@ fn update_hud(world: Res<CrashWorld>, mut hud: Query<&mut Text, With<Hud>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rest_probe::RestProbe;
     use sounding_sim::shape::{FillMode, Form, ShapedCell};
 
     /// A frangible bar with a shaped (wedge) nose cell — the minimal craft that
@@ -530,5 +549,80 @@ mod tests {
             w.pieces[0].shape(),
             CollisionShape::Compound { .. }
         ));
+    }
+
+    /// Holds thrust for `hold` seconds, then coasts to `secs`; `each(world, t)` after every substep.
+    fn ram(world: &mut CrashWorld, hold: f64, secs: f64, mut each: impl FnMut(&CrashWorld, f64)) {
+        for k in 0..(secs / SUBSTEP_DT).round() as usize {
+            world.thrust = (k as f64 * SUBSTEP_DT) < hold;
+            world.substep(SUBSTEP_DT);
+            each(world, (k + 1) as f64 * SUBSTEP_DT);
+        }
+    }
+
+    /// Probes every piece from `from` to the end of a `hold`-second ram run to `secs`; pieces are
+    /// counted at `from`, after any fracture.
+    fn rest_after(hold: f64, from: f64, secs: f64) -> (CrashWorld, Vec<RestProbe>) {
+        let mut world = CrashWorld::new(&CrashFixtures::default());
+        let mut probes: Vec<RestProbe> = Vec::new();
+        ram(&mut world, hold, secs, |w, t| {
+            if t + 1e-9 >= from && probes.is_empty() {
+                probes = w.pieces.iter().map(|_| RestProbe::from(t)).collect();
+            }
+            for (p, piece) in probes.iter_mut().zip(&w.pieces) {
+                p.sample(t, &piece.body);
+            }
+        });
+        (world, probes)
+    }
+
+    /// The bar and the block keep still at rest (WI 3070).
+    #[test]
+    fn the_pieces_keep_still_at_rest() {
+        let (_, probes) = rest_after(0.0, 1.0, 11.0);
+        for (i, p) in probes.iter().enumerate() {
+            p.assert_still(&format!("piece {i}"));
+        }
+    }
+
+    /// After a ram that leaves the bar intact, both keep still: the 212 t block's friction is capped
+    /// at its own value, not the bar's, so it does not skate.
+    #[test]
+    fn a_ram_that_leaves_the_bar_whole_leaves_both_still() {
+        let (world, probes) = rest_after(0.35, 10.0, 14.0);
+        assert!(world.intact, "a 0.35 s ram shattered the bar");
+        assert_eq!(probes.len(), 2);
+        for (i, p) in probes.iter().enumerate() {
+            p.assert_still(&format!("piece {i}"));
+        }
+    }
+
+    /// A ram at 12.1 m/s (thrust held 0.37 s) leaves the bar whole. Uncapped, the bar and block's
+    /// pair friction adds a sideways load of 0.8 times the normal one to a head-on impact, and the
+    /// fracture check reads the whole contact force, so this ram shattered it (WI 3070).
+    #[test]
+    fn a_ram_below_the_shatter_edge_leaves_the_bar_whole() {
+        let mut world = CrashWorld::new(&CrashFixtures::default());
+        ram(&mut world, 0.37, 3.0, |_, _| {});
+        assert!(world.intact, "a 0.37 s ram shattered the bar");
+    }
+
+    /// A hard ram (thrust held 0.7 s, about 22 m/s) still shatters the bar, and the pieces then
+    /// keep still; a gentle one (0.3 s, under 10 m/s) does not shatter it.
+    #[test]
+    fn a_hard_ram_shatters_the_bar_and_a_gentle_one_does_not() {
+        let (world, probes) = rest_after(0.7, 10.0, 14.0);
+        assert!(!world.intact, "a 0.7 s ram left the bar whole");
+        assert!(
+            probes.len() > 2,
+            "{} pieces after the shatter",
+            probes.len()
+        );
+        for (i, p) in probes.iter().enumerate() {
+            p.assert_still(&format!("piece {i} after the shatter"));
+        }
+        let mut gentle = CrashWorld::new(&CrashFixtures::default());
+        ram(&mut gentle, 0.3, 3.0, |_, _| {});
+        assert!(gentle.intact, "a 0.3 s ram shattered the bar");
     }
 }

@@ -60,6 +60,27 @@ fn empty_lattice_does_not_assemble() {
 /// world places it resting on the pad with its drivetrain groups intact.
 #[test]
 fn wheeled_lattice_drives_as_a_rover() {
+    let v = wheeled_lattice();
+    let asm = assemble_rover(&v, DVec3::ZERO, ROVER_GRAVITY).expect("wheels ⇒ rover");
+    assert_eq!(asm.rover.wheels.len(), 4);
+    assert_eq!(asm.steer.len(), 2);
+
+    let world = WorkshopWorld::rover(
+        asm,
+        v,
+        TestGround::Flat(Terrain {
+            amplitude: 0.0,
+            ..Default::default()
+        }),
+    );
+    let rs = world.rover.as_ref().expect("rover world");
+    // Rests on the pad: the CoM sits above the flat surface (height 0), finite.
+    assert!(rs.rover.body.position.y > 0.0 && rs.rover.body.position.y.is_finite());
+    assert_eq!(rs.drive.len(), 4);
+}
+
+/// The default lattice with a wheel station at each corner.
+fn wheeled_lattice() -> VoxelCraft {
     use sounding_sim::voxel::{Part, PartKind, RimSpec, SuspensionSpec, TireSpec};
     let mut v = default_lattice();
     for (id, (x, z, steer)) in [(0, 0, false), (1, 0, false), (0, 1, true), (1, 1, true)]
@@ -97,10 +118,16 @@ fn wheeled_lattice_drives_as_a_rover() {
             station: id,
         });
     }
-    let asm = assemble_rover(&v, DVec3::ZERO, ROVER_GRAVITY).expect("wheels ⇒ rover");
-    assert_eq!(asm.rover.wheels.len(), 4);
-    assert_eq!(asm.steer.len(), 2);
+    v
+}
 
+/// A fractured rover's debris keeps still on the pad (WI 3070): the wheeled lattice split by
+/// `fracture_on_impact` into two light 4-cell fragments, stepped as the rover Test steps its debris.
+#[test]
+fn a_fractured_rovers_debris_keeps_still_on_the_pad() {
+    use crate::rest_probe::RestProbe;
+    let v = wheeled_lattice();
+    let asm = assemble_rover(&v, DVec3::ZERO, ROVER_GRAVITY).expect("wheels ⇒ rover");
     let world = WorkshopWorld::rover(
         asm,
         v,
@@ -109,10 +136,51 @@ fn wheeled_lattice_drives_as_a_rover() {
             ..Default::default()
         }),
     );
-    let rs = world.rover.as_ref().expect("rover world");
-    // Rests on the pad: the CoM sits above the flat surface (height 0), finite.
-    assert!(rs.rover.body.position.y > 0.0 && rs.rover.body.position.y.is_finite());
-    assert_eq!(rs.drive.len(), 4);
+    let rs = world.rover.expect("rover world");
+    let body = rs.rover.body;
+    let mut frags = fracture_on_impact(&rs.lattice, &body, DVec3::new(2.0e4 * body.mass, 0.0, 0.0))
+        .expect("a 20,000 m/s² load splits the lattice");
+    assert_eq!(frags.len(), 2);
+    for (_, b) in &mut frags {
+        b.velocity *= FRACTURE_MOMENTUM_KEEP;
+    }
+    let ground = CollisionShape::HalfSpace {
+        normal: DVec3::Y,
+        offset: ContactSurface::height(&rs.ground, body.position.x, body.position.z),
+    };
+    let colliders: Vec<StaticCollider> = rs
+        .obstacles
+        .iter()
+        .map(|o| StaticCollider {
+            body: &o.body,
+            shape: &o.shape,
+            bounds: o.bounds,
+        })
+        .collect();
+    let mut probes: Vec<RestProbe> = frags.iter().map(|_| RestProbe::from(4.0)).collect();
+    for k in 0..(12.0 / ROVER_SUBSTEP_DT).round() as usize {
+        step_debris(
+            &mut frags,
+            &ground,
+            &colliders,
+            DVec3::new(0.0, -ROVER_GRAVITY, 0.0),
+            &ContactParams::default(),
+            ROVER_SUBSTEP_DT,
+        );
+        let t = (k + 1) as f64 * ROVER_SUBSTEP_DT;
+        for (p, (_, b)) in probes.iter_mut().zip(&frags) {
+            p.sample(t, b);
+        }
+    }
+    for (i, p) in probes.iter().enumerate() {
+        assert!(
+            p.speed <= 1e-3,
+            "fragment {i}: horizontal speed {} m/s",
+            p.speed
+        );
+        let spin = p.spin.max_element();
+        assert!(spin <= 0.05, "fragment {i}: angular velocity {spin} rad/s");
+    }
 }
 
 /// The default (wheel-less) lattice is a rocket: `assemble_rover` is None, so the Test path
@@ -348,6 +416,47 @@ mod rocket_test {
             assert_eq!(
                 c.slip_damping, c.normal_damping,
                 "{label}: slip damping is not the normal damping"
+            );
+        }
+    }
+
+    /// `size_contact`'s values to the bit, as the workshop computed them before its geometry moved
+    /// to `sounding_sim::contact` (WI 3070).
+    #[test]
+    fn the_sized_contact_is_unchanged_by_the_shared_geometry() {
+        for (world, n_want, k, c) in [
+            (
+                WorkshopWorld::new(),
+                16,
+                0x40ab_4c5f_5b4b_a7c2_u64,
+                0x4048_f55e_7f5b_1d0a_u64,
+            ),
+            (
+                WorkshopWorld::from_lattice(&lattice_at(1.0)),
+                16,
+                0x414a_a895_1f27_e1d0,
+                0x40e8_5f9e_485e_fa58,
+            ),
+        ] {
+            let (params, n) = size_contact(world.body.mass, &world.craft.voxels).expect("sizable");
+            assert_eq!(n, n_want);
+            assert_eq!(
+                params.normal_stiffness.to_bits(),
+                k,
+                "stiffness {}",
+                params.normal_stiffness
+            );
+            assert_eq!(
+                params.normal_damping.to_bits(),
+                c,
+                "damping {}",
+                params.normal_damping
+            );
+            assert_eq!(
+                params.slip_damping.to_bits(),
+                c,
+                "slip damping {}",
+                params.slip_damping
             );
         }
     }

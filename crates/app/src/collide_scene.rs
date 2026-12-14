@@ -28,7 +28,9 @@ use sounding_sim::active::ActiveBody;
 use sounding_sim::collision::{
     craft_bounds, craft_collision_shape, ground_half_space, Bounds, CollisionShape,
 };
-use sounding_sim::contact::{body_contact_wrench, ground_contact_wrench, ContactParams};
+use sounding_sim::contact::{
+    body_contact_wrench, body_slip_damping, ground_contact_wrench, pair_slip_damping, ContactParams,
+};
 use sounding_sim::sim::CentralBody;
 use sounding_sim::voxel::{Material, Voxel, VoxelCraft};
 
@@ -55,6 +57,8 @@ struct Collider {
     com: DVec3,
     /// The body's resting (or launch) state, restored on reset.
     home: ActiveBody,
+    /// `body_slip_damping` for this body (WI 3070); a pair takes the series value of its two.
+    slip_damping: f64,
 }
 
 impl Collider {
@@ -69,6 +73,7 @@ impl Collider {
             com: mp.center_of_mass,
             home: body,
             body,
+            slip_damping: body_slip_damping(mp.mass, voxels, SUBSTEP_DT),
         }
     }
 }
@@ -189,14 +194,12 @@ impl CollideWorld {
         // Gravity + craft↔ground for each body.
         for (i, c) in self.colliders.iter().enumerate() {
             acc[i].0 += gravity_force(&c.body);
-            let (gf, gt) = ground_contact_wrench(
-                &c.body,
-                &c.shape,
-                c.bounds,
-                c.com,
-                &self.ground,
-                &self.params,
-            );
+            let own = ContactParams {
+                slip_damping: c.slip_damping,
+                ..self.params
+            };
+            let (gf, gt) =
+                ground_contact_wrench(&c.body, &c.shape, c.bounds, c.com, &self.ground, &own);
             acc[i].0 += gf;
             acc[i].1 += gt;
         }
@@ -210,16 +213,12 @@ impl CollideWorld {
             for j in (i + 1)..n {
                 let a = &self.colliders[i];
                 let b = &self.colliders[j];
+                let pair = ContactParams {
+                    slip_damping: pair_slip_damping(a.slip_damping, b.slip_damping),
+                    ..self.params
+                };
                 let ((fa, ta), (fb, tb)) = body_contact_wrench(
-                    &a.body,
-                    &a.shape,
-                    a.bounds,
-                    a.com,
-                    &b.body,
-                    &b.shape,
-                    b.bounds,
-                    b.com,
-                    &self.params,
+                    &a.body, &a.shape, a.bounds, a.com, &b.body, &b.shape, b.bounds, b.com, &pair,
                 );
                 acc[i].0 += fa;
                 acc[i].1 += ta;
@@ -438,6 +437,7 @@ fn update_hud(world: Res<CollideWorld>, mut hud: Query<&mut Text, With<Hud>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rest_probe::RestProbe;
     use sounding_sim::shape::{FillMode, Form, ShapedCell};
 
     #[test]
@@ -472,5 +472,35 @@ mod tests {
         assert!((w.colliders[0].body.position.y - BODY.radius - 1.0).abs() < 1e-9);
         let want = BODY.radius + rest_height(&w.colliders[1].voxels);
         assert!((w.colliders[1].body.position.y - want).abs() < 1e-9);
+    }
+
+    /// The two cubes keep still at rest, and the debris pile does not tumble (WI 3070). The pile
+    /// is not still: its pair contacts' normal damping, the default's, rocks the bottom cube, and
+    /// the capped friction lets the cubes above creep on that tilt.
+    #[test]
+    fn the_cubes_keep_still_and_the_pile_does_not_tumble() {
+        let mut world = CollideWorld::new(&CollideFixtures::default());
+        let n = world.colliders.len();
+        let mut whole: Vec<RestProbe> = (0..n).map(|_| RestProbe::from(4.0)).collect();
+        let mut last: Vec<RestProbe> = (0..n).map(|_| RestProbe::from(13.0)).collect();
+        for k in 0..(14.0 / SUBSTEP_DT).round() as usize {
+            world.substep(SUBSTEP_DT);
+            let t = (k + 1) as f64 * SUBSTEP_DT;
+            for (i, c) in world.colliders.iter().enumerate() {
+                whole[i].sample(t, &c.body);
+                last[i].sample(t, &c.body);
+            }
+        }
+        whole[0].assert_still("projectile");
+        whole[1].assert_still("target");
+        for i in 2..n {
+            let spin = whole[i].spin.max_element();
+            assert!(spin <= 0.4, "pile cube {i} turning at {spin} rad/s");
+            let speed = last[i].speed;
+            assert!(
+                speed <= 0.05,
+                "pile cube {i} moving at {speed} m/s in the last second"
+            );
+        }
     }
 }

@@ -853,3 +853,32 @@ fn a_shell_bonds_as_its_solid_form_and_its_fill_rides_a_fragment() {
         "skin masses conserve"
     );
 }
+
+/// A fragment pair's friction is capped at the pair's series value (WI 3070): two 1 m cubes pressed
+/// 1 mm together, the top one slipping at 0.1 mm/s, keep the sign of their slip over one substep.
+/// Uncapped, the regularised slope reverses it.
+#[test]
+fn a_fragment_pairs_friction_does_not_reverse_their_slip() {
+    let slip = 1.0e-4;
+    let mut frags = vec![
+        cube_fragment(DVec3::ZERO, DVec3::ZERO),
+        cube_fragment(
+            DVec3::new(0.0, 1.0 - 1.0e-3, 0.0),
+            DVec3::new(slip, 0.0, 0.0),
+        ),
+    ];
+    let far_ground = flat_ground(-100.0);
+    step_debris(
+        &mut frags,
+        &far_ground,
+        &[],
+        DVec3::ZERO,
+        &ContactParams::default(),
+        0.004,
+    );
+    let after = frags[1].1.velocity.x - frags[0].1.velocity.x;
+    assert!(
+        after > 0.0 && after < slip,
+        "relative slip {after} m/s after one substep, from {slip}"
+    );
+}

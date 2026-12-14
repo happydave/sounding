@@ -78,6 +78,8 @@ mod pause;
 mod peer_marker;
 mod planet;
 mod replay;
+#[cfg(test)]
+mod rest_probe;
 mod rover_scene;
 mod scenario_scene;
 mod scene_cam;

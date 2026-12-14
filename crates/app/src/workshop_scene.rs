@@ -51,7 +51,9 @@ use sounding_sim::collision::{
 };
 use sounding_sim::collision_detect::contacts;
 use sounding_sim::command::{Command, SasMode};
-use sounding_sim::contact::{body_contact_wrench, ground_contact_wrench, ContactParams};
+use sounding_sim::contact::{
+    body_contact_wrench, contact_size, ground_contact_wrench, ContactParams,
+};
 use sounding_sim::contact_surface::{ContactSurface, SurfacePatch};
 use sounding_sim::control::{assemble_control, BatterySpec, ControlComputer};
 use sounding_sim::flight::{flight_step, FlightCraft, FlightParams, GroundContact};
@@ -725,47 +727,7 @@ fn assemble_from_lattice(voxels: &VoxelCraft) -> Option<(FlightCraft, ActiveBody
 /// `c` caps friction's slope, so a resting body's slip stays inside the damping's bound. Returns
 /// the parameters and `n`; `None` for a body without mass, inertia or shape.
 fn size_contact(mass: f64, voxels: &VoxelCraft) -> Option<(ContactParams, usize)> {
-    let mp = voxels.mass_properties()?;
-    let i_min = mp.principal_moments.min_element();
-    if mass <= 0.0 || i_min <= 0.0 {
-        return None;
-    }
-    let vertices: Vec<DVec3> = match craft_collision_shape(voxels) {
-        CollisionShape::CuboidCompound(boxes) => box_corners(&boxes),
-        CollisionShape::Compound { boxes, convexes } => {
-            let mut v = box_corners(&boxes);
-            v.extend(convexes.into_iter().flat_map(|c| c.points));
-            v
-        }
-        CollisionShape::HalfSpace { .. } => Vec::new(),
-    };
-    let reach = vertices
-        .iter()
-        .map(|v| (*v - mp.center_of_mass).length())
-        .fold(0.0_f64, f64::max);
-    let tol = 1e-6 * voxels.cell_size;
-    let mut points = 0;
-    for axis in 0..3 {
-        let lo = vertices
-            .iter()
-            .map(|v| v[axis])
-            .fold(f64::INFINITY, f64::min);
-        let hi = vertices
-            .iter()
-            .map(|v| v[axis])
-            .fold(f64::NEG_INFINITY, f64::max);
-        for extreme in [lo, hi] {
-            let on_face = vertices
-                .iter()
-                .filter(|v| (v[axis] - extreme).abs() <= tol)
-                .count();
-            points = points.max(on_face);
-        }
-    }
-    if points == 0 {
-        return None;
-    }
-    let effective_mass = 1.0 / (1.0 / mass + reach * reach / i_min);
+    let (effective_mass, points) = contact_size(mass, voxels)?;
     let n = points as f64;
     let params = ContactParams {
         normal_stiffness: CRAFT_CONTACT_OMEGA * CRAFT_CONTACT_OMEGA * effective_mass / n,
@@ -774,20 +736,6 @@ fn size_contact(mass: f64, voxels: &VoxelCraft) -> Option<(ContactParams, usize)
         slip_damping: 2.0 * CRAFT_CONTACT_OMEGA * effective_mass / n,
     };
     Some((params, points))
-}
-
-fn box_corners(boxes: &[BoxShape]) -> Vec<DVec3> {
-    let mut out = Vec::with_capacity(boxes.len() * 8);
-    for b in boxes {
-        for sx in [-1.0, 1.0] {
-            for sy in [-1.0, 1.0] {
-                for sz in [-1.0, 1.0] {
-                    out.push(b.center + b.half_extents * DVec3::new(sx, sy, sz));
-                }
-            }
-        }
-    }
-    out
 }
 
 /// [`size_contact`]'s parameters, or the shared default for a degenerate body.

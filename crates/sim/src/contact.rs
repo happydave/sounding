@@ -15,8 +15,9 @@
 //! shared per-contact helper and its observable results are unchanged.
 
 use crate::active::ActiveBody;
-use crate::collision::{Bounds, CollisionShape};
+use crate::collision::{craft_collision_shape, Bounds, BoxShape, CollisionShape};
 use crate::collision_detect::{contacts, ContactPoint};
+use crate::voxel::VoxelCraft;
 use glam::{DQuat, DVec3};
 
 /// Penalty contact parameters.
@@ -48,6 +49,90 @@ impl Default for ContactParams {
 
 /// Tangential speed below which friction is regularized to avoid chatter at rest.
 const FRICTION_V_EPS: f64 = 1.0e-3;
+
+/// The most one substep's friction may correct a body's slip, as a fraction of the slip, summed over
+/// a face of points through the body's worst lever (WI 3067's `2ω_c·dt` = 2·140·0.004). An explicit
+/// step diverges at 2.
+pub const SLIP_BOUND: f64 = 1.12;
+
+/// A body's contact size (WI 3065): `(m_eff, n)`, where `m_eff = 1 / (1/m + r²/I_min)` is the mass a
+/// point at the collision shape's farthest vertex sees and `n` the most shape vertices on any one
+/// extreme face. `None` for a body without mass, inertia or shape.
+pub fn contact_size(mass: f64, voxels: &VoxelCraft) -> Option<(f64, usize)> {
+    let mp = voxels.mass_properties()?;
+    let i_min = mp.principal_moments.min_element();
+    if mass <= 0.0 || i_min <= 0.0 {
+        return None;
+    }
+    let vertices: Vec<DVec3> = match craft_collision_shape(voxels) {
+        CollisionShape::CuboidCompound(boxes) => box_corners(&boxes),
+        CollisionShape::Compound { boxes, convexes } => {
+            let mut v = box_corners(&boxes);
+            v.extend(convexes.into_iter().flat_map(|c| c.points));
+            v
+        }
+        CollisionShape::HalfSpace { .. } => Vec::new(),
+    };
+    let reach = vertices
+        .iter()
+        .map(|v| (*v - mp.center_of_mass).length())
+        .fold(0.0_f64, f64::max);
+    let tol = 1e-6 * voxels.cell_size;
+    let mut points = 0;
+    for axis in 0..3 {
+        let lo = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f64::INFINITY, f64::min);
+        let hi = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f64::NEG_INFINITY, f64::max);
+        for extreme in [lo, hi] {
+            let on_face = vertices
+                .iter()
+                .filter(|v| (v[axis] - extreme).abs() <= tol)
+                .count();
+            points = points.max(on_face);
+        }
+    }
+    if points == 0 {
+        return None;
+    }
+    let effective_mass = 1.0 / (1.0 / mass + reach * reach / i_min);
+    Some((effective_mass, points))
+}
+
+fn box_corners(boxes: &[BoxShape]) -> Vec<DVec3> {
+    let mut out = Vec::with_capacity(boxes.len() * 8);
+    for b in boxes {
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                for sz in [-1.0, 1.0] {
+                    out.push(b.center + b.half_extents * DVec3::new(sx, sy, sz));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A body's per-point friction slope cap ([`ContactParams::slip_damping`]) at substep `dt`:
+/// `SLIP_BOUND·m_eff/(n·dt)`, so `n` points correct its slip by at most [`SLIP_BOUND`] per substep
+/// (WI 3070). Infinite (no cap) for a body [`contact_size`] cannot size.
+pub fn body_slip_damping(mass: f64, voxels: &VoxelCraft, dt: f64) -> f64 {
+    match contact_size(mass, voxels) {
+        Some((effective_mass, n)) => SLIP_BOUND * effective_mass / (n as f64 * dt),
+        None => f64::INFINITY,
+    }
+}
+
+/// The cap for a contact between two bodies with caps `a` and `b`: their series value, which keeps
+/// the pair's relative slip inside the same bound. An infinite side (a static collider) leaves the
+/// other's cap.
+pub fn pair_slip_damping(a: f64, b: f64) -> f64 {
+    1.0 / (1.0 / a + 1.0 / b)
+}
 
 /// The penalty **force on body A** at a single contact, given the contact `normal` (pointing to
 /// push A out), the penetration `depth`, and the **relative** contact-point velocity

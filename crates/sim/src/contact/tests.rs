@@ -399,3 +399,61 @@ fn slip_damping_caps_friction_at_low_slip_only() {
     let (f, _) = sliding_contact(0.0, &params);
     assert_eq!(f.x, 0.0, "no slip, no friction");
 }
+
+/// The procedural 2³ composite cube at 1 m cells (the land and collide scenes' craft).
+fn two_cube() -> VoxelCraft {
+    let mut c = VoxelCraft::new(1.0);
+    for x in 0..2 {
+        for y in 0..2 {
+            for z in 0..2 {
+                c.voxels.push(Voxel {
+                    cell: IVec3::new(x, y, z),
+                    material: Material::COMPOSITE,
+                });
+            }
+        }
+    }
+    c
+}
+
+#[test]
+fn a_body_caps_its_friction_slope_from_its_lever_mass_and_points() {
+    let cube = two_cube();
+    // 12,800 kg; I_min = m·(2² + 2²)/12; the farthest vertex at √3 from the CoM; 4 boxes on a face.
+    let m = 12_800.0;
+    let m_eff = 1.0 / (1.0 / m + 3.0 / (m * 8.0 / 12.0));
+    let n = 16.0;
+    for dt in [0.004, 1.0 / 1920.0] {
+        let s = body_slip_damping(m, &cube, dt);
+        let want = SLIP_BOUND * m_eff / (n * dt);
+        assert!(
+            (s - want).abs() <= 1e-12 * want,
+            "cap {s} at dt {dt}, expected {want} (m_eff {m_eff}, n {n})"
+        );
+        let correction = n * s * dt / m_eff;
+        assert!(
+            (correction - SLIP_BOUND).abs() <= 1e-12 && correction < 2.0,
+            "a face of points corrects {correction} of the slip per substep"
+        );
+    }
+    assert!(
+        (body_slip_damping(m, &cube, 0.004) - 40_727.272_727).abs() < 1e-3,
+        "the cube's cap at 4 ms"
+    );
+}
+
+#[test]
+fn an_unsizable_body_keeps_the_uncapped_default() {
+    assert_eq!(
+        body_slip_damping(1.0, &VoxelCraft::new(1.0), 0.004),
+        f64::INFINITY
+    );
+    assert_eq!(body_slip_damping(0.0, &two_cube(), 0.004), f64::INFINITY);
+}
+
+#[test]
+fn a_pair_takes_the_series_value_of_its_two_caps() {
+    assert_eq!(pair_slip_damping(3.0, 6.0), 2.0);
+    assert_eq!(pair_slip_damping(f64::INFINITY, 5.0), 5.0);
+    assert_eq!(pair_slip_damping(5.0, f64::INFINITY), 5.0);
+}
