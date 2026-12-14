@@ -40,14 +40,26 @@
 //! **Ghosts are arithmetic, never physics**: the peer's real craft geometry
 //! (its record's subgraph through the voxel skin), tinted translucent-teal,
 //! positioned by `record.position_at(local time)` each frame — or by its
-//! presence — no collision, no command targeting, no integration. Labels are
-//! camera-projected UI text. Rails ghosts carry no attitude (records don't);
-//! presences do.
+//! presence — no collision, no command targeting, no integration. A ghost is
+//! placed like the own craft: a `WorldPlacement` the floating origin rebases,
+//! its skin offset by its dry centre of mass, since a record's position is the
+//! peer's body position (WI 2975). Rails ghosts carry no attitude (records
+//! don't); presences do.
+//!
+//! **Markers (WI 2975):** [`PeerTargets`] holds each shown peer's range and
+//! closing speed; a box and label mark each peer on screen, and an edge pointer
+//! shows the nearest one when it is off screen.
 
 use crate::debug_control::DebugCommand;
+use crate::floating_origin::{AnchorCamera, WorldPlacement};
+use crate::peer_marker::{
+    edge_anchor, edge_point, marker_anchor, pointer_area, pointer_text, project, range_and_closing,
+    range_line, ScreenPos,
+};
 use crate::voxel_skin::{pbr_material_tinted, skin_submeshes, VoxelSkin};
 use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use sounding_netclient::{NetConfig, PeerView, PresenceState, SyncCommand, SyncHandle, SyncStatus};
 use sounding_sim::command::Command;
 use sounding_sim::director::ScenarioFlight;
@@ -68,6 +80,12 @@ use std::sync::Mutex;
 
 /// Ghost tint: an unmistakably-not-solid translucent teal.
 const GHOST_TINT: Color = Color::srgba(0.45, 0.95, 0.9, 0.45);
+/// The markers' colour: the ghost tint, opaque, so it reads over sky and ground.
+const MARKER_TINT: Color = Color::srgb(0.45, 0.95, 0.9);
+/// The marker box's side (logical pixels).
+const MARKER_BOX_PX: f32 = 28.0;
+/// The marker and pointer text size (logical pixels).
+const MARKER_FONT_PX: f32 = 14.0;
 
 /// Candidacy is re-evaluated at this cadence (seconds) while flying.
 const CANDIDACY_EVAL_S: f64 = 0.5;
@@ -175,11 +193,74 @@ struct NetGhost {
     smoothed: Option<(Vec3, Quat)>,
 }
 
-/// A ghost's floating UI label (screen-projected).
+/// One shown peer, as the markers and the target view read it (WI 2975). Positions are pad-local
+/// metres, the frame the scenario scene places its craft in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerTarget {
+    pub vessel_id: String,
+    /// The owner's player name: what the pointer and the camera line call the peer.
+    pub player: String,
+    /// The label's identity line: vessel name and owner.
+    pub who: String,
+    /// The label's state line: live or parked, staleness, holder and presence.
+    pub state: String,
+    /// Where the ghost is drawn.
+    pub position: DVec3,
+    pub velocity: DVec3,
+    /// Metres from the own craft.
+    pub range: f64,
+    /// m/s, positive while the gap shrinks.
+    pub closing: f64,
+}
+
+/// This frame's peers, read once from the net worker: what the ghost and peer-target systems draw from,
+/// so they take no lock (WI 2975). `None` while there is no worker or no flight.
+#[derive(Resource, Default)]
+struct NetSnapshot(Option<PeerSnapshot>);
+
+struct PeerSnapshot {
+    /// The flight's local (subspace) time.
+    t: f64,
+    surface_radius: f64,
+    /// The own craft's pad-local position and velocity.
+    own: DVec3,
+    own_vel: DVec3,
+    views: Vec<PeerView>,
+    presences: Vec<(String, PresenceState)>,
+}
+
+/// The shown peers, rebuilt each frame while connected and flying; empty otherwise.
+#[derive(Resource, Default, Debug)]
+pub struct PeerTargets(pub Vec<PeerTarget>);
+
+impl PeerTargets {
+    /// The peer with the smallest range, ties to the smaller vessel id.
+    pub fn nearest(&self) -> Option<&PeerTarget> {
+        self.0.iter().min_by(|a, b| {
+            a.range
+                .total_cmp(&b.range)
+                .then_with(|| a.vessel_id.cmp(&b.vessel_id))
+        })
+    }
+}
+
+/// A peer's on-screen marker root: its box and label (teardown tags the root only).
 #[derive(Component)]
-struct NetGhostLabel {
+struct PeerMarker {
     vessel_id: String,
 }
+
+/// The marker's box.
+#[derive(Component)]
+struct PeerMarkerBox;
+
+/// The marker's label text.
+#[derive(Component)]
+struct PeerMarkerLabel;
+
+/// The off-screen pointer to the nearest peer.
+#[derive(Component)]
+struct PeerPointer;
 
 pub struct NetPlugin;
 
@@ -191,6 +272,7 @@ impl Plugin for NetPlugin {
         app.init_resource::<NetEngagementEvents>();
         app.init_resource::<NetSessionNames>();
         app.init_resource::<SubspaceUi>();
+        app.init_resource::<PeerTargets>();
         let (server_url, invite_token, player) = match (
             std::env::var("SOUNDING_SERVER"),
             std::env::var("SOUNDING_INVITE"),
@@ -204,25 +286,35 @@ impl Plugin for NetPlugin {
             server_url,
             invite_token,
             player,
-        })
-        .add_systems(
-            Update,
-            (
-                net_start.run_if(resource_added::<ScenarioFlight>),
-                net_track
-                    .run_if(resource_exists::<NetLink>)
-                    .run_if(resource_exists::<ScenarioFlight>),
-                net_ghosts.run_if(resource_exists::<NetLink>),
-                net_labels.run_if(resource_exists::<NetLink>),
-                net_subspace_panel.run_if(resource_exists::<NetLink>),
-            )
-                .chain()
-                .in_set(crate::frame_order::FrameSystems::Follow)
-                .after(crate::sun_rig::publish_sun)
-                .after(crate::star_sky::publish_readiness),
-        );
-        crate::frame_order::order_frame_systems(app);
+        });
+        add_net_systems(app);
     }
+}
+
+/// The adapter's `Update` systems, in their slot. Separate from the plugin's environment check so a
+/// test can build the schedule with them.
+pub(crate) fn add_net_systems(app: &mut App) {
+    app.init_resource::<NetSnapshot>()
+        .init_resource::<PeerTargets>();
+    app.add_systems(
+        Update,
+        (
+            net_start.run_if(resource_added::<ScenarioFlight>),
+            net_track
+                .run_if(resource_exists::<NetLink>)
+                .run_if(resource_exists::<ScenarioFlight>),
+            net_snapshot,
+            net_ghosts,
+            net_peer_targets,
+            net_markers,
+            net_subspace_panel.run_if(resource_exists::<NetLink>),
+        )
+            .chain()
+            .in_set(crate::frame_order::FrameSystems::Follow)
+            .after(crate::sun_rig::publish_sun)
+            .after(crate::star_sky::publish_readiness),
+    );
+    crate::frame_order::order_frame_systems(app);
 }
 
 /// Picks the join target the `J` key means (pure — WI 1203): the subspace
@@ -1132,12 +1224,6 @@ fn net_track(
     });
 }
 
-/// The ghost's render-frame translation (the scene's pad-local mapping: world
-/// minus the surface radius on +Y), at local time `t` — arithmetic only.
-fn ghost_translation(view: &PeerView, t: f64, surface_radius: f64) -> Vec3 {
-    world_to_render(view.record.position_at(t).pos, surface_radius)
-}
-
 /// World (central-body frame, metres) → the scene's render frame.
 fn world_to_render(world: DVec3, surface_radius: f64) -> Vec3 {
     let local = world - DVec3::new(0.0, surface_radius, 0.0);
@@ -1170,43 +1256,32 @@ fn smoothed_pose(
 #[allow(clippy::too_many_arguments)] // a Bevy system's parameter list (the bus.rs precedent)
 fn net_ghosts(
     mut commands: Commands,
-    link: Res<NetLink>,
-    flight: Option<Res<ScenarioFlight>>,
+    snapshot: Res<NetSnapshot>,
     time: Res<Time>,
-    mut ghosts: Query<(Entity, &mut NetGhost, &mut Transform)>,
-    labels: Query<(Entity, &NetGhostLabel)>,
+    mut ghosts: Query<(Entity, &mut NetGhost, &mut Transform, &mut WorldPlacement)>,
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let Some(flight) = flight else { return };
-    let t = flight.elapsed;
-    let surface_radius = flight.params.surface_radius;
-    let (views, presences) = {
-        let handle = link.handle.lock().expect("net worker");
-        let shared = handle.shared.lock().expect("net shared");
-        (shared.ghosts.visible(t), shared.presences.all_at(t))
-    };
+    let Some(snapshot) = &snapshot.0 else { return };
+    let (t, surface_radius) = (snapshot.t, snapshot.surface_radius);
+    let (views, presences) = (&snapshot.views, &snapshot.presences);
     let dt = time.delta_secs();
 
     // Update or despawn existing ghosts (stamp change ⇒ rebuild mesh).
     let mut alive: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (entity, mut ghost, mut transform) in &mut ghosts {
+    for (entity, mut ghost, mut transform, mut placement) in &mut ghosts {
         match views.iter().find(|v| v.record.vessel_id == ghost.vessel_id) {
             Some(view) if view.record.stamp == ghost.stamp => {
-                match presences.iter().find(|(id, _)| *id == ghost.vessel_id) {
-                    Some((_, state)) => {
-                        let pose = smoothed_pose(ghost.smoothed, state, surface_radius, dt);
-                        ghost.smoothed = Some(pose);
-                        transform.translation = pose.0;
-                        transform.rotation = pose.1;
-                    }
-                    None => {
-                        ghost.smoothed = None;
-                        transform.translation = ghost_translation(view, t, surface_radius);
-                        transform.rotation = Quat::IDENTITY;
-                    }
-                }
+                let presence = presences
+                    .iter()
+                    .find(|(id, _)| *id == ghost.vessel_id)
+                    .map(|(_, s)| s);
+                let (at, rotation, smoothed) =
+                    ghost_pose(ghost.smoothed, view, presence, t, surface_radius, dt);
+                ghost.smoothed = smoothed;
+                placement.0 = at;
+                transform.rotation = rotation;
                 alive.insert(ghost.vessel_id.clone());
             }
             Some(view) => {
@@ -1227,16 +1302,11 @@ fn net_ghosts(
             }
             None => {
                 commands.entity(entity).despawn();
-                if let Some((label_entity, _)) =
-                    labels.iter().find(|(_, l)| l.vessel_id == ghost.vessel_id)
-                {
-                    commands.entity(label_entity).despawn();
-                }
             }
         }
     }
 
-    // Spawn new ghosts (+ their labels).
+    // Spawn new ghosts.
     for view in views
         .iter()
         .filter(|v| !alive.contains(&v.record.vessel_id))
@@ -1250,32 +1320,81 @@ fn net_ghosts(
             &mut meshes,
             &mut materials,
         );
-        if !labels
-            .iter()
-            .any(|(_, l)| l.vessel_id == view.record.vessel_id)
-        {
-            commands.spawn((
-                Text::new(String::new()),
-                TextFont {
-                    font_size: FontSize::Px(13.0),
-                    ..default()
-                },
-                TextColor(GHOST_TINT),
-                Node {
-                    position_type: PositionType::Absolute,
-                    ..default()
-                },
-                NetGhostLabel {
-                    vessel_id: view.record.vessel_id.clone(),
-                },
-            ));
-        }
     }
+}
+
+/// Takes this frame's [`NetSnapshot`] from the worker and the flight.
+fn net_snapshot(
+    link: Option<Res<NetLink>>,
+    flight: Option<Res<ScenarioFlight>>,
+    mut snapshot: ResMut<NetSnapshot>,
+) {
+    snapshot.0 = match (link, flight) {
+        (Some(link), Some(flight)) => {
+            let t = flight.elapsed;
+            let surface_radius = flight.params.surface_radius;
+            let handle = link.handle.lock().expect("net worker");
+            let shared = handle.shared.lock().expect("net shared");
+            Some(PeerSnapshot {
+                t,
+                surface_radius,
+                own: flight.body.position - DVec3::new(0.0, surface_radius, 0.0),
+                own_vel: flight.body.velocity,
+                views: shared.ghosts.visible(t),
+                presences: shared.presences.all_at(t),
+            })
+        }
+        _ => None,
+    };
+}
+
+/// A rails record's pad-local placement at local time `t`.
+fn rails_placement(view: &PeerView, t: f64, surface_radius: f64) -> WorldPos {
+    let world = view.record.position_at(t).pos;
+    WorldPos::new(
+        FrameId::CENTRAL_BODY,
+        world - DVec3::new(0.0, surface_radius, 0.0),
+    )
+}
+
+/// A ghost's pose this frame (pure): its pad-local placement, its rotation, and the smoothed presence
+/// pose to keep — from the presence when one exists, else the rails record with no attitude.
+fn ghost_pose(
+    smoothed: Option<(Vec3, Quat)>,
+    view: &PeerView,
+    presence: Option<&PresenceState>,
+    t: f64,
+    surface_radius: f64,
+    dt: f32,
+) -> (WorldPos, Quat, Option<(Vec3, Quat)>) {
+    match presence {
+        Some(state) => {
+            let pose = smoothed_pose(smoothed, state, surface_radius, dt);
+            (
+                WorldPos::new(FrameId::CENTRAL_BODY, pose.0.as_dvec3()),
+                pose.1,
+                Some(pose),
+            )
+        }
+        None => (
+            rails_placement(view, t, surface_radius),
+            Quat::IDENTITY,
+            None,
+        ),
+    }
+}
+
+/// A craft's dry centre of mass in its lattice frame (zero for a craft with no mass).
+fn dry_com(craft: &sounding_sim::voxel::VoxelCraft) -> Vec3 {
+    craft
+        .mass_properties()
+        .map_or(Vec3::ZERO, |mp| mp.center_of_mass.as_vec3())
 }
 
 /// Spawns one ghost root: the peer's real geometry, tinted, at its rails
 /// position. No collision, no physics, no command targeting — a marker + a
-/// transform + meshes, nothing else.
+/// placement + meshes, nothing else. The skin sits at `−dry_com` from the root,
+/// which is at the peer's body position (its centre of mass).
 fn spawn_ghost(
     commands: &mut Commands,
     view: &PeerView,
@@ -1286,7 +1405,7 @@ fn spawn_ghost(
     materials: &mut Assets<StandardMaterial>,
 ) {
     let craft = &view.record.structure.craft;
-    let translation = ghost_translation(view, t, surface_radius);
+    let skin_offset = Transform::from_translation(-dry_com(craft));
     let root = commands
         .spawn((
             NetGhost {
@@ -1294,7 +1413,8 @@ fn spawn_ghost(
                 stamp: view.record.stamp,
                 smoothed: None,
             },
-            Transform::from_translation(translation),
+            Transform::default(),
+            WorldPlacement(rails_placement(view, t, surface_radius)),
             Visibility::default(),
         ))
         .id();
@@ -1302,7 +1422,7 @@ fn spawn_ghost(
         let handle = meshes.add(mesh);
         let mat = pbr_material_tinted(material, GHOST_TINT, asset_server, materials);
         let child = commands
-            .spawn((Mesh3d(handle), MeshMaterial3d(mat), Transform::IDENTITY))
+            .spawn((Mesh3d(handle), MeshMaterial3d(mat), skin_offset))
             .id();
         commands.entity(root).add_child(child);
     }
@@ -1319,71 +1439,243 @@ fn label_presence_suffix(state: Option<&PresenceState>) -> Option<String> {
     })
 }
 
-/// Projects each ghost's label to its screen position + refreshes its text
-/// (name · player · live/parked · staleness · holder · presence).
-fn net_labels(
-    link: Res<NetLink>,
+/// A marker's identity and state lines (pure): `name · owner`, then live or
+/// parked + staleness · holder · presence.
+fn label_lines(
+    view: &PeerView,
+    presence: Option<&PresenceState>,
+    names: &[(String, String)],
+) -> (String, String) {
+    let who = format!("{} · {}", view.record.name, view.record.owner);
+    let mut state = if view.record.live {
+        format!("flying · last seen t+{:.0}s", view.stale)
+    } else {
+        "parked".to_string()
+    };
+    // The hand-off suffix (WI 1220): only when held by a non-owner — the
+    // interesting case.
+    if let Some(suffix) =
+        label_holder_suffix(&view.record.owner, view.record.authority.as_deref(), names)
+    {
+        state.push_str(&format!(" · {suffix}"));
+    }
+    // The presence suffix (WI 1331).
+    if let Some(suffix) = label_presence_suffix(presence) {
+        state.push_str(&format!(" · {suffix}"));
+    }
+    (who, state)
+}
+
+/// A rails record's velocity at local time `t`, by central difference over ±0.5 s (zero for a
+/// surface fix).
+fn rails_velocity(record: &VesselRecord, t: f64) -> DVec3 {
+    const HALF_STEP_S: f64 = 0.5;
+    (record.position_at(t + HALF_STEP_S).pos - record.position_at(t - HALF_STEP_S).pos)
+        / (2.0 * HALF_STEP_S)
+}
+
+/// Rebuilds [`PeerTargets`] from the drawn ghosts: where each is drawn, its velocity (the presence's,
+/// else the record's), and its range and closing speed against the own craft.
+fn net_peer_targets(
+    snapshot: Res<NetSnapshot>,
     names: Res<NetSessionNames>,
-    flight: Option<Res<ScenarioFlight>>,
-    camera: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
-    ghosts: Query<(&NetGhost, &GlobalTransform)>,
-    mut labels: Query<(&NetGhostLabel, &mut Node, &mut Text, &mut Visibility)>,
+    ghosts: Query<(&NetGhost, &WorldPlacement)>,
+    mut targets: ResMut<PeerTargets>,
 ) {
-    let Some(flight) = flight else { return };
-    let Ok((camera, cam_transform)) = camera.single() else {
+    targets.0.clear();
+    let Some(snapshot) = &snapshot.0 else { return };
+    let (t, own, own_vel) = (snapshot.t, snapshot.own, snapshot.own_vel);
+    let (views, presences) = (&snapshot.views, &snapshot.presences);
+    for (ghost, placement) in &ghosts {
+        let Some(view) = views.iter().find(|v| v.record.vessel_id == ghost.vessel_id) else {
+            continue;
+        };
+        let presence = presences
+            .iter()
+            .find(|(id, _)| *id == ghost.vessel_id)
+            .map(|(_, s)| s);
+        let velocity = presence.map_or_else(|| rails_velocity(&view.record, t), |s| s.velocity);
+        let position = placement.0.pos;
+        let (range, closing) = range_and_closing(own, own_vel, position, velocity);
+        let (who, state) = label_lines(view, presence, &names.0);
+        targets.0.push(PeerTarget {
+            vessel_id: ghost.vessel_id.clone(),
+            player: view.record.owner.clone(),
+            who,
+            state,
+            position,
+            velocity,
+            range,
+            closing,
+        });
+    }
+    targets.0.sort_by(|a, b| a.vessel_id.cmp(&b.vessel_id));
+}
+
+/// Places a marker's root so its box is centred on `at` and its label lies toward the window centre.
+fn place_marker(node: &mut Node, at: Vec2, size: Vec2) {
+    let (left, right, label_left) = marker_anchor(at, size, MARKER_BOX_PX);
+    node.left = left;
+    node.right = right;
+    node.top = Val::Px(at.y - MARKER_BOX_PX * 0.5);
+    node.flex_direction = if label_left {
+        FlexDirection::RowReverse
+    } else {
+        FlexDirection::Row
+    };
+}
+
+/// Spawns one peer's marker: a box and, beside it, its label.
+fn spawn_marker(commands: &mut Commands, target: &PeerTarget, at: Vec2, size: Vec2) {
+    let mut node = Node {
+        position_type: PositionType::Absolute,
+        align_items: AlignItems::FlexStart,
+        ..default()
+    };
+    place_marker(&mut node, at, size);
+    commands
+        .spawn((
+            node,
+            Visibility::Visible,
+            PeerMarker {
+                vessel_id: target.vessel_id.clone(),
+            },
+        ))
+        .with_children(|marker| {
+            marker.spawn((
+                Node {
+                    width: Val::Px(MARKER_BOX_PX),
+                    height: Val::Px(MARKER_BOX_PX),
+                    border: UiRect::all(Val::Px(2.0)),
+                    ..default()
+                },
+                BorderColor::all(MARKER_TINT),
+                PeerMarkerBox,
+            ));
+            marker.spawn((
+                Text::new(marker_text(target)),
+                TextFont {
+                    font_size: FontSize::Px(MARKER_FONT_PX),
+                    ..default()
+                },
+                TextColor(MARKER_TINT),
+                TextLayout::no_wrap(),
+                Node {
+                    margin: UiRect::horizontal(Val::Px(6.0)),
+                    ..default()
+                },
+                PeerMarkerLabel,
+            ));
+        });
+}
+
+/// A marker's label: range and closing speed, then who and their state.
+fn marker_text(target: &PeerTarget) -> String {
+    format!(
+        "{}\n{}\n{}",
+        range_line(target.range, target.closing),
+        target.who,
+        target.state
+    )
+}
+
+/// Marks each peer in [`PeerTargets`] where the camera sees it this frame: a box and label on screen,
+/// and the edge pointer for the nearest peer when it is off screen or behind. Projects from the
+/// camera's placement and rotation as the scene set them this frame.
+#[allow(clippy::type_complexity)] // disjoint Bevy queries (markers, labels, pointer)
+fn net_markers(
+    mut commands: Commands,
+    targets: Res<PeerTargets>,
+    camera: Query<(&WorldPlacement, &Transform, &Projection), With<AnchorCamera>>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    mut markers: Query<
+        (Entity, &PeerMarker, &mut Node, &mut Visibility, &Children),
+        Without<PeerPointer>,
+    >,
+    mut labels: Query<&mut Text, (With<PeerMarkerLabel>, Without<PeerPointer>)>,
+    mut pointer: Query<
+        (&mut Text, &mut Node, &mut Visibility),
+        (
+            With<PeerPointer>,
+            Without<PeerMarker>,
+            Without<PeerMarkerLabel>,
+        ),
+    >,
+) {
+    let Ok(window) = window.single() else { return };
+    let Ok((eye, cam, projection)) = camera.single() else {
         return;
     };
-    let t = flight.elapsed;
-    let (views, presences) = {
-        let handle = link.handle.lock().expect("net worker");
-        let shared = handle.shared.lock().expect("net shared");
-        (shared.ghosts.visible(t), shared.presences.all_at(t))
+    let Projection::Perspective(perspective) = projection else {
+        return;
     };
-    for (label, mut node, mut text, mut visibility) in &mut labels {
-        let Some(view) = views.iter().find(|v| v.record.vessel_id == label.vessel_id) else {
-            *visibility = Visibility::Hidden;
-            continue;
-        };
-        let Some((_, ghost_pos)) = ghosts
-            .iter()
-            .find(|(g, _)| g.vessel_id == label.vessel_id)
-            .map(|(g, tf)| (g, tf.translation()))
-        else {
-            *visibility = Visibility::Hidden;
-            continue;
-        };
-        let above = ghost_pos + Vec3::Y * 3.0;
-        match camera.world_to_viewport(cam_transform, above) {
-            Ok(screen) => {
+    let size = Vec2::new(window.width(), window.height());
+    let to_screen = |target: &PeerTarget| {
+        let view = cam.rotation.inverse() * (target.position - eye.0.pos).as_vec3();
+        project(view, perspective.fov, size)
+    };
+
+    for (entity, marker, ..) in &markers {
+        if !targets.0.iter().any(|t| t.vessel_id == marker.vessel_id) {
+            commands.entity(entity).despawn();
+        }
+    }
+    for target in &targets.0 {
+        let screen = to_screen(target);
+        let existing = markers
+            .iter_mut()
+            .find(|(_, m, ..)| m.vessel_id == target.vessel_id);
+        match (existing, screen) {
+            (Some((_, _, mut node, mut visibility, children)), ScreenPos::On(at)) => {
+                place_marker(&mut node, at, size);
                 *visibility = Visibility::Visible;
-                node.left = Val::Px(screen.x);
-                node.top = Val::Px(screen.y);
-                let state = if view.record.live {
-                    format!("flying · last seen t+{:.0}s", view.stale)
-                } else {
-                    "parked".to_string()
-                };
-                text.0 = format!("{} · {} · {state}", view.record.name, view.record.owner);
-                // The hand-off suffix (WI 1220): only when held by a
-                // non-owner — the interesting case.
-                if let Some(suffix) = label_holder_suffix(
-                    &view.record.owner,
-                    view.record.authority.as_deref(),
-                    &names.0,
-                ) {
-                    text.0.push_str(&format!(" · {suffix}"));
-                }
-                // The presence suffix (WI 1331).
-                let presence = presences
-                    .iter()
-                    .find(|(id, _)| *id == label.vessel_id)
-                    .map(|(_, s)| s);
-                if let Some(suffix) = label_presence_suffix(presence) {
-                    text.0.push_str(&format!(" · {suffix}"));
+                for child in children.iter() {
+                    if let Ok(mut text) = labels.get_mut(child) {
+                        text.0 = marker_text(target);
+                    }
                 }
             }
-            Err(_) => *visibility = Visibility::Hidden,
+            (Some((_, _, _, mut visibility, _)), ScreenPos::Off(_)) => {
+                *visibility = Visibility::Hidden;
+            }
+            (None, ScreenPos::On(at)) => spawn_marker(&mut commands, target, at, size),
+            (None, ScreenPos::Off(_)) => {}
         }
+    }
+
+    let off_screen = targets.nearest().and_then(|t| match to_screen(t) {
+        ScreenPos::Off(dir) => Some((t, dir)),
+        ScreenPos::On(_) => None,
+    });
+    let Ok((mut text, mut node, mut visibility)) = pointer.single_mut() else {
+        commands.spawn((
+            Text::new(String::new()),
+            TextFont {
+                font_size: FontSize::Px(MARKER_FONT_PX),
+                ..default()
+            },
+            TextColor(MARKER_TINT),
+            TextLayout::no_wrap(),
+            Node {
+                position_type: PositionType::Absolute,
+                padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+                ..default()
+            },
+            // Reads over the telemetry block when the pointer sits on it.
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+            Visibility::Hidden,
+            PeerPointer,
+        ));
+        return;
+    };
+    match off_screen {
+        Some((target, dir)) => {
+            let at = edge_point(dir, size, pointer_area(size));
+            (node.left, node.right, node.top, node.bottom) = edge_anchor(at, size);
+            text.0 = pointer_text(dir, &target.player, target.range, target.closing);
+            *visibility = Visibility::Visible;
+        }
+        None => *visibility = Visibility::Hidden,
     }
 }
 

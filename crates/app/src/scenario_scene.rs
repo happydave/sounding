@@ -20,9 +20,14 @@
 //! attitude · T SAS hold toggle, R kill-rotation, F off, G recapture policy ·
 //! 1/2/3/0 canned autopilots · [ ] − = SAS gains · C/V control tier · ,/.
 //! warp · P pause, `.` step while paused · F5 world quicksave (WI 553).
+//! Camera (WI 2975): right- or middle-drag look, wheel zoom, Tab target view
+//! (pad: right-stick click), Home reset.
+
+mod camera;
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::light::{atmosphere::ScatteringMedium, light_consts::lux, AtmosphereEnvironmentMapLight};
 use bevy::math::DVec3;
 use bevy::pbr::AtmosphereSettings;
@@ -43,8 +48,10 @@ use crate::bus::ActiveFlight;
 use crate::debug_control::{DebugCameraContext, DebugCameraHeld, DebugControllable};
 use crate::floating_origin::{AnchorCamera, FloatingOriginPlugin, WorldPlacement};
 use crate::frame_order::FrameSystems;
-use crate::gamepad::{accumulate_chase_look, orbit_offset, ChaseLook, GamepadMap, PadSample};
+use crate::gamepad::{accumulate_chase_look, ChaseLook, GamepadMap, PadSample};
+use crate::net::PeerTargets;
 use crate::voxel_skin::{panel_render_pieces, pbr_material, skin_submeshes, VoxelSkin};
+use camera::{apply_input, camera_line, camera_pose, CameraInput, FlightCamera};
 use sounding_sim::frame::{FrameId, WorldPos};
 
 /// The default scenario document when the alias gives no path.
@@ -59,6 +66,16 @@ const MAX_WARP: f64 = 16.0;
 struct CraftMarker;
 #[derive(Component)]
 struct Hud;
+/// The camera line above the help line (WI 2975).
+#[derive(Component)]
+struct CameraLine;
+/// The controls help line.
+#[derive(Component)]
+struct HelpLine;
+
+/// The help and camera lines' colour; the camera line takes the marker teal in the target view.
+const HELP_COLOR: Color = Color::srgb(0.7, 0.75, 0.8);
+const TARGET_COLOR: Color = Color::srgb(0.45, 0.95, 0.9);
 
 /// The scenario document this scene loads when no explicit path is given —
 /// set per launch alias (`-- play`, `-- launch`, `-- autopilot`, `-- scenario`).
@@ -101,6 +118,8 @@ impl Plugin for ScenarioScenePlugin {
             .insert_resource(DefaultDoc(self.default_doc))
             .insert_resource(ResumeMode(self.resume))
             .init_resource::<CarriedVessels>()
+            .init_resource::<FlightCamera>()
+            .init_resource::<PeerTargets>()
             .add_systems(Startup, load_and_stage)
             .add_systems(
                 Update,
@@ -121,8 +140,10 @@ impl Plugin for ScenarioScenePlugin {
                     publish_active_flight,
                     track_craft,
                     accumulate_chase_look,
+                    flight_camera_input,
                     follow_camera,
                     update_hud,
+                    update_camera_line,
                     draw_attitude_gizmo,
                 )
                     .chain()
@@ -260,6 +281,7 @@ fn world_quicksave(
 
 /// Once the director has spawned the flight, dress the scene: ground, the
 /// craft's real skin, light, camera, HUD.
+#[allow(clippy::too_many_arguments)] // a Bevy system's parameter list (the bus.rs precedent)
 fn spawn_visuals(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
@@ -267,9 +289,11 @@ fn spawn_visuals(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut scattering: ResMut<Assets<ScatteringMedium>>,
     mut look: ResMut<ChaseLook>,
+    mut flight_camera: ResMut<FlightCamera>,
     flight: Res<ScenarioFlight>,
 ) {
     look.reset(); // start each session at the default view (WI 665)
+    *flight_camera = FlightCamera::default();
     crate::ground::spawn_ground(&mut commands, &mut meshes, &mut materials, &asset_server);
     // The planet: an opaque sphere whose surface is sea level (Y = 0).
     commands.spawn((
@@ -329,40 +353,9 @@ fn spawn_visuals(
         crate::sun_rig::SceneSun,
     ));
 
-    commands.spawn((
-        Text::new(format!("scenario: {}", flight.name)),
-        TextFont {
-            font_size: FontSize::Px(18.0),
-            ..default()
-        },
-        TextColor(Color::srgb(0.9, 0.95, 1.0)),
-        Node {
-            position_type: PositionType::Absolute,
-            top: Val::Px(10.0),
-            left: Val::Px(12.0),
-            ..default()
-        },
-        Hud,
-    ));
+    spawn_hud_text(&mut commands, &flight.name);
 
-    commands.spawn((
-        Text::new(
-            "Shift/Ctrl throttle · Z/X full/cut · WSAD QE attitude · T hold  R kill  F off · 1/2/3/0 autopilot · C/V tier · ,/. warp · P pause",
-        ),
-        TextFont {
-            font_size: FontSize::Px(14.0),
-            ..default()
-        },
-        TextColor(Color::srgb(0.7, 0.75, 0.8)),
-        Node {
-            position_type: PositionType::Absolute,
-            bottom: Val::Px(10.0),
-            left: Val::Px(12.0),
-            ..default()
-        },
-    ));
-
-    let cam = render_world(&flight) + DVec3::new(16.0, 7.0, 16.0);
+    let cam = render_world(&flight) + camera::CHASE_OFFSET.as_dvec3();
     let radius = flight.params.surface_radius;
     let centre = DVec3::new(0.0, -radius, 0.0);
     commands.insert_resource(DebugCameraContext(Some((centre, radius))));
@@ -393,6 +386,57 @@ fn spawn_visuals(
             AtmosphereEnvironmentMapLight::default(),
         ));
     }
+}
+
+/// The telemetry block (top-left), and the camera line over the help line (bottom-left, one column so
+/// a help line that wraps in a narrow window pushes the camera line up).
+fn spawn_hud_text(commands: &mut Commands, name: &str) {
+    commands.spawn((
+        Text::new(format!("scenario: {name}")),
+        TextFont {
+            font_size: FontSize::Px(18.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.9, 0.95, 1.0)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(10.0),
+            left: Val::Px(12.0),
+            ..default()
+        },
+        Hud,
+    ));
+
+    let line_font = TextFont {
+        font_size: FontSize::Px(14.0),
+        ..default()
+    };
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Px(10.0),
+            left: Val::Px(12.0),
+            right: Val::Px(12.0),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::FlexStart,
+            ..default()
+        })
+        .with_children(|column| {
+            column.spawn((
+                Text::new(camera_line(&FlightCamera::default(), None)),
+                line_font.clone(),
+                TextColor(HELP_COLOR),
+                CameraLine,
+            ));
+            column.spawn((
+                Text::new(
+                    "Shift/Ctrl throttle · Z/X full/cut · WSAD QE attitude · T hold  R kill  F off · 1/2/3/0 autopilot · C/V tier · ,/. warp · P pause",
+                ),
+                line_font,
+                TextColor(HELP_COLOR),
+                HelpLine,
+            ));
+        });
 }
 
 /// The craft's render-frame position (pad-local: the world minus the surface
@@ -607,9 +651,34 @@ fn track_craft(
     }
 }
 
+/// Mouse, keyboard and pad camera input (WI 2975): a right or middle drag turns the chase view, the
+/// wheel zooms, Tab or the pad's target button toggles the target view, Home resets.
+#[allow(clippy::too_many_arguments)] // a Bevy system's parameter list (the bus.rs precedent)
+fn flight_camera_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    scroll: Res<AccumulatedMouseScroll>,
+    gamepads: Query<&Gamepad>,
+    pad_map: Res<GamepadMap>,
+    mut flight_camera: ResMut<FlightCamera>,
+    mut look: ResMut<ChaseLook>,
+) {
+    let looking = buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Middle);
+    let input = CameraInput {
+        toggle: keys.just_pressed(KeyCode::Tab) || pad_map.sample(&gamepads).target_toggle,
+        reset: keys.just_pressed(KeyCode::Home),
+        drag: if looking { motion.delta } else { Vec2::ZERO },
+        scroll: scroll.delta.y,
+    };
+    apply_input(&mut flight_camera, &mut look, input);
+}
+
 fn follow_camera(
     flight: Option<Res<ScenarioFlight>>,
     look: Res<ChaseLook>,
+    mut flight_camera: ResMut<FlightCamera>,
+    peers: Res<PeerTargets>,
     held: Res<DebugCameraHeld>,
     mut camera: Query<(&mut Transform, &mut WorldPlacement), With<AnchorCamera>>,
 ) {
@@ -618,15 +687,37 @@ fn follow_camera(
         return;
     }
     if let Ok((mut tf, mut placement)) = camera.single_mut() {
-        let target = render_world(&flight);
-        // Default chase offset, orbited by the gamepad free-look (WI 665).
-        let off = orbit_offset(Vec3::new(16.0, 7.0, 16.0), look.yaw, look.pitch);
-        let eye = target + off.as_dvec3();
+        // `PeerTargets` is written in `FrameSystems::Follow`: the target view aims at last frame's peer.
+        let peer = peers.nearest().map(|p| p.position);
+        let (eye, rotation) = camera_pose(render_world(&flight), &look, &mut flight_camera, peer);
         placement.0 = WorldPos::new(FrameId::CENTRAL_BODY, eye);
-        let look_dir = (target - eye).as_vec3().normalize_or_zero();
-        if look_dir != Vec3::ZERO {
-            tf.rotation = Transform::default().looking_to(look_dir, Vec3::Y).rotation;
+        if let Some(rotation) = rotation {
+            tf.rotation = rotation;
         }
+    }
+}
+
+/// The camera line follows the mode and the nearest peer.
+fn update_camera_line(
+    flight_camera: Res<FlightCamera>,
+    peers: Res<PeerTargets>,
+    mut line: Query<(&mut Text, &mut TextColor), With<CameraLine>>,
+) {
+    let Ok((mut text, mut color)) = line.single_mut() else {
+        return;
+    };
+    let nearest = peers.nearest().map(|p| (p.player.as_str(), p.range));
+    let wanted = camera_line(&flight_camera, nearest);
+    if text.0 != wanted {
+        text.0 = wanted;
+    }
+    let wanted_color = if flight_camera.target_view {
+        TARGET_COLOR
+    } else {
+        HELP_COLOR
+    };
+    if color.0 != wanted_color {
+        color.0 = wanted_color;
     }
 }
 
@@ -900,5 +991,173 @@ mod tests {
         assert!(watched.iter().all(|(id, _)| id.is_some()), "{watched:?}");
         let pairs = crate::schedule_check::on_watched(&conflicts, &watched);
         assert!(pairs.is_empty(), "unordered pairs on {pairs:?}");
+    }
+
+    /// The camera input system reads the devices: a right drag turns the chase view, Tab toggles the
+    /// target view.
+    #[test]
+    fn camera_input_reads_the_mouse_and_keys() {
+        use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .init_resource::<GamepadMap>()
+            .init_resource::<ChaseLook>()
+            .init_resource::<FlightCamera>()
+            .add_systems(Update, flight_camera_input);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::new(50.0, 0.0);
+        app.update();
+        assert!((app.world().resource::<ChaseLook>().yaw - 0.5).abs() < 1e-6);
+        assert!(!app.world().resource::<FlightCamera>().target_view);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Tab);
+        app.update();
+        assert!(app.world().resource::<FlightCamera>().target_view);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Right);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.world_mut().resource_mut::<FlightCamera>().target_view = false;
+        app.update();
+        let yaw = app.world().resource::<ChaseLook>().yaw;
+        assert!((yaw - 0.5).abs() < 1e-6, "no button held, no turn: {yaw}");
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Middle);
+        app.update();
+        let yaw = app.world().resource::<ChaseLook>().yaw;
+        assert!((yaw - 1.0).abs() < 1e-6, "middle drag turns too: {yaw}");
+    }
+
+    /// The camera line follows the mode and names the nearest peer, in the target colour.
+    #[test]
+    fn the_camera_line_follows_the_mode() {
+        let mut app = App::new();
+        app.init_resource::<FlightCamera>()
+            .init_resource::<PeerTargets>()
+            .add_systems(Update, update_camera_line);
+        let line = app
+            .world_mut()
+            .spawn((Text::new(String::new()), TextColor(HELP_COLOR), CameraLine))
+            .id();
+        app.update();
+        let read = |app: &App| {
+            let world = app.world();
+            (
+                world.get::<Text>(line).unwrap().0.clone(),
+                world.get::<TextColor>(line).unwrap().0,
+            )
+        };
+        assert!(read(&app).0.starts_with("camera: chase"));
+        assert_eq!(read(&app).1, HELP_COLOR);
+        app.world_mut().resource_mut::<FlightCamera>().target_view = true;
+        app.world_mut()
+            .resource_mut::<PeerTargets>()
+            .0
+            .push(crate::net::PeerTarget {
+                vessel_id: "v".into(),
+                player: "bravo".into(),
+                who: "bravo · bob".into(),
+                state: "parked".into(),
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                range: 850.0,
+                closing: 0.0,
+            });
+        app.update();
+        let (text, color) = read(&app);
+        assert!(text.starts_with("camera: TARGET bravo 850 m"), "{text}");
+        assert_eq!(color, TARGET_COLOR);
+    }
+
+    /// The HUD laid out headless: the camera line sits over the help line in the bottom-left, both
+    /// inside the window and clear of each other and of the telemetry block, the help line where it
+    /// was before the camera line (bottom 10 px, left 12 px).
+    #[test]
+    fn the_camera_and_help_lines_fit_and_keep_the_help_line_in_place() {
+        use crate::ui_layout::{fits, headless_ui_app, overlap, rect};
+        // A full telemetry block, as `update_hud` writes it with two missions.
+        let telemetry = [
+            "scenario: Play — fly by hand",
+            "phase:    FLIGHT",
+            "throttle: [##########] 100%",
+            "fuel:     [##########]   4858 kg",
+            "power:    [##########]   116 / 120",
+            "\u{0394}v:          1366 m/s",
+            "G-force:    1.6 g",
+            "altitude: 12 m",
+            "v-speed:      +12 m/s",
+            "speed:       12.0 m/s",
+            "orbit:    suborbital  apoapsis 22 m",
+            "energy:     -62.67 MJ/kg",
+            "medium:   atmosphere   tilt 0\u{00b0}   SAS hold (recap)",
+            "control:  avail tunable  sel auto  eff tunable   autopilot off   gains kp=8/kd=6",
+            "missions:",
+            "  Reach space — active (40%)",
+            "  Land safely — pending (0%)",
+        ]
+        .join("\n");
+        for (w, h) in [(1280_u32, 720_u32), (1080, 720)] {
+            let mut app = headless_ui_app(w, h);
+            app.add_systems(Startup, |mut commands: Commands| {
+                spawn_hud_text(&mut commands, "Play — fly by hand");
+            });
+            app.update();
+            let world = app.world_mut();
+            let hud = world
+                .query_filtered::<Entity, With<Hud>>()
+                .single(world)
+                .expect("the telemetry block");
+            world.get_mut::<Text>(hud).unwrap().0 = telemetry.clone();
+            for _ in 0..2 {
+                app.update();
+            }
+            let world = app.world_mut();
+            let camera = world
+                .query_filtered::<Entity, With<CameraLine>>()
+                .single(world)
+                .expect("the camera line");
+            let help = world
+                .query_filtered::<Entity, With<HelpLine>>()
+                .single(world)
+                .expect("the help line");
+            let (c, hl, t) = (rect(&app, camera), rect(&app, help), rect(&app, hud));
+            for (name, r) in [("camera line", c), ("help line", hl), ("telemetry", t)] {
+                assert!(
+                    r.width() > 0.0 && r.height() > 0.0,
+                    "{name} laid out: {r:?}"
+                );
+                assert!(fits(r, w, h), "{w}x{h}: {name} {r:?}");
+            }
+            assert!(
+                !overlap(c, hl),
+                "{w}x{h}: camera line {c:?} on help line {hl:?}"
+            );
+            assert!(
+                !overlap(c, t),
+                "{w}x{h}: camera line {c:?} on telemetry {t:?}"
+            );
+            assert!(
+                c.max.y <= hl.min.y,
+                "{w}x{h}: camera line {c:?} above help {hl:?}"
+            );
+            assert!(
+                (hl.max.y - (h as f32 - 10.0)).abs() < 0.5 && (hl.min.x - 12.0).abs() < 0.5,
+                "{w}x{h}: help line {hl:?}"
+            );
+        }
     }
 }

@@ -432,3 +432,539 @@ fn smoothed_pose_snaps_then_converges() {
         "converged: {p3}"
     );
 }
+
+/// A 4-voxel column: dry centre of mass (0.5, 2, 0.5) in its lattice.
+fn column() -> VoxelCraft {
+    use sounding_sim::voxel::{Material, Voxel};
+    let mut voxels = VoxelCraft::new(1.0);
+    for y in 0..4 {
+        voxels.voxels.push(Voxel {
+            cell: IVec3::new(0, y, 0),
+            material: Material::COMPOSITE,
+        });
+    }
+    voxels
+}
+
+fn peer_view(world: DVec3) -> PeerView {
+    let record =
+        assemble_record_parts("s", "S", world, &column(), 1.0, "peer", "bravo", true, None);
+    PeerView { record, stale: 0.0 }
+}
+
+/// WI 2975: a ghost is placed like the own craft — rebased by the floating origin, its skin at
+/// `−dry_com` from the peer's body position — so it is drawn where the peer is.
+#[test]
+fn a_ghost_is_drawn_where_its_peer_is() {
+    use crate::floating_origin::{AnchorCamera, FloatingOriginPlugin};
+    use bevy::ecs::system::RunSystemOnce;
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        bevy::asset::AssetPlugin::default(),
+        bevy::transform::TransformPlugin,
+    ))
+    .init_asset::<Mesh>()
+    .init_asset::<Image>()
+    .init_asset::<StandardMaterial>()
+    .add_plugins(FloatingOriginPlugin);
+    app.world_mut().spawn((
+        Transform::default(),
+        WorldPlacement(WorldPos::new(
+            FrameId::CENTRAL_BODY,
+            DVec3::new(500.0, 30.0, -200.0),
+        )),
+        AnchorCamera,
+    ));
+    let radius = 1000.0;
+    let view = peer_view(DVec3::new(100.0, radius + 10.0, 50.0));
+    let com = column().mass_properties().unwrap().center_of_mass.as_vec3();
+    assert_eq!(com, Vec3::new(0.5, 2.0, 0.5));
+    app.world_mut()
+        .run_system_once(
+            move |mut commands: Commands,
+                  assets: Res<AssetServer>,
+                  mut meshes: ResMut<Assets<Mesh>>,
+                  mut materials: ResMut<Assets<StandardMaterial>>| {
+                spawn_ghost(
+                    &mut commands,
+                    &view,
+                    1.0,
+                    radius,
+                    &assets,
+                    &mut meshes,
+                    &mut materials,
+                );
+            },
+        )
+        .unwrap();
+    app.update();
+    app.update();
+    let world = app.world_mut();
+    let (root, root_tf, children) = world
+        .query::<(Entity, &Transform, &Children)>()
+        .iter(world)
+        .find(|(e, ..)| world.get::<NetGhost>(*e).is_some())
+        .map(|(e, tf, c)| (e, *tf, c.iter().collect::<Vec<_>>()))
+        .expect("the ghost");
+    assert_eq!(
+        root_tf.translation,
+        Vec3::new(-400.0, 10.0, 250.0),
+        "the ghost {root:?} is rebased by the anchor"
+    );
+    assert!(!children.is_empty(), "the ghost has its skin");
+    for child in children {
+        let at = world.get::<GlobalTransform>(child).unwrap().translation();
+        assert!(
+            (at - (root_tf.translation - com)).length() < 1e-4,
+            "skin at {at}, root at {}",
+            root_tf.translation
+        );
+    }
+}
+
+/// WI 2975: the ghost and peer-target systems, from a snapshot set by hand: the ghost spawns at the
+/// rails placement and moves to its presence as a placement the floating origin rebases; its target
+/// carries where it is drawn and the presence's velocity; it leaves with its view.
+#[test]
+fn ghosts_and_targets_follow_the_snapshot() {
+    use crate::floating_origin::FloatingOriginPlugin;
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        bevy::asset::AssetPlugin::default(),
+        bevy::transform::TransformPlugin,
+    ))
+    .init_asset::<Mesh>()
+    .init_asset::<Image>()
+    .init_asset::<StandardMaterial>()
+    .add_plugins(FloatingOriginPlugin)
+    .init_resource::<NetSnapshot>()
+    .init_resource::<NetSessionNames>()
+    .init_resource::<PeerTargets>()
+    .add_systems(Update, (net_ghosts, net_peer_targets).chain());
+    app.world_mut().spawn((
+        Transform::default(),
+        WorldPlacement(WorldPos::new(
+            FrameId::CENTRAL_BODY,
+            DVec3::new(500.0, 30.0, -200.0),
+        )),
+        AnchorCamera,
+    ));
+    let radius = 1000.0;
+    let view = peer_view(DVec3::new(100.0, radius + 10.0, 50.0));
+    let snapshot = |presences: Vec<(String, PresenceState)>, views: Vec<PeerView>| {
+        NetSnapshot(Some(PeerSnapshot {
+            t: 1.0,
+            surface_radius: radius,
+            own: DVec3::new(100.0, 10.0, -50.0),
+            own_vel: DVec3::new(0.0, 0.0, 20.0),
+            views,
+            presences,
+        }))
+    };
+    let only_target = |app: &App| {
+        let targets = &app.world().resource::<PeerTargets>().0;
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        targets[0].clone()
+    };
+    let ghost = |app: &mut App| {
+        let world = app.world_mut();
+        world
+            .query_filtered::<(&WorldPlacement, &Transform), With<NetGhost>>()
+            .single(world)
+            .map(|(p, t)| (p.0.pos, t.translation))
+            .expect("one ghost")
+    };
+
+    app.insert_resource(snapshot(vec![], vec![view.clone()]));
+    app.update();
+    let rails = only_target(&app);
+    assert_eq!(rails.position, DVec3::new(100.0, 10.0, 50.0));
+    assert_eq!((rails.range, rails.closing), (100.0, 20.0));
+    app.update();
+    assert_eq!(
+        ghost(&mut app),
+        (
+            DVec3::new(100.0, 10.0, 50.0),
+            Vec3::new(-400.0, 10.0, 250.0)
+        )
+    );
+
+    let presence = PresenceState {
+        position: DVec3::new(130.0, radius + 10.0, 50.0),
+        velocity: DVec3::new(0.0, 0.0, -10.0),
+        attitude: DQuat::IDENTITY,
+        angular_velocity: DVec3::ZERO,
+        stale: 0.0,
+        frozen: false,
+        stamp: 1.0,
+    };
+    app.insert_resource(snapshot(
+        vec![("peer".to_string(), presence)],
+        vec![view.clone()],
+    ));
+    app.update();
+    assert_eq!(
+        ghost(&mut app),
+        (
+            DVec3::new(130.0, 10.0, 50.0),
+            Vec3::new(-370.0, 10.0, 250.0)
+        )
+    );
+    let live = only_target(&app);
+    assert_eq!(live.position, DVec3::new(130.0, 10.0, 50.0));
+    assert_eq!(live.velocity, DVec3::new(0.0, 0.0, -10.0));
+    // Gap (30, 0, 100), relative velocity (0, 0, −30): closing 3000 / 104.403 m.
+    assert!((live.closing - 28.735).abs() < 1e-3, "{live:?}");
+    assert!(live.state.ends_with("· engaged"), "{live:?}");
+    assert_eq!(
+        (live.player.as_str(), live.who.as_str()),
+        ("bravo", "S · bravo")
+    );
+
+    app.insert_resource(snapshot(vec![], vec![]));
+    app.update();
+    let world = app.world_mut();
+    assert_eq!(world.query::<&NetGhost>().iter(world).count(), 0);
+    assert!(app.world().resource::<PeerTargets>().0.is_empty());
+}
+
+/// WI 2975: the pose the update path writes is a pad-local placement — from the presence when one
+/// exists, else from the rails record — never a render translation.
+#[test]
+fn a_ghost_pose_is_a_pad_local_placement() {
+    let radius = 6.0e6;
+    let view = peer_view(DVec3::new(7.0, radius + 3.0, -2.0));
+    let state = PresenceState {
+        position: DVec3::new(100.0, radius + 10.0, 50.0),
+        velocity: DVec3::ZERO,
+        attitude: DQuat::from_rotation_z(0.3),
+        angular_velocity: DVec3::ZERO,
+        stale: 0.0,
+        frozen: false,
+        stamp: 0.0,
+    };
+    let (at, rotation, smoothed) = ghost_pose(None, &view, Some(&state), 1.0, radius, 0.016);
+    assert_eq!(at.pos, DVec3::new(100.0, 10.0, 50.0));
+    assert!(rotation.angle_between(Quat::from_rotation_z(0.3)) < 1e-5);
+    assert!(smoothed.is_some());
+    let (at, rotation, smoothed) = ghost_pose(smoothed, &view, None, 1.0, radius, 0.016);
+    assert_eq!(at.pos, DVec3::new(7.0, 3.0, -2.0));
+    assert_eq!(rotation, Quat::IDENTITY);
+    assert!(smoothed.is_none());
+}
+
+/// WI 2975: a rails peer's velocity — zero for a surface fix, the orbit's on a conic.
+#[test]
+fn rails_velocity_is_zero_on_a_fix_and_the_orbits_on_a_conic() {
+    let fix = peer_view(DVec3::new(0.0, 6.0e6, 0.0)).record;
+    assert_eq!(rails_velocity(&fix, 10.0), DVec3::ZERO);
+    let body = sounding_sim::sim::CentralBody::EARTHLIKE;
+    let orbit = sounding_sim::orbit::Orbit::from_state(
+        body.mu,
+        bevy::math::DVec2::new(body.radius + 200_000.0, 0.0),
+        bevy::math::DVec2::new(0.0, 8_000.0),
+        0.0,
+    )
+    .unwrap();
+    let conic = VesselRecord::from_rails(
+        "c",
+        "C",
+        "alice",
+        0.0,
+        FrameId::CENTRAL_BODY,
+        orbit,
+        fix.structure.clone(),
+    );
+    let t = 600.0;
+    let v = orbit.position_velocity(t).1;
+    let want = DVec3::new(v.x, v.y, 0.0);
+    let got = rails_velocity(&conic, t);
+    assert!(
+        (got - want).length() < 1e-3 * want.length(),
+        "{got} against {want}"
+    );
+}
+
+fn target(id: &str, position: DVec3, range: f64) -> PeerTarget {
+    PeerTarget {
+        vessel_id: id.into(),
+        player: id.into(),
+        who: format!("{id} · {id}"),
+        state: "flying · last seen t+0s".into(),
+        position,
+        velocity: DVec3::ZERO,
+        range,
+        closing: 0.0,
+    }
+}
+
+#[test]
+fn the_nearest_peer_is_the_closest_then_the_smaller_id() {
+    let targets = PeerTargets(vec![
+        target("b", DVec3::ZERO, 300.0),
+        target("c", DVec3::ZERO, 120.0),
+        target("a", DVec3::ZERO, 120.0),
+    ]);
+    assert_eq!(targets.nearest().map(|t| t.vessel_id.as_str()), Some("a"));
+    assert!(PeerTargets::default().nearest().is_none());
+}
+
+/// The markers in a 1280×720 window from `PeerTargets` set by hand, with a camera at the pad-local
+/// origin looking down −Z.
+mod markers {
+    use super::*;
+    use crate::ui_layout::{fits, headless_ui_app, rect};
+
+    fn marker_app(w: u32, h: u32, with_camera: bool) -> App {
+        let mut app = headless_ui_app(w, h);
+        app.init_resource::<PeerTargets>()
+            .add_systems(Update, net_markers);
+        if with_camera {
+            app.world_mut().spawn((
+                Camera3d::default(),
+                Camera {
+                    order: 1,
+                    ..default()
+                },
+                Transform::default(),
+                WorldPlacement(WorldPos::new(FrameId::CENTRAL_BODY, DVec3::ZERO)),
+                AnchorCamera,
+            ));
+        }
+        app
+    }
+
+    fn set(app: &mut App, targets: Vec<PeerTarget>) {
+        app.world_mut().resource_mut::<PeerTargets>().0 = targets;
+        app.update();
+    }
+
+    fn marker(app: &mut App, id: &str) -> Option<(Entity, Visibility)> {
+        let world = app.world_mut();
+        world
+            .query::<(Entity, &PeerMarker, &Visibility)>()
+            .iter(world)
+            .find(|(_, m, _)| m.vessel_id == id)
+            .map(|(e, _, v)| (e, *v))
+    }
+
+    fn marker_box(app: &mut App, root: Entity) -> Entity {
+        let world = app.world_mut();
+        world
+            .get::<Children>(root)
+            .expect("the marker's parts")
+            .iter()
+            .find(|c| world.get::<PeerMarkerBox>(*c).is_some())
+            .expect("the box")
+    }
+
+    fn label(app: &mut App, root: Entity) -> String {
+        let world = app.world_mut();
+        let child = world
+            .get::<Children>(root)
+            .unwrap()
+            .iter()
+            .find(|c| world.get::<PeerMarkerLabel>(*c).is_some())
+            .expect("the label");
+        world.get::<Text>(child).unwrap().0.clone()
+    }
+
+    fn pointer(app: &mut App) -> (Entity, String, Visibility) {
+        let world = app.world_mut();
+        world
+            .query_filtered::<(Entity, &Text, &Visibility), With<PeerPointer>>()
+            .single(world)
+            .map(|(e, t, v)| (e, t.0.clone(), *v))
+            .expect("the pointer")
+    }
+
+    #[test]
+    fn a_peer_in_view_is_boxed_where_it_is_and_labelled() {
+        let mut app = marker_app(1280, 720, true);
+        let mut a = target("a", DVec3::new(0.0, 0.0, -100.0), 1_240.0);
+        a.closing = 45.2;
+        set(&mut app, vec![a]);
+        let (root, visibility) = marker(&mut app, "a").expect("a's marker");
+        assert_eq!(visibility, Visibility::Visible);
+        let b = marker_box(&mut app, root);
+        let centre = rect(&app, b).center();
+        assert!(
+            (centre - Vec2::new(640.0, 360.0)).length() < 1.0,
+            "box at {centre}"
+        );
+        assert_eq!(
+            label(&mut app, root),
+            "1.24 km · closing 45 m/s\na · a\nflying · last seen t+0s"
+        );
+        let (_, _, pointer_visibility) = pointer(&mut app);
+        assert_eq!(pointer_visibility, Visibility::Hidden);
+    }
+
+    /// Markers project from the camera's pose as the scene set it, and follow it when it moves.
+    #[test]
+    fn markers_follow_the_cameras_pose() {
+        let mut app = marker_app(1280, 720, true);
+        // The camera 20 m left of the pad-local origin: a peer 100 m ahead of the origin is right of
+        // centre (x = 640 + 0.2/(t·a)·640).
+        let world = app.world_mut();
+        let camera = world
+            .query_filtered::<Entity, With<AnchorCamera>>()
+            .single(world)
+            .unwrap();
+        world
+            .entity_mut(camera)
+            .insert(WorldPlacement(WorldPos::new(
+                FrameId::CENTRAL_BODY,
+                DVec3::new(-20.0, 0.0, 0.0),
+            )));
+        let a = target("a", DVec3::new(0.0, 0.0, -100.0), 100.0);
+        set(&mut app, vec![a.clone()]);
+        let (root, visibility) = marker(&mut app, "a").expect("a's marker");
+        assert_eq!(visibility, Visibility::Visible);
+        let marker_box = marker_box(&mut app, root);
+        let centre = rect(&app, marker_box).center();
+        assert!(
+            (centre - Vec2::new(813.82, 360.0)).length() < 1.0,
+            "box at {centre}"
+        );
+        // Turned 0.1 rad to the left, the camera sees the peer further right: view (29.88, 0, −97.50).
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(Transform::from_rotation(Quat::from_rotation_y(0.1)));
+        set(&mut app, vec![a]);
+        let centre = rect(&app, marker_box).center();
+        assert!(
+            (centre - Vec2::new(906.37, 360.0)).length() < 1.0,
+            "box at {centre}"
+        );
+    }
+
+    /// A marker right of centre puts its label on its left, inside the window.
+    #[test]
+    fn a_marker_right_of_centre_labels_to_its_left() {
+        let mut app = marker_app(1280, 720, true);
+        // 30 m right at 100 m ahead: x = 640 + 0.3/(t·a)·640 ≈ 900.
+        set(
+            &mut app,
+            vec![target("a", DVec3::new(30.0, 0.0, -100.0), 100.0)],
+        );
+        let (root, _) = marker(&mut app, "a").expect("a's marker");
+        let marker_box = marker_box(&mut app, root);
+        let b = rect(&app, marker_box);
+        assert!((b.center().x - 900.7).abs() < 1.5, "box at {b:?}");
+        let world = app.world_mut();
+        let text = world
+            .get::<Children>(root)
+            .unwrap()
+            .iter()
+            .find(|c| world.get::<PeerMarkerLabel>(*c).is_some())
+            .unwrap();
+        let l = rect(&app, text);
+        assert!(l.max.x <= b.min.x, "label {l:?} left of box {b:?}");
+    }
+
+    #[test]
+    fn the_nearest_peer_off_screen_gets_the_pointer_instead() {
+        let mut app = marker_app(1280, 720, true);
+        set(
+            &mut app,
+            vec![target("a", DVec3::new(0.0, 0.0, -100.0), 100.0)],
+        );
+        set(
+            &mut app,
+            vec![target("a", DVec3::new(0.0, 0.0, 100.0), 100.0)],
+        );
+        app.update();
+        assert_eq!(marker(&mut app, "a").unwrap().1, Visibility::Hidden);
+        let (p, text, visibility) = pointer(&mut app);
+        assert_eq!(visibility, Visibility::Visible);
+        assert!(text.starts_with("↓ a "), "{text}");
+        // The edge point sits 64 px above the bottom, clear of the camera and help lines.
+        let r = rect(&app, p);
+        assert!((r.max.y - 656.0).abs() < 0.5, "pointer at {r:?}");
+    }
+
+    #[test]
+    fn several_peers_each_get_a_marker_and_the_pointer_follows_the_nearest() {
+        let mut app = marker_app(1280, 720, true);
+        let a = target("a", DVec3::new(0.0, 0.0, -300.0), 300.0);
+        set(
+            &mut app,
+            vec![a.clone(), target("b", DVec3::new(0.0, 0.0, -100.0), 100.0)],
+        );
+        assert_eq!(marker(&mut app, "a").unwrap().1, Visibility::Visible);
+        assert_eq!(marker(&mut app, "b").unwrap().1, Visibility::Visible);
+        assert_eq!(pointer(&mut app).2, Visibility::Hidden);
+        set(
+            &mut app,
+            vec![a.clone(), target("b", DVec3::new(0.0, 0.0, 100.0), 100.0)],
+        );
+        assert_eq!(marker(&mut app, "a").unwrap().1, Visibility::Visible);
+        assert_eq!(marker(&mut app, "b").unwrap().1, Visibility::Hidden);
+        let (_, text, visibility) = pointer(&mut app);
+        assert_eq!(visibility, Visibility::Visible);
+        assert!(text.contains(" b "), "{text}");
+        set(&mut app, vec![a]);
+        assert!(marker(&mut app, "b").is_none(), "b's marker leaves with it");
+        assert_eq!(pointer(&mut app).2, Visibility::Hidden);
+    }
+
+    #[test]
+    fn without_a_camera_nothing_is_marked() {
+        let mut app = marker_app(1280, 720, false);
+        set(
+            &mut app,
+            vec![target("a", DVec3::new(0.0, 0.0, -100.0), 100.0)],
+        );
+        let world = app.world_mut();
+        assert_eq!(world.query::<&PeerMarker>().iter(world).count(), 0);
+        assert_eq!(world.query::<&PeerPointer>().iter(world).count(), 0);
+    }
+
+    /// The pointer with its longest text stays inside the window at every edge, and a marker at the
+    /// centre with the longest label does too.
+    #[test]
+    fn the_pointer_and_markers_fit_the_window() {
+        for (w, h) in [(1280, 720), (1080, 720)] {
+            let mut app = marker_app(w, h, true);
+            let name = "a-twenty-four-char-name!";
+            assert_eq!(name.chars().count(), 24);
+            let long = |position: DVec3| PeerTarget {
+                player: name.into(),
+                who: format!("{name} · {name}"),
+                state: "flying · last seen t+9999s · engaged (frozen t+99s)".into(),
+                closing: 9_999.0,
+                ..target("p", position, 999_000.0)
+            };
+            for (x, y) in [
+                (1.0, 0.0),
+                (1.0, 1.0),
+                (0.0, 1.0),
+                (-1.0, 1.0),
+                (-1.0, 0.0),
+                (-1.0, -1.0),
+                (0.0, -1.0),
+                (1.0, -1.0),
+            ] {
+                set(&mut app, vec![long(DVec3::new(x, y, 0.0) * 1_000.0)]);
+                app.update();
+                let (p, text, visibility) = pointer(&mut app);
+                assert_eq!(visibility, Visibility::Visible, "({x}, {y})");
+                assert!(text.contains("999 km · closing 9999 m/s"), "{text}");
+                let r = rect(&app, p);
+                assert!(fits(r, w, h), "{w}x{h} ({x}, {y}): pointer {r:?}");
+                assert!(
+                    r.max.y <= h as f32 - 64.0 + 0.5,
+                    "{w}x{h} ({x}, {y}): pointer {r:?} on the bottom lines"
+                );
+            }
+            set(&mut app, vec![long(DVec3::new(0.0, 0.0, -100.0))]);
+            app.update();
+            let (root, _) = marker(&mut app, "p").expect("the marker");
+            let r = rect(&app, root);
+            assert!(fits(r, w, h), "{w}x{h}: marker {r:?}");
+        }
+    }
+}

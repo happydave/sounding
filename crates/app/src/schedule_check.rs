@@ -233,6 +233,30 @@ mod tests {
         );
     }
 
+    /// The net adapter's systems, which `NetPlugin` adds only when the environment configures it, run
+    /// beside the scenario scene: the pair leaves no order to the executor and every system has a place.
+    #[test]
+    fn the_scenario_scene_with_the_net_adapter_leaves_no_order_to_the_executor() {
+        let scenario = Scene::Scenario("content/scenarios/play.ron");
+        let mut app = scene_app(scenario);
+        crate::net::add_net_systems(&mut app);
+        let pairs = describe_unordered_conflicts(&mut app);
+        assert!(
+            pairs.is_empty(),
+            "{} unordered conflicting pairs\n  {}\n(names print with `--features bevy/debug`)",
+            pairs.len(),
+            pairs.join("\n  ")
+        );
+        let mut app = scene_app(scenario);
+        crate::net::add_net_systems(&mut app);
+        let unplaced = unplaced_systems(&mut app);
+        assert!(
+            unplaced.is_empty(),
+            "outside `SimSystems`: {}",
+            unplaced.join(", ")
+        );
+    }
+
     /// Every `Update` system has a place in the frame order, including one that
     /// shares no data yet, which the conflict test cannot see.
     #[test]

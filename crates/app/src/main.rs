@@ -75,6 +75,7 @@ mod net;
 mod overlay;
 mod parts;
 mod pause;
+mod peer_marker;
 mod planet;
 mod replay;
 mod rover_scene;

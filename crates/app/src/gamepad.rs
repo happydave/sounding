@@ -68,6 +68,8 @@ pub struct GamepadMap {
     pub pause: GamepadButton,
     /// Return to the workshop build view (Select).
     pub back: GamepadButton,
+    /// Toggle the flight scene's target view (right-stick click).
+    pub target_toggle: GamepadButton,
 }
 
 impl Default for GamepadMap {
@@ -93,6 +95,7 @@ impl Default for GamepadMap {
             // `Select` is the Xbox "Back/View" button; `Start` is "Menu".
             pause: GamepadButton::Start,
             back: GamepadButton::Select,
+            target_toggle: GamepadButton::RightThumb,
         }
     }
 }
@@ -134,6 +137,7 @@ impl GamepadMap {
             zoom_out: pad.pressed(self.cam_zoom_out),
             pause: pad.just_pressed(self.pause),
             back: pad.just_pressed(self.back),
+            target_toggle: pad.just_pressed(self.target_toggle),
         }
     }
 }
@@ -178,6 +182,8 @@ pub struct PadSample {
     pub pause: bool,
     /// Back-to-workshop pressed this frame.
     pub back: bool,
+    /// Target-view toggle pressed this frame.
+    pub target_toggle: bool,
 }
 
 impl PadSample {
@@ -320,6 +326,17 @@ mod tests {
         assert_ne!(m.brake, m.sas_toggle);
         assert_ne!(m.steer, m.pitch);
         assert_ne!(m.pause, m.back);
+        // The flight scene reads the target toggle beside these.
+        for other in [
+            m.sas_toggle,
+            m.throttle_max,
+            m.throttle_zero,
+            m.yaw_left,
+            m.yaw_right,
+            m.pause,
+        ] {
+            assert_ne!(m.target_toggle, other);
+        }
     }
 
     #[test]
