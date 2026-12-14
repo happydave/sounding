@@ -261,3 +261,28 @@ fn record_actions(
 fn pending_on_frame_6(frame: Res<FrameCount>, mut readiness: ResMut<Readiness>) {
     readiness.report("test-source", u32::from(frame.0 == 6));
 }
+
+/// No plugin group the app builds opens an audio device (WI 2974): `AudioPlugin` is a member, disabled.
+#[test]
+fn no_plugin_group_enables_audio() {
+    use bevy::audio::AudioPlugin;
+    for (name, group) in [
+        ("launch", crate::launch_plugins(None)),
+        ("capture launch", crate::launch_plugins(Some((64, 64)))),
+    ] {
+        assert!(
+            group.contains::<AudioPlugin>(),
+            "{name}: no AudioPlugin member"
+        );
+        assert!(
+            !group.enabled::<AudioPlugin>(),
+            "{name}: AudioPlugin enabled"
+        );
+    }
+    let app = crate::ui_layout::headless_ui_app(64, 64);
+    assert!(app.is_plugin_added::<bevy::window::WindowPlugin>());
+    assert!(
+        !app.is_plugin_added::<AudioPlugin>(),
+        "UI test app: AudioPlugin added"
+    );
+}

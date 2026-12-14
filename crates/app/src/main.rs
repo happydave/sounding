@@ -31,6 +31,8 @@
 //! shown, so the companion still works. Per-scene controls are documented in
 //! `editor.rs` and `planet.rs`.
 
+use bevy::app::PluginGroupBuilder;
+use bevy::audio::AudioPlugin;
 use bevy::math::DVec2;
 use bevy::prelude::*;
 use sounding_sim::command::FlightControlPlugin;
@@ -237,11 +239,11 @@ fn main() {
     app.init_resource::<craft_library::CurrentCraftName>();
     match capture {
         Some(plan) => {
-            app.add_plugins(capture::default_plugins(plan.size))
+            app.add_plugins(launch_plugins(Some(plan.size)))
                 .add_plugins(capture::CapturePlugin { plan });
         }
         None => {
-            app.add_plugins(DefaultPlugins);
+            app.add_plugins(launch_plugins(None));
         }
     }
     add_shared_plugins(&mut app, bus::DEFAULT_PORT);
@@ -257,6 +259,21 @@ fn main() {
             AppExit::Success => 0,
             AppExit::Error(code) => i32::from(code.get()),
         });
+    }
+}
+
+/// `DefaultPlugins` without audio output. Sounding plays no sound, and `AudioPlugin` opens an output
+/// device while the app is built: with no sound server reachable, rodio falls back to the first raw
+/// device that opens, such as a GPU's HDMI audio (WI 2974).
+pub(crate) fn app_plugins() -> PluginGroupBuilder {
+    DefaultPlugins.build().disable::<AudioPlugin>()
+}
+
+/// The plugin group for a launch: the capture lane's off-screen group at `capture_size`, or the app's.
+pub(crate) fn launch_plugins(capture_size: Option<(u32, u32)>) -> PluginGroupBuilder {
+    match capture_size {
+        Some(size) => capture::default_plugins(size),
+        None => app_plugins(),
     }
 }
 

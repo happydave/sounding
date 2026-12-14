@@ -45,8 +45,9 @@ live in the project's `tickets` repository under `docs/projects/sounding/`.
 - A modern Rust toolchain via [rustup](https://rustup.rs) (stable; developed on
   1.99). A distro `rustc` may be too old for Bevy 0.20 (MSRV 1.97.1).
 - For the **windowed app** on Linux, Bevy's system libraries — at minimum
-  `libwayland-dev` and `libxkbcommon-dev`; audio/gamepad support may also need
-  `libasound2-dev` and `libudev-dev`. The headless core needs none of these.
+  `libwayland-dev` and `libxkbcommon-dev`; gamepad support and linking Bevy's audio crate may also need
+  `libasound2-dev` and `libudev-dev`. The headless core needs none of these. The app plays no sound and
+  builds without Bevy's audio output (WI 2974), so it opens no audio device at launch.
 
 ## Build, run, test
 

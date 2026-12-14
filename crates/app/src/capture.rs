@@ -171,10 +171,10 @@ pub fn plan_from_env() -> Option<Result<CapturePlan, PlanError>> {
     )
 }
 
-/// `DefaultPlugins` with winit disabled, a handle-less primary window of `size`, and
-/// synchronous pipeline compilation.
+/// The app's plugins (`crate::app_plugins`) with winit disabled, a handle-less primary window of
+/// `size`, and synchronous pipeline compilation.
 pub fn default_plugins(size: (u32, u32)) -> PluginGroupBuilder {
-    DefaultPlugins
+    crate::app_plugins()
         .set(WindowPlugin {
             primary_window: Some(Window {
                 resolution: WindowResolution::new(size.0, size.1).with_scale_factor_override(1.0),
