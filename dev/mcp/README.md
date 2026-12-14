@@ -41,7 +41,12 @@ curl -s -X POST http://127.0.0.1:8787/command -d '{"SetPaused": true}'
 
 ```sh
 python3 dev/mcp/test_bridge.py   # spins a stub bus, drives the bridge over stdio
+python3 -m unittest discover -s dev/mcp -p test_screenshot.py   # get_screenshot's wait (a gate)
 ```
+
+`get_screenshot` returns a capture only once the file is a whole PNG (`dev/pngwhole.py`, shared with
+`dev/mp_e2e.py`): Bevy creates the file before it encodes into it. A capture that is not whole within
+5 s comes back as an error (WI 3069).
 
 ## Register it with Claude — **user step (not done automatically)**
 

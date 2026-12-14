@@ -8,16 +8,32 @@ two tools actually proxy to `GET /telemetry` and `POST /command`.
 Run: ``python3 dev/mcp/test_bridge.py`` (stdlib only; exits non-zero on failure).
 """
 
+import base64
 import json
 import subprocess
 import sys
 import tempfile
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 BRIDGE = Path(__file__).with_name("sounding_mcp.py")
 SHOT_PATH = str(Path(tempfile.gettempdir()) / "sounding-mcp-selftest-shot.png")
+
+
+def _chunk(kind, data):
+    body = kind + data
+    return len(data).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
+
+
+# A whole 1x1 PNG: the bridge returns a capture only once it is one (WI 3069).
+SHOT_PNG = (
+    b"\x89PNG\r\n\x1a\n"
+    + _chunk(b"IHDR", (1).to_bytes(4, "big") * 2 + bytes([8, 2, 0, 0, 0]))
+    + _chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+    + _chunk(b"IEND", b"")
+)
 
 received = {"posts": []}
 
@@ -38,9 +54,9 @@ class StubBus(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/screenshot":
-            # Write a fake PNG so the bridge's poll-and-read path can be exercised without a window.
+            # Write a PNG so the bridge's poll-and-read path can be exercised without a window.
             with open(SHOT_PATH, "wb") as f:
-                f.write(b"\x89PNG\r\n\x1a\nfake")
+                f.write(SHOT_PNG)
             body = json.dumps({"ok": True, "path": SHOT_PATH}).encode("utf-8")
             self.send_response(200)
             self.end_headers()
@@ -74,7 +90,11 @@ def main():
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
-        env={"SOUNDING_BUS_URL": f"http://127.0.0.1:{port}", "PATH": "/usr/bin:/bin"},
+        env={
+            "SOUNDING_BUS_URL": f"http://127.0.0.1:{port}",
+            "PATH": "/usr/bin:/bin",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
     )
     try:
         init = rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -132,6 +152,7 @@ def main():
         )
         block = shot["result"]["content"][0]
         assert block["type"] == "image" and block["mimeType"] == "image/png", block
+        assert base64.b64decode(block["data"]) == SHOT_PNG, "the image is not the PNG the stub wrote"
 
         hist = rpc(
             proc,

@@ -36,10 +36,18 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+# pngwhole is in dev/, shared with mp_e2e.py; appended, so no dev/ module shadows a standard one.
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from pngwhole import png_whole  # noqa: E402
 
 BUS_URL = os.environ.get("SOUNDING_BUS_URL", "http://127.0.0.1:8787")
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "sounding-mcp", "version": "0.1.0"}
+# Seconds a capture has to become a whole PNG, and the poll interval while it does.
+SHOT_TIMEOUT = 5.0
+SHOT_POLL = 0.1
 
 TOOLS = [
     {
@@ -188,27 +196,38 @@ def _http_post(path: str, body: str) -> str:
         return resp.read().decode("utf-8")
 
 
+def _read_whole_png(path: str) -> bytes:
+    """Poll path until its bytes are a whole PNG and return them. Bevy creates the file before it
+    encodes, so a size that holds between two polls can still be a prefix. Raises TimeoutError
+    after SHOT_TIMEOUT."""
+    deadline = time.monotonic() + SHOT_TIMEOUT
+    seen = False
+    while True:
+        try:
+            data = Path(path).read_bytes()
+            seen = True
+            if png_whole(data):
+                return data
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(SHOT_POLL)
+    if seen:
+        raise TimeoutError(f"screenshot at {path} was not a whole PNG after {SHOT_TIMEOUT:g}s")
+    raise TimeoutError("screenshot did not appear (is the windowed game running?)")
+
+
 def _capture_screenshot() -> dict:
-    """Trigger a capture (GET /screenshot deletes the stale file + asks Bevy to recapture), then poll
-    for the PNG to reappear and return it as an MCP image content block. The bus and this bridge share
-    a machine, so the file path in the response is directly readable."""
+    """Trigger a capture (GET /screenshot deletes the stale file + asks Bevy to recapture), then wait
+    for the whole PNG and return it as an MCP image content block. The bus and this bridge share a
+    machine, so the file path in the response is directly readable."""
     info = json.loads(_http_get("/screenshot"))
     path = info.get("path")
     if not path:
         raise ValueError("screenshot response had no path")
-    # Poll for the freshly-written file (capture lands a frame or two later, on the render thread).
-    deadline = time.time() + 5.0
-    last_size = -1
-    while time.time() < deadline:
-        time.sleep(0.1)
-        if not os.path.exists(path):
-            continue
-        size = os.path.getsize(path)
-        if size > 0 and size == last_size:  # stable across two polls → write finished
-            data = base64.b64encode(open(path, "rb").read()).decode("ascii")
-            return {"content": [{"type": "image", "data": data, "mimeType": "image/png"}]}
-        last_size = size
-    raise TimeoutError("screenshot did not appear (is the windowed game running?)")
+    data = base64.b64encode(_read_whole_png(path)).decode("ascii")
+    return {"content": [{"type": "image", "data": data, "mimeType": "image/png"}]}
 
 
 def _call_tool(name: str, arguments: dict) -> dict:

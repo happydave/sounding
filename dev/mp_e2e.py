@@ -59,8 +59,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import zlib
 from pathlib import Path
+
+from pngwhole import PNG_SIGNATURE, png_whole  # noqa: F401 (PNG_SIGNATURE: the tests read it here)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -133,31 +134,6 @@ def wait_for(desc, fn, timeout, interval=0.5):
         time.sleep(interval)
     suffix = f" (last poll error: {last_err})" if last_err else ""
     raise TimeoutError(f"timed out after {timeout:.0f}s waiting for {desc}{suffix}")
-
-
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-
-
-def png_whole(data):
-    """True when data is a PNG written to the end: the signature, then chunks whose CRCs match,
-    ending with IEND exactly at the end of data. Bevy's `save_to_disk` creates the file before it
-    encodes, so a capture that exists can still be empty or a prefix of the image."""
-    if not data.startswith(PNG_SIGNATURE):
-        return False
-    pos = len(PNG_SIGNATURE)
-    while pos + 12 <= len(data):
-        length = int.from_bytes(data[pos:pos + 4], "big")
-        end = pos + 12 + length
-        if end > len(data):
-            return False
-        kind = data[pos + 4:pos + 8]
-        crc = int.from_bytes(data[end - 4:end], "big")
-        if zlib.crc32(data[pos + 4:end - 4]) != crc:
-            return False
-        if kind == b"IEND":
-            return end == len(data)
-        pos = end
-    return False
 
 
 def copy_whole_png(src, dest, timeout, interval=0.1):
