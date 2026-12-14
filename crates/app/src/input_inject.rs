@@ -5,19 +5,23 @@
 //!
 //! **Injection is event-level only** (the load-bearing invariant): the drain
 //! synthesizes the same raw Bevy input events winit produces (`KeyboardInput`,
-//! `MouseButtonInput`, `MouseWheel`) plus the one piece of window state winit itself
-//! writes (the stored cursor position), in `PreUpdate` **before** Bevy's
-//! [`InputSystems`] fold them into `ButtonInput`/`AccumulatedMouseScroll`. Nothing
-//! writes `ButtonInput` or app state directly, so every consumer — `just_pressed`
-//! toggles, the hover raycast, bevy_ui palette interaction, the input-isolation
-//! guards (`PointerOnPalette`, the library modal) — sees injected input exactly as it
-//! sees real input.
+//! `MouseButtonInput`, `MouseWheel`, `CursorMoved`), each also as the `WindowEvent`
+//! picking reads, plus the one piece of window state winit itself writes (the stored
+//! cursor position). It runs in `First`, before picking reads the window events and
+//! before Bevy's `InputSystems` fold the rest into `ButtonInput` in `PreUpdate`, so
+//! picking and `ButtonInput` see an injected event in the same frame, as they see
+//! winit's, which arrive before the frame. Nothing writes `ButtonInput`, picking or
+//! app state directly, so every consumer — `just_pressed` toggles, the hover raycast,
+//! the picking-driven palette, the input-isolation guards (`PointerOnPalette`, the
+//! library modal) — sees injected input exactly as it sees real input.
 //!
 //! The envelope + parser compile unconditionally (inert data, unit-testable); the
 //! bus route, channel, and drain registration are **`dev`-feature-gated** in
 //! [`crate::bus`] (the WI 496 BRP pattern) — a default/release build serves 404 for
 //! `/input` and runs no drain.
 
+#[cfg(any(test, feature = "dev"))]
+use bevy::ecs::{message::MessageUpdateSystems, system::SystemParam};
 use bevy::input::keyboard::Key;
 #[cfg(any(test, feature = "dev"))]
 use bevy::input::keyboard::KeyboardInput;
@@ -25,9 +29,11 @@ use bevy::input::keyboard::KeyboardInput;
 use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
 #[cfg(any(test, feature = "dev"))]
 use bevy::input::ButtonState;
+#[cfg(any(test, feature = "dev"))]
+use bevy::picking::PickingSystems;
 use bevy::prelude::*;
 #[cfg(any(test, feature = "dev"))]
-use bevy::window::PrimaryWindow;
+use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
 use serde::{Deserialize, Serialize};
 #[cfg(any(test, feature = "dev"))]
 use std::sync::mpsc::Receiver;
@@ -192,6 +198,25 @@ pub fn parse_button(name: &str) -> Result<MouseButton, String> {
     }
 }
 
+/// Registers [`drain_input`] on `rx` with what it writes to: in `First`, after the message
+/// buffers swap and before picking reads the window events (`PickingSystems::Input`).
+#[cfg(any(test, feature = "dev"))]
+pub fn add_input_drain(app: &mut App, rx: Receiver<InputCommand>) {
+    app.add_message::<KeyboardInput>()
+        .add_message::<MouseButtonInput>()
+        .add_message::<MouseWheel>()
+        .add_message::<CursorMoved>()
+        .add_message::<WindowEvent>()
+        .insert_resource(InputInjectRx(Mutex::new(rx)))
+        .init_resource::<PendingReleases>()
+        .add_systems(
+            First,
+            drain_input
+                .after(MessageUpdateSystems)
+                .before(PickingSystems::Input),
+        );
+}
+
 /// Injected commands received by the bus server thread, drained by [`drain_input`].
 /// The drain machinery below compiles only for dev builds (and tests) — a default or
 /// release build carries no injection capability at all (the workitem's gate).
@@ -227,32 +252,75 @@ fn key_event(code: KeyCode, logical: Key, state: ButtonState, window: Entity) ->
     }
 }
 
+/// The messages an injected event is written to: its own, and the `WindowEvent` that carries
+/// it, as winit writes both.
+#[cfg(any(test, feature = "dev"))]
+#[derive(SystemParam)]
+pub struct InjectWriters<'w> {
+    keys: MessageWriter<'w, KeyboardInput>,
+    mouse: MessageWriter<'w, MouseButtonInput>,
+    wheel: MessageWriter<'w, MouseWheel>,
+    cursor: MessageWriter<'w, CursorMoved>,
+    window: MessageWriter<'w, WindowEvent>,
+}
+
+#[cfg(any(test, feature = "dev"))]
+impl InjectWriters<'_> {
+    fn key(&mut self, event: KeyboardInput) {
+        self.window.write(WindowEvent::KeyboardInput(event.clone()));
+        self.keys.write(event);
+    }
+
+    fn button(&mut self, button: MouseButton, state: ButtonState, window: Entity) {
+        let event = MouseButtonInput {
+            button,
+            state,
+            window,
+        };
+        self.window.write(WindowEvent::MouseButtonInput(event));
+        self.mouse.write(event);
+    }
+
+    fn wheel(&mut self, event: MouseWheel) {
+        self.window.write(WindowEvent::MouseWheel(event));
+        self.wheel.write(event);
+    }
+
+    /// Moves the cursor as winit does: the stored position, then `CursorMoved` with the move
+    /// from the previous position (none when the window had none), all in logical pixels.
+    fn cursor(&mut self, win: &mut Window, window: Entity, position: Vec2) {
+        let delta = win.cursor_position().map(|last| position - last);
+        win.set_cursor_position(Some(position));
+        let event = CursorMoved {
+            window,
+            position,
+            delta,
+        };
+        self.window.write(WindowEvent::CursorMoved(event.clone()));
+        self.cursor.write(event);
+    }
+}
+
 /// Drains injected commands into **real input events** on the primary window.
-/// Registered (dev builds only) in `PreUpdate` **before** [`InputSystems`], so
-/// Bevy's own folding systems process the events this same frame. Pending tap
-/// releases flush first; a re-press of a still-pending key/button flushes its
-/// release inline so back-to-back taps in one batch don't collapse.
+/// Registered (dev builds only) by [`add_input_drain`], so picking and Bevy's own
+/// folding systems process the events this same frame. Pending tap releases flush
+/// first; a re-press of a still-pending key/button flushes its release inline so
+/// back-to-back taps in one batch don't collapse.
 #[cfg(any(test, feature = "dev"))]
 pub fn drain_input(
     rx: Res<InputInjectRx>,
     mut pending: ResMut<PendingReleases>,
-    mut keys: MessageWriter<KeyboardInput>,
-    mut mouse: MessageWriter<MouseButtonInput>,
-    mut wheel: MessageWriter<MouseWheel>,
+    mut out: InjectWriters,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
 ) {
     let Ok((window, mut win)) = windows.single_mut() else {
         return; // no primary window: drop injected input safely
     };
     for (code, logical) in pending.keys.drain(..) {
-        keys.write(key_event(code, logical, ButtonState::Released, window));
+        out.key(key_event(code, logical, ButtonState::Released, window));
     }
     for button in pending.buttons.drain(..) {
-        mouse.write(MouseButtonInput {
-            button,
-            state: ButtonState::Released,
-            window,
-        });
+        out.button(button, ButtonState::Released, window);
     }
     let Ok(rx) = rx.0.lock() else { return };
     while let Ok(cmd) = rx.try_recv() {
@@ -264,18 +332,18 @@ pub fn drain_input(
                 };
                 match action {
                     KeyAction::Press => {
-                        keys.write(key_event(code, logical, ButtonState::Pressed, window));
+                        out.key(key_event(code, logical, ButtonState::Pressed, window));
                     }
                     KeyAction::Release => {
-                        keys.write(key_event(code, logical, ButtonState::Released, window));
+                        out.key(key_event(code, logical, ButtonState::Released, window));
                     }
                     KeyAction::Tap => {
                         // A same-batch re-tap flushes the pending release first.
                         if let Some(i) = pending.keys.iter().position(|(c, _)| *c == code) {
                             let (c, l) = pending.keys.remove(i);
-                            keys.write(key_event(c, l, ButtonState::Released, window));
+                            out.key(key_event(c, l, ButtonState::Released, window));
                         }
-                        keys.write(key_event(
+                        out.key(key_event(
                             code,
                             logical.clone(),
                             ButtonState::Pressed,
@@ -286,26 +354,26 @@ pub fn drain_input(
                 }
             }
             InputCommand::CursorMove { x, y } => {
-                win.set_cursor_position(Some(Vec2::new(x, y)));
+                out.cursor(&mut win, window, Vec2::new(x, y));
             }
             InputCommand::MouseButton { button, action } => {
                 let Ok(button) = parse_button(&button) else {
                     continue;
                 };
-                write_button(&mut mouse, &mut pending, button, action, window);
+                write_button(&mut out, &mut pending, button, action, window);
             }
             InputCommand::Click { x, y, button } => {
-                win.set_cursor_position(Some(Vec2::new(x, y)));
+                out.cursor(&mut win, window, Vec2::new(x, y));
                 let button = button
                     .as_deref()
                     .map(parse_button)
                     .transpose()
                     .unwrap_or(Some(MouseButton::Left)) // route-validated
                     .unwrap_or(MouseButton::Left);
-                write_button(&mut mouse, &mut pending, button, KeyAction::Tap, window);
+                write_button(&mut out, &mut pending, button, KeyAction::Tap, window);
             }
             InputCommand::Scroll { lines } => {
-                wheel.write(MouseWheel {
+                out.wheel(MouseWheel {
                     unit: MouseScrollUnit::Line,
                     x: 0.0,
                     y: lines,
@@ -321,41 +389,21 @@ pub fn drain_input(
 /// tap bookkeeping as keys.
 #[cfg(any(test, feature = "dev"))]
 fn write_button(
-    mouse: &mut MessageWriter<MouseButtonInput>,
+    out: &mut InjectWriters,
     pending: &mut PendingReleases,
     button: MouseButton,
     action: KeyAction,
     window: Entity,
 ) {
     match action {
-        KeyAction::Press => {
-            mouse.write(MouseButtonInput {
-                button,
-                state: ButtonState::Pressed,
-                window,
-            });
-        }
-        KeyAction::Release => {
-            mouse.write(MouseButtonInput {
-                button,
-                state: ButtonState::Released,
-                window,
-            });
-        }
+        KeyAction::Press => out.button(button, ButtonState::Pressed, window),
+        KeyAction::Release => out.button(button, ButtonState::Released, window),
         KeyAction::Tap => {
             if let Some(i) = pending.buttons.iter().position(|b| *b == button) {
                 pending.buttons.remove(i);
-                mouse.write(MouseButtonInput {
-                    button,
-                    state: ButtonState::Released,
-                    window,
-                });
+                out.button(button, ButtonState::Released, window);
             }
-            mouse.write(MouseButtonInput {
-                button,
-                state: ButtonState::Pressed,
-                window,
-            });
+            out.button(button, ButtonState::Pressed, window);
             pending.buttons.push(button);
         }
     }

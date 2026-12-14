@@ -1,17 +1,14 @@
 use super::*;
 use bevy::input::mouse::AccumulatedMouseScroll;
-use bevy::input::InputSystems;
 use std::sync::mpsc::{self, Sender};
 
-/// A headless app with the real input plugin, a primary window, and the drain
-/// ordered before [`InputSystems`] — the shipped wiring, minus the HTTP thread.
+/// A headless app with the real input plugin, a primary window, and the drain as
+/// [`add_input_drain`] registers it — the shipped wiring, minus the HTTP thread.
 fn test_app() -> (App, Sender<InputCommand>) {
     let (tx, rx) = mpsc::channel();
     let mut app = App::new();
-    app.add_plugins(bevy::input::InputPlugin)
-        .insert_resource(InputInjectRx(Mutex::new(rx)))
-        .init_resource::<PendingReleases>()
-        .add_systems(PreUpdate, drain_input.before(InputSystems));
+    app.add_plugins(bevy::input::InputPlugin);
+    add_input_drain(&mut app, rx);
     app.world_mut().spawn((Window::default(), PrimaryWindow));
     (app, tx)
 }
@@ -229,10 +226,8 @@ fn same_batch_double_tap_does_not_collapse() {
 fn no_primary_window_drops_input_safely() {
     let (tx, rx) = mpsc::channel();
     let mut app = App::new();
-    app.add_plugins(bevy::input::InputPlugin)
-        .insert_resource(InputInjectRx(Mutex::new(rx)))
-        .init_resource::<PendingReleases>()
-        .add_systems(PreUpdate, drain_input.before(InputSystems));
+    app.add_plugins(bevy::input::InputPlugin);
+    add_input_drain(&mut app, rx);
     tx.send(InputCommand::Key {
         key: "enter".into(),
         action: KeyAction::Tap,
@@ -243,4 +238,131 @@ fn no_primary_window_drops_input_safely() {
         .world()
         .resource::<ButtonInput<KeyCode>>()
         .pressed(KeyCode::Enter));
+}
+
+/// The window events written in the current update, in order.
+fn window_events(app: &App) -> Vec<WindowEvent> {
+    app.world()
+        .resource::<Messages<WindowEvent>>()
+        .iter_current_update_messages()
+        .cloned()
+        .collect()
+}
+
+/// Picking reads only `WindowEvent`s, and places a press at the last cursor move: a click
+/// writes the move, then the press, then the release in the next update.
+#[test]
+fn click_writes_the_window_events_picking_reads() {
+    let (mut app, tx) = test_app();
+    tx.send(InputCommand::Click {
+        x: 40.0,
+        y: 300.0,
+        button: None,
+    })
+    .unwrap();
+    app.update();
+    let window = app
+        .world_mut()
+        .query_filtered::<Entity, With<PrimaryWindow>>()
+        .single(app.world())
+        .unwrap();
+    assert_eq!(
+        window_events(&app),
+        vec![
+            WindowEvent::CursorMoved(CursorMoved {
+                window,
+                position: Vec2::new(40.0, 300.0),
+                delta: None,
+            }),
+            WindowEvent::MouseButtonInput(MouseButtonInput {
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+                window,
+            }),
+        ]
+    );
+    let moved: Vec<&CursorMoved> = app
+        .world()
+        .resource::<Messages<CursorMoved>>()
+        .iter_current_update_messages()
+        .collect();
+    assert_eq!(moved.len(), 1, "one CursorMoved beside the WindowEvent");
+    app.update();
+    assert_eq!(
+        window_events(&app),
+        vec![WindowEvent::MouseButtonInput(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window,
+        })]
+    );
+}
+
+#[test]
+fn keys_and_scrolls_are_window_events_too() {
+    let (mut app, tx) = test_app();
+    tx.send(InputCommand::Key {
+        key: "k".into(),
+        action: KeyAction::Press,
+    })
+    .unwrap();
+    tx.send(InputCommand::Scroll { lines: -2.0 }).unwrap();
+    app.update();
+    let events = window_events(&app);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        matches!(&events[0], WindowEvent::KeyboardInput(k) if k.key_code == KeyCode::KeyK && k.state == ButtonState::Pressed),
+        "{events:?}"
+    );
+    assert!(
+        matches!(&events[1], WindowEvent::MouseWheel(w) if w.y == -2.0),
+        "{events:?}"
+    );
+}
+
+/// `CursorMoved::delta` is the move from the previous cursor position, as winit reports it,
+/// and none for a window with no cursor yet.
+#[test]
+fn a_cursor_move_carries_its_delta() {
+    let (mut app, tx) = test_app();
+    tx.send(InputCommand::CursorMove { x: 10.0, y: 20.0 })
+        .unwrap();
+    tx.send(InputCommand::CursorMove { x: 13.0, y: 16.0 })
+        .unwrap();
+    app.update();
+    let deltas: Vec<Option<Vec2>> = app
+        .world()
+        .resource::<Messages<CursorMoved>>()
+        .iter_current_update_messages()
+        .map(|m| m.delta)
+        .collect();
+    assert_eq!(deltas, vec![None, Some(Vec2::new(3.0, -4.0))]);
+}
+
+/// The drain writes `Messages<WindowEvent>`, which picking's `mouse_pick_events` reads: every
+/// pair the drain makes in `First` or `PreUpdate` has an order, so those schedules hold as many
+/// unordered conflicting pairs with it as without it.
+#[test]
+fn the_drain_leaves_no_order_to_the_executor() {
+    use bevy::ecs::schedule::ScheduleLabel;
+    fn pairs(app: &mut App, label: impl ScheduleLabel + Clone) -> usize {
+        app.world_mut().schedule_scope(label, |world, schedule| {
+            schedule.initialize(world).expect("the schedule builds");
+            schedule.graph().conflicting_systems().len()
+        })
+    }
+    let mut counts = Vec::new();
+    for with_drain in [false, true] {
+        let mut app = crate::ui_layout::headless_ui_app(320, 240);
+        if with_drain {
+            add_input_drain(&mut app, mpsc::channel().1);
+        }
+        app.finish();
+        app.cleanup();
+        counts.push((pairs(&mut app, First), pairs(&mut app, PreUpdate)));
+    }
+    assert_eq!(
+        counts[1], counts[0],
+        "(First, PreUpdate) unordered conflicting pairs, with the drain against without"
+    );
 }

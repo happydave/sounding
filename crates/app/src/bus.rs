@@ -252,14 +252,12 @@ impl Plugin for BusPlugin {
             );
         crate::frame_order::order_frame_systems(app);
 
-        // The injection drain (WI 830) runs before Bevy's input folding so injected
-        // events are indistinguishable from real input this same frame. Dev only.
+        // The injection drain (WI 830) runs in `First`, before picking and Bevy's input
+        // folding, so injected events are indistinguishable from real input this same
+        // frame. Dev only.
         #[cfg(feature = "dev")]
         {
-            use crate::input_inject::{drain_input, InputInjectRx, PendingReleases};
-            app.insert_resource(InputInjectRx(Mutex::new(input_rx)))
-                .init_resource::<PendingReleases>()
-                .add_systems(PreUpdate, drain_input.before(bevy::input::InputSystems));
+            crate::input_inject::add_input_drain(app, input_rx);
             info!("dev: bus input injection enabled (POST /input)");
         }
     }

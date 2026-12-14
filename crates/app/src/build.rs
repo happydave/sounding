@@ -13,7 +13,9 @@
 //! lacked. App-side UI only; no `sounding_sim` dependency.
 
 use bevy::math::{DVec3, IVec3};
+use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
+use bevy::ui::Pressed;
 
 use crate::editor::{EditorState, HoverState, PaletteEntry, PointerOnPalette, PALETTE_GROUPS};
 
@@ -41,14 +43,21 @@ pub(crate) struct BuildMesh;
 #[derive(Component)]
 pub(crate) struct BuildHud;
 
-/// The root container of the Build palette (WI 613); carries `Interaction` so hovering its
-/// background/gaps still counts as "pointer over the palette".
+/// The root container of the Build palette (WI 613); carries `Hovered`, which covers its
+/// background, gaps and entries, for "pointer over the palette".
 #[derive(Component)]
 pub(crate) struct PaletteRoot;
 
 /// A clickable Build-palette entry button (WI 613): clicking it selects that block/device/part.
 #[derive(Component)]
 pub(crate) struct PaletteButton(pub(crate) PaletteEntry);
+
+/// An entry's background: the active entry, a hovered one, and the rest.
+pub(crate) const PALETTE_ACTIVE: Color = Color::srgb(0.20, 0.42, 0.78);
+/// See [`PALETTE_ACTIVE`].
+pub(crate) const PALETTE_HOVER: Color = Color::srgb(0.30, 0.30, 0.34);
+/// See [`PALETTE_ACTIVE`].
+pub(crate) const PALETTE_IDLE: Color = Color::srgb(0.16, 0.16, 0.18);
 
 /// Width of one palette column; a longer label wraps.
 const PALETTE_COLUMN_W: f32 = 152.0;
@@ -68,12 +77,7 @@ pub(crate) fn palette_column_split(group_sizes: &[usize]) -> usize {
 
 /// Spawns the left-edge Build palette (WI 613): grouped, clickable swatch+label entries — Blocks, Shapes, Devices,
 /// Wheels, Parts — one [`PaletteButton`] per buildable item, in two columns so it fits a 720 px window (WI 2994).
-/// The root carries an `Interaction` so hovering its background (between buttons) still registers as "over the
-/// palette". Call from a scene's `enter_build`.
-#[expect(
-    deprecated,
-    reason = "the palette stays on Interaction: its replacement (ui_widgets::Button, Hovered, Pressed) is driven by picking, which reads window events that the dev input injection does not write"
-)]
+/// Entries are picking-driven `ui_widgets` buttons. Call from a scene's `enter_build`.
 pub(crate) fn spawn_palette(commands: &mut Commands) {
     let sizes: Vec<usize> = PALETTE_GROUPS.iter().map(|(_, e)| e.len()).collect();
     let (left, right) = PALETTE_GROUPS.split_at(palette_column_split(&sizes));
@@ -89,7 +93,7 @@ pub(crate) fn spawn_palette(commands: &mut Commands) {
                 ..default()
             },
             BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
-            Interaction::default(),
+            Hovered::default(),
             PALETTE_Z,
             PaletteRoot,
             BuildEntity,
@@ -112,9 +116,7 @@ pub(crate) fn spawn_palette(commands: &mut Commands) {
 }
 
 /// One palette group: its header, then a button per entry.
-#[expect(deprecated, reason = "see spawn_palette")]
 fn spawn_palette_group(column: &mut ChildSpawnerCommands, group: &str, entries: &[PaletteEntry]) {
-    let idle = Color::srgb(0.16, 0.16, 0.18);
     column.spawn((
         Text::new(group),
         TextFont {
@@ -130,9 +132,8 @@ fn spawn_palette_group(column: &mut ChildSpawnerCommands, group: &str, entries: 
     for &entry in entries {
         column
             .spawn((
-                // What `bevy::ui::widget::Button` required; the marker itself cannot be constructed outside `bevy_ui`.
-                bevy::ui::FocusPolicy::Block,
-                Interaction::default(),
+                bevy::ui_widgets::Button,
+                Hovered::default(),
                 Node {
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
@@ -140,7 +141,7 @@ fn spawn_palette_group(column: &mut ChildSpawnerCommands, group: &str, entries: 
                     padding: UiRect::all(Val::Px(4.0)),
                     ..default()
                 },
-                BackgroundColor(idle),
+                BackgroundColor(PALETTE_IDLE),
                 PaletteButton(entry),
                 // No BuildEntity here: buttons are descendants of the PaletteRoot, so the
                 // recursive despawn in exit_build removes them with the root (avoids a
@@ -172,21 +173,16 @@ fn spawn_palette_group(column: &mut ChildSpawnerCommands, group: &str, entries: 
 
 /// Sets [`PointerOnPalette`] when the cursor is over the palette root or any entry (WI 613), so
 /// `editor::mouse_build` skips a click that lands on the UI.
-#[expect(deprecated, reason = "see spawn_palette")]
 pub(crate) fn track_pointer_over_palette(
     mut flag: ResMut<PointerOnPalette>,
-    roots: Query<&Interaction, With<PaletteRoot>>,
-    buttons: Query<&Interaction, With<PaletteButton>>,
+    roots: Query<&Hovered, With<PaletteRoot>>,
 ) {
-    let over = roots.iter().any(|i| *i != Interaction::None)
-        || buttons.iter().any(|i| *i != Interaction::None);
-    flag.0 = over;
+    flag.0 = roots.iter().any(Hovered::get);
 }
 
 /// Applies a palette entry to the editor selection when its button is pressed (WI 613).
-#[expect(deprecated, reason = "see spawn_palette")]
 pub(crate) fn palette_click(
-    buttons: Query<(&PaletteButton, &Interaction), Changed<Interaction>>,
+    buttons: Query<&PaletteButton, Added<Pressed>>,
     mut editor: ResMut<EditorState>,
     modal: Res<crate::craft_library::CraftLibraryModal>,
 ) {
@@ -194,28 +190,25 @@ pub(crate) fn palette_click(
     if modal.is_open() {
         return;
     }
-    for (button, interaction) in &buttons {
-        if *interaction == Interaction::Pressed {
-            button.0.apply(&mut editor);
-        }
+    for button in &buttons {
+        button.0.apply(&mut editor);
     }
 }
 
 /// Highlights the active palette entry and reflects hover (WI 613): selected reads from the editor
 /// state, so keyboard shortcuts and palette clicks stay in sync through the one source of truth.
-#[expect(deprecated, reason = "see spawn_palette")]
 pub(crate) fn update_palette_highlight(
     editor: Res<EditorState>,
-    mut buttons: Query<(&PaletteButton, &Interaction, &mut BackgroundColor)>,
+    mut buttons: Query<(&PaletteButton, &Hovered, Has<Pressed>, &mut BackgroundColor)>,
 ) {
-    for (button, interaction, mut bg) in &mut buttons {
-        *bg = if button.0.is_active(&editor) {
-            BackgroundColor(Color::srgb(0.20, 0.42, 0.78))
-        } else if *interaction == Interaction::Hovered {
-            BackgroundColor(Color::srgb(0.30, 0.30, 0.34))
+    for (button, hovered, pressed, mut bg) in &mut buttons {
+        *bg = BackgroundColor(if button.0.is_active(&editor) {
+            PALETTE_ACTIVE
+        } else if hovered.get() && !pressed {
+            PALETTE_HOVER
         } else {
-            BackgroundColor(Color::srgb(0.16, 0.16, 0.18))
-        };
+            PALETTE_IDLE
+        });
     }
 }
 
