@@ -69,6 +69,31 @@ pub fn connected(h: &SyncHandle) -> bool {
     )
 }
 
+/// The worker's own subspace id, once its latest registry snapshot lists that
+/// subspace with a derived time, which the server gives only to an anchored
+/// subspace. The id alone can show a tick before the worker sends a queued
+/// anchor, and the server refuses a join to an unanchored subspace.
+pub fn anchored_subspace_now(h: &SyncHandle) -> Option<String> {
+    let s = h.shared.lock().unwrap();
+    let id = s.subspace_id.as_ref()?;
+    s.registry
+        .as_ref()?
+        .subspaces
+        .iter()
+        .any(|sub| &sub.id == id && sub.universe_time.is_some())
+        .then(|| id.clone())
+}
+
+/// Waits up to `secs` for [`anchored_subspace_now`] and returns the id.
+pub fn anchored_subspace(h: &SyncHandle, secs: u64) -> String {
+    let mut id = None;
+    wait("an anchored subspace", secs, || {
+        id = anchored_subspace_now(h);
+        id.is_some()
+    });
+    id.expect("the wait returned")
+}
+
 /// A one-cell aluminium craft (the adjudicator's judge needs geometry and mass).
 pub fn unit_craft() -> VoxelCraft {
     let mut c = VoxelCraft::new(1.0);

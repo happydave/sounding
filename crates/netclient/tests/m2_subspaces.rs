@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{record, server};
+use common::{anchored_subspace, anchored_subspace_now, record, server};
 use sounding_netclient::{NetClient, NetConfig, NetError, SyncCommand, SyncHandle};
 use sounding_sim::vessel::mint_vessel_id;
 use std::time::{Duration, Instant};
@@ -310,18 +310,8 @@ fn worker_join_reports_outcome_and_stays_live_on_rejection() {
         rate: 1.0,
     });
 
-    let wait_id = |w: &SyncHandle| -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(id) = w.shared.lock().unwrap().subspace_id.clone() {
-                return id;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for id");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let ahead_sub = wait_id(&ahead);
-    let behind_sub = wait_id(&behind);
+    let ahead_sub = anchored_subspace(&ahead, 5);
+    let behind_sub = anchored_subspace(&behind, 5);
 
     let take_result = |w: &SyncHandle| -> Result<sounding_netclient::JoinInfo, String> {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -367,6 +357,80 @@ fn worker_join_reports_outcome_and_stays_live_on_rejection() {
 
     ahead.shutdown();
     behind.shutdown();
+    handle.shutdown();
+}
+
+/// WI 3006: a joinable subspace is an anchored one, not one whose id the
+/// worker shows. A worker that has reported no anchor shows its id, and a
+/// join to it is refused until the anchor lands.
+#[test]
+fn join_waits_for_the_target_anchor_not_only_its_id() {
+    let (handle, url) = server();
+    let fast = |player: &str| {
+        let mut c = config(&url, player);
+        c.fetch_period = 0.05;
+        c
+    };
+    let target = SyncHandle::start(fast("target"));
+    let joiner = SyncHandle::start(fast("joiner"));
+    joiner.send(SyncCommand::Anchor {
+        universe_time: 100.0,
+        rate: 1.0,
+    });
+    // The joiner's own anchor is on the server, so a refusal below is the target's.
+    let joiner_sub = anchored_subspace(&joiner, 5);
+
+    // The target's snapshot also holds the joiner's anchored subspace, which
+    // the decision below must not take for the target's own.
+    let mut target_sub = None;
+    common::wait(
+        "the target's id, and the joiner's anchor in its registry",
+        5,
+        || {
+            let s = target.shared.lock().unwrap();
+            target_sub = s.subspace_id.clone();
+            target_sub.is_some()
+                && s.registry.as_ref().is_some_and(|reg| {
+                    reg.subspaces
+                        .iter()
+                        .any(|sub| sub.id == joiner_sub && sub.universe_time.is_some())
+                })
+        },
+    );
+    let target_sub = target_sub.unwrap();
+    assert_eq!(
+        anchored_subspace_now(&target),
+        None,
+        "an id with no anchor behind it is not joinable"
+    );
+
+    let join = |sub: &str| -> Result<sounding_netclient::JoinInfo, String> {
+        joiner.send(SyncCommand::Join {
+            subspace_id: sub.to_string(),
+        });
+        let mut outcome = None;
+        common::wait("the join's outcome", 5, || {
+            outcome = joiner.shared.lock().unwrap().join_result.take();
+            outcome.is_some()
+        });
+        outcome.unwrap()
+    };
+    let err = join(&target_sub).expect_err("a join to an unanchored subspace");
+    assert!(
+        err.contains("no subspace anchor"),
+        "refused for the anchor: {err}"
+    );
+
+    target.send(SyncCommand::Anchor {
+        universe_time: 5000.0,
+        rate: 1.0,
+    });
+    assert_eq!(anchored_subspace(&target, 5), target_sub);
+    let info = join(&target_sub).expect("a join once the target is anchored");
+    assert_eq!(info.subspace_id, target_sub);
+
+    target.shutdown();
+    joiner.shutdown();
     handle.shutdown();
 }
 
@@ -472,10 +536,7 @@ fn m2_subspaces_meet_on_rails() {
         universe_time: 50.0,
         rate: 1.0,
     });
-    wait("carol id", &|| {
-        carol.shared.lock().unwrap().subspace_id.is_some()
-    });
-    let carol_sub = carol.shared.lock().unwrap().subspace_id.clone().unwrap();
+    let carol_sub = anchored_subspace(&carol, 5);
     alice.send(SyncCommand::Join {
         subspace_id: carol_sub,
     });
