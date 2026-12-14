@@ -60,7 +60,8 @@ live in the project's `tickets` repository under `docs/projects/sounding/`.
 - Test the headless core (no display required): `cargo test -p sounding_sim`
 - Quality gates: `dev/gates.sh [tag]` runs the full chain as discrete steps — `cargo fmt --all
   --check`, `cargo build` (plain and `--features dev`), `cargo clippy --all-targets` (plain and
-  `dev`, warnings denied), `cargo test --workspace`, the headless `cargo tree` checks below, and
+  `dev`, warnings denied), `cargo test --workspace`, the Python unit tests of `dev/lane` and
+  `dev/mp_e2e.py` (`dev/test_mp_e2e.py`), the headless `cargo tree` checks below, and
   unchanged goldens — logging each to `tmp/gate_<tag>_<step>.log` and stopping at the first failure
 - Dev-build performance: the dev profile optimizes dependencies and the sim crate (root `Cargo.toml`
   `[profile.dev...]`, WI 778) so a debug `cargo run` runs the engine + procedural surface at a playable

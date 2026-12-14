@@ -52,7 +52,6 @@ import functools
 import json
 import os
 import re
-import shutil
 import signal
 import socket
 import subprocess
@@ -60,6 +59,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -135,6 +135,42 @@ def wait_for(desc, fn, timeout, interval=0.5):
     raise TimeoutError(f"timed out after {timeout:.0f}s waiting for {desc}{suffix}")
 
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def png_whole(data):
+    """True when data is a PNG written to the end: the signature, then chunks whose CRCs match,
+    ending with IEND exactly at the end of data. Bevy's `save_to_disk` creates the file before it
+    encodes, so a capture that exists can still be empty or a prefix of the image."""
+    if not data.startswith(PNG_SIGNATURE):
+        return False
+    pos = len(PNG_SIGNATURE)
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        end = pos + 12 + length
+        if end > len(data):
+            return False
+        kind = data[pos + 4:pos + 8]
+        crc = int.from_bytes(data[end - 4:end], "big")
+        if zlib.crc32(data[pos + 4:end - 4]) != crc:
+            return False
+        if kind == b"IEND":
+            return end == len(data)
+        pos = end
+    return False
+
+
+def copy_whole_png(src, dest, timeout, interval=0.1):
+    """Poll src until its bytes are a whole PNG, then write exactly those bytes to dest. Raises
+    TimeoutError, leaving dest unwritten, when src never becomes whole."""
+
+    def whole():
+        data = Path(src).read_bytes()
+        return data if png_whole(data) else None
+
+    Path(dest).write_bytes(wait_for(f"a whole PNG at {src}", whole, timeout, interval))
+
+
 class Ferry:
     """A plain protocol-v3 session on one universe server (WI 1222): the
     harness itself as a protocol actor for legs no game instance drives —
@@ -203,6 +239,9 @@ class Watcher:
 
 
 class Harness:
+    # Seconds a capture has to become a whole PNG before it is reported not captured.
+    shot_timeout = 15.0
+
     def __init__(self, args):
         self.args = args
         self.out = REPO_ROOT / args.out if not Path(args.out).is_absolute() else Path(args.out)
@@ -384,10 +423,8 @@ class Harness:
     def screenshot(self, name, port):
         try:
             reply = json.loads(http(port, "/screenshot"))
-            shot = Path(reply["path"])
-            wait_for(f"{name} screenshot file", shot.exists, 15)
             dest = self.out / f"{name}.png"
-            shutil.copy(shot, dest)
+            copy_whole_png(reply["path"], dest, self.shot_timeout)
             print(f"  screenshot -> {dest.name}")
         except (OSError, TimeoutError, KeyError) as e:
             print(f"  WARNING: {name} screenshot not captured ({e}) — verdict unaffected")

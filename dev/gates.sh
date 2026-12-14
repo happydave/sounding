@@ -45,6 +45,8 @@ gate clippy-dev cargo clippy -p sounding --features dev --all-targets -- -D warn
 gate test       cargo test --workspace
 # The visual-test lane's own unit tests (WI 2991); the lane itself runs on ai3 (README).
 gate lane-py    env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev/lane
+# The multiplayer e2e harness's screenshot copy (WI 3068).
+gate mp-e2e-py  env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev -p test_mp_e2e.py
 for crate in sounding_sim sounding_server sounding_netclient; do
   gate "tree-${crate}" headless "$crate"
 done
