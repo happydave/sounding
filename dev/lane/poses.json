@@ -161,6 +161,14 @@
       "golden": true
     },
     {
+      "id": "workshop@test",
+      "args": [
+        "workshop",
+        "test"
+      ],
+      "golden": true
+    },
+    {
       "id": "terrainmesh@start",
       "args": [
         "terrainmesh"

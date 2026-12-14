@@ -8,7 +8,8 @@
 //! - **Test** (WI 599 / 602): a controllable craft on the textured ground, hand-flown through
 //!   `flight::flight_step` with **live collision** — it lands, rests, drives, and shatters on a
 //!   hard crash (`breakage::fracture_on_impact`), substep-capped near the surface
-//!   (`warp::safe_substep_dt`). `Backspace` rebuilds the test craft.
+//!   (`warp::safe_substep_dt`). `Backspace` rebuilds the test craft. `-- workshop test` starts in
+//!   Test with the default craft.
 //!
 //! **Test drives what you built if it's a rover** (WI 607): when the Build lattice carries wheel
 //! parts (placed with `6`/`7`), entering Test assembles a `rover::Rover` (mass/inertia from the
@@ -99,6 +100,19 @@ const MIN_WARP: f64 = 1.0;
 const MAX_WARP: f64 = 8.0;
 /// Contact tolerance for the anti-tunnel substep cap, m.
 const CONTACT_TOL: f64 = 0.1;
+/// Propellant per tank, kg per m³ of cell volume (1,500 kg in a 1 m cell), sized by volume as device
+/// masses are: it sits at the CoM and adds no inertia, so a fixed mass outweighs a small build's.
+const PROPELLANT_PER_M3: f64 = 1_500.0;
+/// Engine mass flow, kg/s per m³ of cell volume: with [`PROPELLANT_PER_M3`] it keeps the burn time and
+/// the thrust-to-weight the same at every cell size.
+const ENGINE_FLOW_PER_M3: f64 = 90.0;
+/// Manual attitude authority as an angular acceleration, rad/s², times the mean principal moment.
+const MANUAL_ANGULAR_ACCEL: f64 = 0.4;
+/// Reaction-wheel torque limit as an angular acceleration, rad/s², times the mean principal moment.
+const WHEEL_ANGULAR_ACCEL: f64 = 0.64;
+/// The stiffest ground-contact mode of a Test body, rad/s: `ω·SUBSTEP_DT` = 0.56 and the critical
+/// damping term `2ω·SUBSTEP_DT` = 1.12, both inside the explicit step's stability limit of 2.
+const CRAFT_CONTACT_OMEGA: f64 = 140.0;
 /// A lightweight test frame: flies and lands fine, but a hard crash overruns its bonds.
 const FRAME: Material = Material {
     density: 1_600.0,
@@ -639,10 +653,11 @@ fn assemble_from_lattice(voxels: &VoxelCraft) -> Option<(FlightCraft, ActiveBody
         .iter()
         .filter(|d| d.kind == DeviceKind::Tank)
         .count();
+    let cell_volume = s * s * s;
     let propellant = if engine_cells.is_empty() {
         0.0
     } else {
-        tanks.max(1) as f64 * 1_500.0
+        tanks.max(1) as f64 * PROPELLANT_PER_M3 * cell_volume
     };
 
     let mut propulsion = Propulsion {
@@ -658,7 +673,7 @@ fn assemble_from_lattice(voxels: &VoxelCraft) -> Option<(FlightCraft, ActiveBody
             .map(|c| Engine {
                 tank: ReservoirId(0),
                 exhaust_velocity: 3_000.0,
-                max_mass_flow: 90.0,
+                max_mass_flow: ENGINE_FLOW_PER_M3 * cell_volume,
                 mount: DVec3::new(com.x, c.y as f64 * s, com.z),
                 axis: DVec3::Y,
                 max_gimbal: 0.0,
@@ -668,13 +683,14 @@ fn assemble_from_lattice(voxels: &VoxelCraft) -> Option<(FlightCraft, ActiveBody
     };
     let mut control = assemble_control(voxels, &mut propulsion.graph);
     control.low_power_reserve = 6.0;
+    let moment = mp.principal_moments.element_sum() / 3.0;
     let attitude = AttitudePilot {
         sas: Sas::default(),
         manual: DVec3::ZERO,
-        authority: 5_000.0,
+        authority: MANUAL_ANGULAR_ACCEL * moment,
         recapture_on_release: true,
         actuators: AttitudeControl {
-            wheels: Some(ReactionWheels::new(8_000.0, 1e9)),
+            wheels: Some(ReactionWheels::new(WHEEL_ANGULAR_ACCEL * moment, 1e9)),
             rcs: None,
         },
     };
@@ -701,9 +717,88 @@ fn assemble_from_lattice(voxels: &VoxelCraft) -> Option<(FlightCraft, ActiveBody
     Some((craft, body, pad))
 }
 
+/// Sizes a body's penalty contact so that its stiffest mode, with every point of one face touching,
+/// is [`CRAFT_CONTACT_OMEGA`]: per point `k = ω²·m_eff / n` and critical damping `c = 2ω·m_eff / n`,
+/// where `m_eff = 1 / (1/m + r²/I_min)` is the mass a point at the shape's farthest vertex sees and `n`
+/// the most shape vertices on any one extreme face. A point at lever `r` adds at most `k / m_eff` to
+/// the stiffest mode, so `n` points give at most `ω²`; fewer touching points are softer. Returns the
+/// parameters and `n`; `None` for a body without mass, inertia or shape.
+fn size_contact(mass: f64, voxels: &VoxelCraft) -> Option<(ContactParams, usize)> {
+    let mp = voxels.mass_properties()?;
+    let i_min = mp.principal_moments.min_element();
+    if mass <= 0.0 || i_min <= 0.0 {
+        return None;
+    }
+    let vertices: Vec<DVec3> = match craft_collision_shape(voxels) {
+        CollisionShape::CuboidCompound(boxes) => box_corners(&boxes),
+        CollisionShape::Compound { boxes, convexes } => {
+            let mut v = box_corners(&boxes);
+            v.extend(convexes.into_iter().flat_map(|c| c.points));
+            v
+        }
+        CollisionShape::HalfSpace { .. } => Vec::new(),
+    };
+    let reach = vertices
+        .iter()
+        .map(|v| (*v - mp.center_of_mass).length())
+        .fold(0.0_f64, f64::max);
+    let tol = 1e-6 * voxels.cell_size;
+    let mut points = 0;
+    for axis in 0..3 {
+        let lo = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f64::INFINITY, f64::min);
+        let hi = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f64::NEG_INFINITY, f64::max);
+        for extreme in [lo, hi] {
+            let on_face = vertices
+                .iter()
+                .filter(|v| (v[axis] - extreme).abs() <= tol)
+                .count();
+            points = points.max(on_face);
+        }
+    }
+    if points == 0 {
+        return None;
+    }
+    let effective_mass = 1.0 / (1.0 / mass + reach * reach / i_min);
+    let n = points as f64;
+    let params = ContactParams {
+        normal_stiffness: CRAFT_CONTACT_OMEGA * CRAFT_CONTACT_OMEGA * effective_mass / n,
+        normal_damping: 2.0 * CRAFT_CONTACT_OMEGA * effective_mass / n,
+        friction: ContactParams::default().friction,
+    };
+    Some((params, points))
+}
+
+fn box_corners(boxes: &[BoxShape]) -> Vec<DVec3> {
+    let mut out = Vec::with_capacity(boxes.len() * 8);
+    for b in boxes {
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                for sz in [-1.0, 1.0] {
+                    out.push(b.center + b.half_extents * DVec3::new(sx, sy, sz));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`size_contact`]'s parameters, or the shared default for a degenerate body.
+fn body_contact(mass: f64, voxels: &VoxelCraft) -> ContactParams {
+    size_contact(mass, voxels)
+        .map(|(params, _)| params)
+        .unwrap_or_default()
+}
+
 impl WorkshopWorld {
     /// Wrap an assembled craft + body + pad into a fresh Test world (on the pad, intact).
     fn wrap(craft: FlightCraft, body: ActiveBody, pad: LaunchPad) -> Self {
+        let contact = body_contact(body.mass, &craft.voxels);
         Self {
             params: FlightParams {
                 mu: BODY.mu,
@@ -715,7 +810,7 @@ impl WorkshopWorld {
                 ground: Some(GroundContact {
                     normal: DVec3::Y,
                     offset: BODY.radius,
-                    contact: ContactParams::default(),
+                    contact,
                 }),
             },
             body,
@@ -895,13 +990,14 @@ impl WorkshopWorld {
         let shape = craft_collision_shape(&self.craft.voxels);
         let bounds = craft_bounds(&self.craft.voxels);
         let ground = self.ground_shape();
+        let contact = self.params.ground.map(|g| g.contact).unwrap_or_default();
         let (cf, _) = ground_contact_wrench(
             &self.body,
             &shape,
             bounds,
             self.craft.dry_com,
             &ground,
-            &ContactParams::default(),
+            &contact,
         );
         if let Some(frags) = fracture_on_impact(&self.craft.voxels, &self.body, cf) {
             self.fragments = frags;
@@ -912,11 +1008,35 @@ impl WorkshopWorld {
         false
     }
 
+    /// Advance the rocket Test (intact craft or its debris) by one frame of `frame_dt` seconds, in
+    /// `SUBSTEP_DT` substeps scaled by the warp.
+    fn advance_rocket(&mut self, frame_dt: f64) {
+        self.accumulator += frame_dt * self.warp;
+        let mut n = 0;
+        while self.accumulator >= SUBSTEP_DT && n < MAX_SUBSTEPS {
+            match self.state {
+                CraftState::Intact => {
+                    if self.step_intact(SUBSTEP_DT) {
+                        self.accumulator = 0.0;
+                        break;
+                    }
+                }
+                CraftState::Fractured => self.step_fragments(SUBSTEP_DT),
+            }
+            self.accumulator -= SUBSTEP_DT;
+            n += 1;
+        }
+    }
+
     /// Advance the debris one substep: gravity + ground + pairwise contact, then integrate.
     fn step_fragments(&mut self, dt: f64) {
         let ground = self.ground_shape();
-        let params = ContactParams::default();
         let n = self.fragments.len();
+        let params: Vec<ContactParams> = self
+            .fragments
+            .iter()
+            .map(|(v, b)| body_contact(b.mass, v))
+            .collect();
         let shapes: Vec<CollisionShape> = self
             .fragments
             .iter()
@@ -942,7 +1062,7 @@ impl WorkshopWorld {
             let (_, b) = &self.fragments[i];
             acc[i].0 += Self::gravity_force(b);
             let (gf, gt) =
-                ground_contact_wrench(b, &shapes[i], bounds[i], coms[i], &ground, &params);
+                ground_contact_wrench(b, &shapes[i], bounds[i], coms[i], &ground, &params[i]);
             acc[i].0 += gf;
             acc[i].1 += gt;
         }
@@ -950,8 +1070,14 @@ impl WorkshopWorld {
             for j in (i + 1)..n {
                 let (_, bi) = &self.fragments[i];
                 let (_, bj) = &self.fragments[j];
+                // The softer of the two, so the pair's contact is no stiffer than either body's.
+                let pair = if params[i].normal_stiffness <= params[j].normal_stiffness {
+                    params[i]
+                } else {
+                    params[j]
+                };
                 let ((fa, ta), (fb, tb)) = body_contact_wrench(
-                    bi, &shapes[i], bounds[i], coms[i], bj, &shapes[j], bounds[j], coms[j], &params,
+                    bi, &shapes[i], bounds[i], coms[i], bj, &shapes[j], bounds[j], coms[j], &pair,
                 );
                 acc[i].0 += fa;
                 acc[i].1 += ta;
@@ -1008,8 +1134,9 @@ pub struct WorkshopScenePlugin;
 
 impl Plugin for WorkshopScenePlugin {
     fn build(&self, app: &mut App) {
+        let args: Vec<String> = std::env::args().collect();
         app.add_plugins(FloatingOriginPlugin)
-            .init_state::<WorkshopMode>()
+            .insert_state(start_mode(&args))
             .insert_resource(parse_moon_mode())
             .insert_resource(WorkshopWorld::new())
             // Seed Build with the default flyable lattice (a control point + engine + battery +
@@ -1093,6 +1220,17 @@ impl Plugin for WorkshopScenePlugin {
                     .in_set(crate::frame_order::FrameSystems::Scene),
             );
         crate::frame_order::order_frame_systems(app);
+    }
+}
+
+/// The mode the workshop starts in: Test when the first argument after `workshop` is `test`
+/// (`-- workshop test`), Build otherwise.
+fn start_mode(args: &[String]) -> WorkshopMode {
+    let after = args.iter().skip_while(|a| *a != "workshop").nth(1);
+    if after.map(String::as_str) == Some("test") {
+        WorkshopMode::Test
+    } else {
+        WorkshopMode::Build
     }
 }
 
@@ -2144,21 +2282,7 @@ fn step_workshop(
         }
         return;
     }
-    world.accumulator += frame_dt * world.warp;
-    let mut n = 0;
-    while world.accumulator >= SUBSTEP_DT && n < MAX_SUBSTEPS {
-        match world.state {
-            CraftState::Intact => {
-                if world.step_intact(SUBSTEP_DT) {
-                    world.accumulator = 0.0;
-                    break;
-                }
-            }
-            CraftState::Fractured => world.step_fragments(SUBSTEP_DT),
-        }
-        world.accumulator -= SUBSTEP_DT;
-        n += 1;
-    }
+    world.advance_rocket(frame_dt);
 }
 
 /// Rebuilds the rendered craft/debris entities when the Test world changes (enter, fracture,

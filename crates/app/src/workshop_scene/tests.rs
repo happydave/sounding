@@ -122,6 +122,354 @@ fn default_lattice_is_not_a_rover() {
     assert!(assemble_rover(&default_lattice(), DVec3::ZERO, ROVER_GRAVITY).is_none());
 }
 
+/// The rocket Test sized to its build (WI 3065): the shipping 0.1 m default craft beside the same
+/// lattice at 1 m cells, stepped through `advance_rocket` as `step_workshop` steps it.
+mod rocket_test {
+    use super::*;
+
+    const FRAME_DT: f64 = 1.0 / 60.0;
+
+    /// The default lattice at cell size `s`, its devices massed for that cell.
+    fn lattice_at(s: f64) -> VoxelCraft {
+        let mut v = default_lattice();
+        v.cell_size = s;
+        for d in &mut v.devices {
+            d.mass = device_mass(d.kind, s);
+        }
+        v
+    }
+
+    fn altitude(world: &WorkshopWorld) -> f64 {
+        world.body.position.y - BODY.radius
+    }
+
+    fn up_tilt(body: &ActiveBody) -> f64 {
+        (body.orientation * DVec3::Y).angle_between(DVec3::Y)
+    }
+
+    /// Steps `secs` of 60 Hz frames, applying `(throttle, attitude)` from `input(t)` as
+    /// `workshop_input` does, and calls `each(world, t)` after every frame.
+    fn run(
+        world: &mut WorkshopWorld,
+        secs: f64,
+        input: impl Fn(f64) -> (f64, DVec3),
+        mut each: impl FnMut(&WorkshopWorld, f64),
+    ) {
+        let frames = (secs / FRAME_DT).round() as usize;
+        for f in 0..frames {
+            let t = f as f64 * FRAME_DT;
+            if world.state == CraftState::Intact {
+                let (throttle, attitude) = input(t);
+                let orientation = world.body.orientation;
+                world.throttle = throttle;
+                world
+                    .craft
+                    .apply_command(&Command::SetThrottle(throttle), orientation);
+                world
+                    .craft
+                    .apply_command(&Command::SetAttitude(attitude), orientation);
+            }
+            world.advance_rocket(FRAME_DT);
+            each(world, t + FRAME_DT);
+        }
+    }
+
+    fn idle(_: f64) -> (f64, DVec3) {
+        (0.0, DVec3::ZERO)
+    }
+
+    /// Asserts the craft rests on the pad through 10 s of idle frames.
+    fn assert_rests(mut world: WorkshopWorld, label: &str) {
+        let rest = altitude(&world);
+        run(&mut world, 10.0, idle, |w, t| {
+            assert!(
+                w.state == CraftState::Intact,
+                "{label}: fractured at t = {t:.3} s"
+            );
+            if t < 1.0 {
+                return;
+            }
+            let om = w.body.angular_velocity();
+            for (axis, v) in [("x", om.x), ("y", om.y), ("z", om.z)] {
+                assert!(
+                    v.abs() <= 0.5,
+                    "{label}: ω.{axis} = {v:.4} rad/s at t = {t:.3} s"
+                );
+            }
+            let alt = altitude(w);
+            assert!(
+                alt >= rest - 0.005 && alt <= rest + 0.0005,
+                "{label}: CoM altitude {alt:.5} m, rest {rest:.5} m, at t = {t:.3} s"
+            );
+            assert!(
+                w.body.velocity.y.abs() <= 0.05,
+                "{label}: v.y = {:.4} m/s at t = {t:.3} s",
+                w.body.velocity.y
+            );
+        });
+        let tilt = up_tilt(&world.body);
+        assert!(
+            tilt <= 0.01,
+            "{label}: up vector {tilt:.5} rad off vertical"
+        );
+    }
+
+    #[test]
+    fn the_default_craft_rests_on_the_pad() {
+        assert_rests(WorkshopWorld::new(), "0.1 m default");
+    }
+
+    #[test]
+    fn the_default_lattice_at_one_metre_cells_rests() {
+        assert_rests(WorkshopWorld::from_lattice(&lattice_at(1.0)), "1 m");
+    }
+
+    /// No engine, so no propellant: a light body held only by the sized contact.
+    #[test]
+    fn an_engineless_build_rests() {
+        let mut v = default_lattice();
+        v.devices.retain(|d| d.kind != DeviceKind::Engine);
+        let world = WorkshopWorld::from_lattice(&v);
+        assert_eq!(world.craft.propulsion.propellant(), 0.0);
+        assert_rests(world, "engineless");
+    }
+
+    #[test]
+    fn propellant_and_flow_scale_with_cell_volume() {
+        let small = WorkshopWorld::new();
+        let large = WorkshopWorld::from_lattice(&lattice_at(1.0));
+        let flow = |w: &WorkshopWorld| w.craft.propulsion.engines[0].max_mass_flow;
+        assert!((small.craft.propulsion.propellant() - 1.5).abs() < 1e-9);
+        assert!((flow(&small) - 0.09).abs() < 1e-12);
+        assert!((large.craft.propulsion.propellant() - 1_500.0).abs() < 1e-6);
+        assert!((flow(&large) - 90.0).abs() < 1e-9);
+        // Thrust over wet weight, equal at both scales.
+        let twr = |w: &WorkshopWorld| {
+            let e = &w.craft.propulsion.engines[0];
+            e.exhaust_velocity * e.max_mass_flow / (w.body.mass * 9.81)
+        };
+        let (a, b) = (twr(&small), twr(&large));
+        assert!((a - b).abs() <= 1e-9 * b, "T/W {a} at 0.1 m, {b} at 1 m");
+    }
+
+    #[test]
+    fn attitude_authority_is_an_inertia_rate() {
+        for w in [
+            WorkshopWorld::new(),
+            WorkshopWorld::from_lattice(&lattice_at(1.0)),
+        ] {
+            let mp = w.craft.voxels.mass_properties().unwrap();
+            let moment = mp.principal_moments.element_sum() / 3.0;
+            let att = &w.craft.attitude;
+            assert!((att.authority / moment - MANUAL_ANGULAR_ACCEL).abs() < 1e-9);
+            let wheels = att.actuators.wheels.as_ref().expect("reaction wheels");
+            assert!((wheels.max_torque / moment - WHEEL_ANGULAR_ACCEL).abs() < 1e-9);
+        }
+    }
+
+    /// W held for half a second on the pad pitches the craft gently; it does not spin it apart.
+    #[test]
+    fn an_attitude_key_on_the_pad_does_not_shatter_the_craft() {
+        let mut world = WorkshopWorld::new();
+        run(
+            &mut world,
+            2.0,
+            |t| (0.0, if t < 0.5 { DVec3::X } else { DVec3::ZERO }),
+            |w, t| {
+                assert!(w.state == CraftState::Intact, "fractured at t = {t:.3} s");
+                let om = w.body.angular_velocity();
+                for (axis, v) in [("x", om.x), ("y", om.y), ("z", om.z)] {
+                    assert!(v.abs() <= 1.0, "ω.{axis} = {v:.4} rad/s at t = {t:.3} s");
+                }
+            },
+        );
+    }
+
+    /// Sized so the stiffest mode, with one whole face touching, is `CRAFT_CONTACT_OMEGA`:
+    /// `n·k·(1/m + r²/I_min) = ω²`, with `n` the vertices on the most-populated extreme face.
+    #[test]
+    fn the_contact_bounds_the_stiffest_mode() {
+        let mut column = VoxelCraft::new(0.1);
+        for x in 0..6 {
+            column.voxels.push(Voxel {
+                cell: IVec3::new(x, 0, 0),
+                material: FRAME,
+            });
+        }
+        for (voxels, mass, points) in [
+            (default_lattice(), 22.4, 16),
+            (lattice_at(1.0), 22_400.0, 16),
+            (column.clone(), column.mass_properties().unwrap().mass, 24),
+        ] {
+            let (params, n) = size_contact(mass, &voxels).expect("sizable");
+            assert_eq!(n, points);
+            let mp = voxels.mass_properties().unwrap();
+            let i_min = mp.principal_moments.min_element();
+            let s = voxels.cell_size;
+            let reach = voxels
+                .voxels
+                .iter()
+                .flat_map(|v| {
+                    let lo = v.cell.as_dvec3() * s;
+                    [0.0, s].into_iter().flat_map(move |x| {
+                        [0.0, s]
+                            .into_iter()
+                            .flat_map(move |y| [0.0, s].map(move |z| lo + DVec3::new(x, y, z)))
+                    })
+                })
+                .map(|c| (c - mp.center_of_mass).length())
+                .fold(0.0_f64, f64::max);
+            let mode =
+                points as f64 * params.normal_stiffness * (1.0 / mass + reach * reach / i_min);
+            let want = CRAFT_CONTACT_OMEGA * CRAFT_CONTACT_OMEGA;
+            assert!(
+                (mode - want).abs() <= 1e-9 * want,
+                "stiffest mode² {mode} against ω² {want} ({points} points)"
+            );
+        }
+        const { assert!(CRAFT_CONTACT_OMEGA * SUBSTEP_DT < 1.0) };
+    }
+
+    /// A drop at 10 m/s, which the 1 m design survives, leaves the 0.1 m craft intact: the fracture
+    /// check reads the force the flight applied.
+    #[test]
+    fn a_ten_metre_per_second_drop_leaves_the_small_craft_intact() {
+        let mut world = WorkshopWorld::new();
+        world.body.position.y += 0.002;
+        world.body.velocity = DVec3::new(0.0, -10.0, 0.0);
+        run(&mut world, 2.0, idle, |w, t| {
+            assert!(w.state == CraftState::Intact, "fractured at t = {t:.3} s");
+        });
+    }
+
+    #[test]
+    fn a_twenty_metre_per_second_crash_shatters_the_one_metre_craft() {
+        let mut world = WorkshopWorld::from_lattice(&lattice_at(1.0));
+        world.body.position.y += 0.02;
+        world.body.velocity = DVec3::new(0.0, -20.0, 0.0);
+        run(&mut world, 2.0, idle, |_, _| {});
+        assert!(world.state == CraftState::Fractured);
+    }
+
+    /// The debris of a 0.1 m craft, broken where it rests, settles on the pad: each fragment's
+    /// contact is sized to it.
+    #[test]
+    fn small_debris_settles_on_the_pad() {
+        let mut world = WorkshopWorld::new();
+        let frags = sounding_sim::breakage::fracture(
+            &world.craft.voxels,
+            &world.body,
+            DVec3::new(0.0, 1.0e6, 0.0),
+        )
+        .expect("a 10⁵ g load breaks the craft");
+        assert!(frags.len() > 1);
+        world.fragments = frags;
+        world.state = CraftState::Fractured;
+        run(&mut world, 5.0, idle, |_, _| {});
+        let s = world.craft.voxels.cell_size;
+        for (i, (_, b)) in world.fragments.iter().enumerate() {
+            assert!(
+                b.position.is_finite() && b.velocity.is_finite(),
+                "fragment {i} not finite"
+            );
+            assert!(
+                b.position.y >= BODY.radius - s,
+                "fragment {i} {:.4} m below the pad",
+                BODY.radius - b.position.y
+            );
+            let speed = b.velocity.length();
+            assert!(speed <= 1.0, "fragment {i} still moving at {speed:.3} m/s");
+        }
+    }
+
+    /// A one-cell fragment resting on a 16×16×16 one settles: their contact takes the lighter body's
+    /// sizing. The heavier one's is about 16 times stiffer, past the pebble's stable step.
+    #[test]
+    fn a_small_fragment_on_a_large_one_settles() {
+        let s = 0.1;
+        let cube = |n: i32| {
+            let mut v = VoxelCraft::new(s);
+            for x in 0..n {
+                for y in 0..n {
+                    for z in 0..n {
+                        v.voxels.push(Voxel {
+                            cell: IVec3::new(x, y, z),
+                            material: FRAME,
+                        });
+                    }
+                }
+            }
+            v
+        };
+        let resting = |v: &VoxelCraft, bottom: f64| {
+            let mp = v.mass_properties().unwrap();
+            let centre = DVec3::new(0.0, BODY.radius + bottom, 0.0) + mp.center_of_mass;
+            ActiveBody::new(centre, DVec3::ZERO, mp.mass, mp.inertia)
+        };
+        let (block, pebble) = (cube(16), cube(1));
+        let fragments = vec![
+            (block.clone(), resting(&block, 0.0)),
+            (pebble.clone(), resting(&pebble, 16.0 * s)),
+        ];
+        let mut world = WorkshopWorld::new();
+        world.fragments = fragments;
+        world.state = CraftState::Fractured;
+        run(&mut world, 5.0, idle, |_, _| {});
+        for (i, (_, b)) in world.fragments.iter().enumerate() {
+            let speed = b.velocity.length();
+            assert!(
+                b.position.is_finite() && speed <= 0.1,
+                "fragment {i} moving at {speed:.3} m/s"
+            );
+        }
+        let (_, pebble_body) = &world.fragments[1];
+        assert!(
+            pebble_body.position.y > BODY.radius + 16.0 * s,
+            "the pebble left the block's top"
+        );
+    }
+
+    /// Full throttle for 3 s lifts the craft above 1 m but under 50 m (thrust-to-weight ≈ 1.2), and it
+    /// comes back down intact.
+    #[test]
+    fn a_throttle_flight_lifts_and_comes_back() {
+        let mut world = WorkshopWorld::new();
+        let mut top = 0.0_f64;
+        run(
+            &mut world,
+            20.0,
+            |t| (if t < 3.0 { 1.0 } else { 0.0 }, DVec3::ZERO),
+            |w, t| {
+                assert!(w.state == CraftState::Intact, "fractured at t = {t:.3} s");
+                top = top.max(altitude(w));
+            },
+        );
+        assert!(top > 1.0 && top < 50.0, "top altitude {top:.2} m");
+        assert!(
+            altitude(&world) < 0.5,
+            "still {:.2} m up at 20 s",
+            altitude(&world)
+        );
+    }
+
+    #[test]
+    fn workshop_test_starts_in_test() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            start_mode(&args(&["sounding", "workshop", "test"])),
+            WorkshopMode::Test
+        );
+        assert_eq!(
+            start_mode(&args(&["sounding", "workshop"])),
+            WorkshopMode::Build
+        );
+        assert_eq!(
+            start_mode(&args(&["sounding", "workshop", "moon"])),
+            WorkshopMode::Build
+        );
+    }
+}
+
 /// The Build UI laid out headless at 1280×720 (WI 2991, the WI 2986 stacking class).
 mod build_ui_layout {
     use super::*;
