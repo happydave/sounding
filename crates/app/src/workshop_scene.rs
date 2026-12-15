@@ -32,7 +32,7 @@
 //! 6/7 wheel drive / drive+steer); the craft renders as a **solid** mesh, gizmos only overlay the
 //! CoM / inertia axes / hover. Arrows + Space remain a keyboard fallback.
 
-use bevy::camera::Exposure;
+use bevy::camera::{Exposure, PerspectiveProjection};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::{
     atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
@@ -138,6 +138,18 @@ enum CraftState {
 
 /// Rover acceleration gravity in the workshop (m/s²).
 const ROVER_GRAVITY: f64 = 9.81;
+/// The share of the Test camera's vertical field of view that the build's bounding sphere spans
+/// (WI 3122).
+const CHASE_FRAME_SHARE: f64 = 0.45;
+/// The least gap (m) between the build's bounding sphere and a Test chase camera, which keeps a tiny
+/// build clear of the 0.1 m near plane.
+const CHASE_MIN_GAP_M: f64 = 0.3;
+/// The rocket chase camera's direction from the craft.
+const ROCKET_CHASE_DIR: Vec3 = Vec3::new(14.0, 7.0, 16.0);
+/// The rover chase camera's look target and its eye offset from that target, before sizing: the
+/// eye sits behind and above the rover and looks a little ahead of it.
+const ROVER_CHASE_TARGET: Vec3 = Vec3::new(0.0, 1.0, 4.0);
+const ROVER_CHASE_OFFSET: Vec3 = Vec3::new(0.0, 6.0, -20.0);
 /// Max rover physics substeps per frame (the rover sub-steps far finer than the rocket path).
 const ROVER_MAX_SUBSTEPS: u32 = 64;
 /// Brake torque per kg of rover mass (N·m/kg). Well above the drive torque (≈4 N·m/kg) so braking
@@ -551,6 +563,8 @@ struct RoverState {
     /// The flat-ground height (local y) the debris rests on — the terrain height under the rover at
     /// the moment of fracture (the pad is flat; ramp-aware debris contact is deferred).
     debris_ground_y: f64,
+    /// The rover's radius about its CoM, wheels included, which sizes the chase camera (WI 3122).
+    view_radius: f64,
 }
 
 impl RoverState {
@@ -585,6 +599,8 @@ struct WorkshopWorld {
     dirty: bool,
     /// When the build is a rover, its rover state; `None` for a rocket (the existing path).
     rover: Option<RoverState>,
+    /// The flight craft's bounding radius about its CoM, which sizes the follow camera (WI 3122).
+    view_radius: f64,
 }
 
 /// The default workshop craft as an **editable lattice**: a 2×2×2 "test frame" with a control
@@ -764,7 +780,6 @@ impl WorkshopWorld {
                 }),
             },
             body,
-            craft,
             pad,
             accumulator: 0.0,
             throttle: 0.0,
@@ -773,6 +788,8 @@ impl WorkshopWorld {
             fragments: Vec::new(),
             dirty: true,
             rover: None,
+            view_radius: craft_bounding_radius(&craft.voxels).unwrap_or(0.0),
+            craft,
         }
     }
 
@@ -831,6 +848,7 @@ impl WorkshopWorld {
         let drop = wheel_drop.max(chassis_drop) + 0.05;
         rover.body.position = DVec3::new(0.0, ground_h + drop, 0.0);
         let spin_angle = vec![0.0; rover.wheels.len()];
+        let view_radius = rover_view_radius(&lattice, &rover);
         world.rover = Some(RoverState {
             rover,
             ground,
@@ -856,6 +874,7 @@ impl WorkshopWorld {
             fractured: false,
             fragments: Vec::new(),
             debris_ground_y: 0.0,
+            view_radius,
         });
         world
     }
@@ -1457,9 +1476,11 @@ fn enter_test(
         } else {
             (8_000.0, 0.0)
         };
+        let radius = world.rover.as_ref().map_or(0.0, |rs| rs.view_radius);
+        let (target, eye) = rover_chase_pose(radius, &ChaseLook::default());
         commands.spawn((
             Camera3d::default(),
-            Transform::from_xyz(0.0, 7.0, -16.0).looking_at(Vec3::new(0.0, 1.0, 4.0), Vec3::Y),
+            Transform::from_translation(eye).looking_at(target, Vec3::Y),
             AmbientLight {
                 brightness: ambient,
                 ..default()
@@ -1694,7 +1715,8 @@ fn enter_test(
         TestEntity,
     ));
 
-    let cam = world.focus() + DVec3::new(14.0, 7.0, 16.0);
+    let cam =
+        world.focus() + rocket_chase_offset(world.view_radius, &ChaseLook::default()).as_dvec3();
     // No `Transform` on the atmosphere: Bevy then puts the planet centre `inner_radius` below
     // the render origin.
     commands.spawn((
@@ -1703,7 +1725,7 @@ fn enter_test(
     ));
     commands.spawn((
         Camera3d::default(),
-        Transform::from_translation(cam.as_vec3()).looking_at(Vec3::new(0.0, 2.0, 0.0), Vec3::Y),
+        Transform::from_translation(cam.as_vec3()).looking_at(world.focus().as_vec3(), Vec3::Y),
         AtmosphereSettings::default(),
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,
@@ -2487,6 +2509,41 @@ fn moon_active(moon: Option<Res<MoonRender>>) -> bool {
     moon.is_some()
 }
 
+/// The chase distance (m) at which a build of bounding radius `radius` spans [`CHASE_FRAME_SHARE`]
+/// of the Test camera's vertical field of view, and at least [`CHASE_MIN_GAP_M`] beyond the build
+/// (WI 3122). The Test cameras are `Camera3d::default()`, so their field of view is Bevy's default.
+fn chase_distance(radius: f64) -> f64 {
+    let fov = PerspectiveProjection::default().fov as f64;
+    (radius / (CHASE_FRAME_SHARE * fov * 0.5).sin()).max(radius + CHASE_MIN_GAP_M)
+}
+
+/// The rocket chase camera's eye offset from the craft: [`ROCKET_CHASE_DIR`] at the chase distance,
+/// orbited by the free-look (WI 665), which keeps the distance.
+fn rocket_chase_offset(radius: f64, look: &ChaseLook) -> Vec3 {
+    let base = ROCKET_CHASE_DIR.normalize() * chase_distance(radius) as f32;
+    orbit_offset(base, look.yaw, look.pitch)
+}
+
+/// The rover chase camera's look target and eye, in the rover-anchored render frame (the rover's
+/// CoM at the origin): the default pose scaled so the eye sits at the chase distance from the CoM.
+fn rover_chase_pose(radius: f64, look: &ChaseLook) -> (Vec3, Vec3) {
+    let k = chase_distance(radius) as f32 / (ROVER_CHASE_TARGET + ROVER_CHASE_OFFSET).length();
+    let target = ROVER_CHASE_TARGET * k;
+    let eye = target + orbit_offset(ROVER_CHASE_OFFSET * k, look.yaw, look.pitch);
+    (target, eye)
+}
+
+/// The rover's radius about its CoM: the chassis's bounding radius, or a wheel's reach (mount,
+/// suspension rest length and wheel radius) where that is farther.
+fn rover_view_radius(lattice: &VoxelCraft, rover: &Rover) -> f64 {
+    let chassis = craft_bounding_radius(lattice).unwrap_or(0.0);
+    rover
+        .wheels
+        .iter()
+        .map(|w| w.mount.length() + w.rest_length + w.radius)
+        .fold(chassis, f64::max)
+}
+
 fn follow_camera(
     world: Res<WorkshopWorld>,
     look: Res<ChaseLook>,
@@ -2497,9 +2554,7 @@ fn follow_camera(
     }
     if let Ok((mut tf, mut placement)) = camera.single_mut() {
         let target = world.focus();
-        // Default chase offset, orbited by the gamepad free-look (WI 665); (0,0) keeps the old view.
-        let off = orbit_offset(Vec3::new(14.0, 7.0, 16.0), look.yaw, look.pitch);
-        let eye = target + off.as_dvec3();
+        let eye = target + rocket_chase_offset(world.view_radius, &look).as_dvec3();
         placement.0 = WorldPos::new(FrameId::CENTRAL_BODY, eye);
         let look_dir = (target - eye).as_vec3().normalize_or_zero();
         if look_dir != Vec3::ZERO {
@@ -2516,13 +2571,12 @@ fn rover_chase_camera(
     look: Res<ChaseLook>,
     mut camera: Query<&mut Transform, With<RoverTestCam>>,
 ) {
-    if world.rover.is_none() {
+    let Some(rs) = &world.rover else {
         return;
-    }
+    };
     if let Ok(mut tf) = camera.single_mut() {
-        let target = Vec3::new(0.0, 1.0, 4.0);
-        let off = orbit_offset(Vec3::new(0.0, 6.0, -20.0), look.yaw, look.pitch);
-        *tf = Transform::from_translation(target + off).looking_at(target, Vec3::Y);
+        let (target, eye) = rover_chase_pose(rs.view_radius, &look);
+        *tf = Transform::from_translation(eye).looking_at(target, Vec3::Y);
     }
 }
 

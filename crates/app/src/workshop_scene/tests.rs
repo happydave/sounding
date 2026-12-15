@@ -815,3 +815,309 @@ mod build_ui_layout {
         assert!(!overlap(h, rect(&app, help)), "HUD {h:?} on the help line");
     }
 }
+
+/// The Test chase cameras framed by the build's size (WI 3122): each camera system runs once in a
+/// headless app, and the build's corners are projected through its pose at 1280×720.
+mod chase_framing {
+    use super::*;
+    use crate::editor::WheelPreset;
+    use crate::peer_marker::{project, ScreenPos};
+    use bevy::camera::PerspectiveProjection;
+    use sounding_sim::voxel::{Part, PartKind, SuspensionSpec};
+
+    const SIZE: Vec2 = Vec2::new(1280.0, 720.0);
+    /// The share of the frame a build may span, as the larger of its height and width fractions.
+    const SHARE: std::ops::RangeInclusive<f32> = 0.15..=0.6;
+
+    /// The share of the frame `points` (render space) span from a camera at `eye` with `rotation`,
+    /// or the first point that lands off screen.
+    fn share(points: &[DVec3], eye: DVec3, rotation: Quat) -> Result<f32, String> {
+        let fov = PerspectiveProjection::default().fov;
+        let mut lo = Vec2::splat(f32::INFINITY);
+        let mut hi = Vec2::splat(f32::NEG_INFINITY);
+        for p in points {
+            match project(rotation.inverse() * (*p - eye).as_vec3(), fov, SIZE) {
+                ScreenPos::On(px) => {
+                    lo = lo.min(px);
+                    hi = hi.max(px);
+                }
+                ScreenPos::Off(_) => return Err(format!("{p:?} off screen")),
+            }
+        }
+        let span = hi - lo;
+        Ok((span.y / SIZE.y).max(span.x / SIZE.x))
+    }
+
+    /// Asserts every case's share lies in [`SHARE`], listing them all on failure.
+    fn assert_framed(results: &[(String, Result<f32, String>)]) {
+        let bad = results
+            .iter()
+            .any(|(_, r)| !r.as_ref().is_ok_and(|s| SHARE.contains(s)));
+        assert!(!bad, "shares outside {SHARE:?}: {results:?}");
+    }
+
+    /// The eight corners of every cell, in the lattice frame.
+    fn corners(v: &VoxelCraft) -> Vec<DVec3> {
+        let s = v.cell_size;
+        let mut out = Vec::new();
+        for vox in &v.voxels {
+            let lo = vox.cell.as_dvec3() * s;
+            for c in 0..8 {
+                let d = DVec3::new((c & 1) as f64, ((c >> 1) & 1) as f64, ((c >> 2) & 1) as f64);
+                out.push(lo + d * s);
+            }
+        }
+        out
+    }
+
+    /// The default lattice at cell size `s`, its devices massed for that cell.
+    fn default_at(s: f64) -> VoxelCraft {
+        let mut v = default_lattice();
+        v.cell_size = s;
+        for d in &mut v.devices {
+            d.mass = device_mass(d.kind, s);
+        }
+        v
+    }
+
+    /// The default lattice with frame cells added over `x × y × z`.
+    fn grown(x: i32, y: i32, z: i32) -> VoxelCraft {
+        let mut v = default_lattice();
+        for cx in 0..x {
+            for cy in 0..y {
+                for cz in 0..z {
+                    let cell = IVec3::new(cx, cy, cz);
+                    if !v.voxels.iter().any(|vox| vox.cell == cell) {
+                        v.voxels.push(Voxel {
+                            cell,
+                            material: FRAME,
+                        });
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    /// Runs `follow_camera` once for a Test world built from `lattice`, returning the world and
+    /// the camera's eye and rotation.
+    fn rocket_view(lattice: &VoxelCraft, look: ChaseLook) -> (WorkshopWorld, DVec3, Quat) {
+        let mut app = App::new();
+        app.insert_resource(WorkshopWorld::from_lattice(lattice))
+            .insert_resource(look)
+            .add_systems(Update, follow_camera);
+        let cam = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                WorldPlacement(WorldPos::new(FrameId::CENTRAL_BODY, DVec3::ZERO)),
+                AnchorCamera,
+            ))
+            .id();
+        app.update();
+        let eye = app
+            .world()
+            .get::<WorldPlacement>(cam)
+            .expect("placed")
+            .0
+            .pos;
+        let rotation = app.world().get::<Transform>(cam).expect("posed").rotation;
+        let world = app
+            .world_mut()
+            .remove_resource::<WorkshopWorld>()
+            .expect("world");
+        (world, eye, rotation)
+    }
+
+    /// The share of the frame the resting rocket built from `lattice` spans.
+    fn rocket_share(lattice: &VoxelCraft) -> Result<f32, String> {
+        let (world, eye, rotation) = rocket_view(lattice, ChaseLook::default());
+        let origin = world.mesh_origin(&world.body, world.craft.dry_com);
+        let q = world.body.orientation;
+        let points: Vec<DVec3> = corners(&world.craft.voxels)
+            .into_iter()
+            .map(|c| origin + q * c)
+            .collect();
+        share(&points, eye, rotation)
+    }
+
+    #[test]
+    fn the_chase_distance_is_proportional_with_a_floor() {
+        let ratio = chase_distance(10.0) / chase_distance(0.1);
+        assert!((ratio - 100.0).abs() < 1e-9 * 100.0, "ratio {ratio}");
+        let tiny = chase_distance(0.01);
+        assert!(tiny >= 0.31, "a 0.01 m build's distance {tiny}");
+    }
+
+    #[test]
+    fn the_free_look_keeps_the_chase_distance() {
+        let v = default_lattice();
+        let (world, still, _) = rocket_view(&v, ChaseLook::default());
+        let (_, looked, _) = rocket_view(
+            &v,
+            ChaseLook {
+                yaw: 1.0,
+                pitch: 0.3,
+            },
+        );
+        let focus = world.focus();
+        let (d0, d1) = ((still - focus).length(), (looked - focus).length());
+        assert!(
+            still.distance(looked) > 0.1 * d0,
+            "the look moved the eye: {still:?} → {looked:?}"
+        );
+        assert!((d1 - d0).abs() < 1e-4 * d0, "distance {d0} → {d1}");
+    }
+
+    #[test]
+    fn the_rocket_camera_frames_the_build_at_every_scale() {
+        let cases = [
+            ("default 0.05 m", default_at(0.05)),
+            ("default 0.1 m", default_at(0.1)),
+            ("default 1 m", default_at(1.0)),
+            ("tower 2×16×2 0.1 m", grown(2, 16, 2)),
+            ("slab 16×1×4 0.1 m", grown(16, 1, 4)),
+        ];
+        let results: Vec<_> = cases
+            .iter()
+            .map(|(label, v)| (label.to_string(), rocket_share(v)))
+            .collect();
+        assert_framed(&results);
+    }
+
+    /// A rover as `-- rover` builds it: a 3×1×5 slab with an OffRoad wheel station at each bottom
+    /// corner, at cell size `cell`.
+    fn rover_at(cell: f64) -> VoxelCraft {
+        rover_of(cell, 3, 5)
+    }
+
+    /// A `w × 1 × l` slab of cells with an OffRoad wheel station at each bottom corner.
+    fn rover_of(cell: f64, w: i32, l: i32) -> VoxelCraft {
+        let mut craft = VoxelCraft::new(cell);
+        for x in 0..w {
+            for z in 0..l {
+                craft.voxels.push(Voxel {
+                    cell: IVec3::new(x, 0, z),
+                    material: Material::COMPOSITE,
+                });
+            }
+        }
+        let preset = WheelPreset::OffRoad;
+        let (fx, fz, drop) = (w as f64 * cell, l as f64 * cell, 0.2 * cell);
+        for (id, (x, z, steer)) in [
+            (0.0, 0.0, false),
+            (fx, 0.0, false),
+            (0.0, fz, true),
+            (fx, fz, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mount = DVec3::new(x, -drop, z);
+            let station = Some(id as u32);
+            let wheel_mass = (8.0 * cell).max(0.5);
+            craft.parts.push(Part {
+                mount,
+                mass: wheel_mass,
+                kind: PartKind::Rim(preset.rim(cell, steer)),
+                station,
+            });
+            craft.parts.push(Part {
+                mount,
+                mass: wheel_mass,
+                kind: PartKind::Tire(preset.tire(cell)),
+                station,
+            });
+            craft.parts.push(Part {
+                mount,
+                mass: (4.0 * cell).max(0.3),
+                kind: PartKind::Suspension(SuspensionSpec::for_cell_size(cell)),
+                station,
+            });
+        }
+        craft
+    }
+
+    /// The share of the frame the resting rover built from `lattice` spans under `rover_chase_camera`:
+    /// its cell corners and each wheel's top, bottom, front and back.
+    fn rover_share(lattice: &VoxelCraft) -> Result<f32, String> {
+        let asm = assemble_rover(lattice, DVec3::ZERO, ROVER_GRAVITY).expect("a rover");
+        let world = WorkshopWorld::rover(
+            asm,
+            lattice.clone(),
+            TestGround::Flat(Terrain {
+                amplitude: 0.0,
+                ..Default::default()
+            }),
+        );
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(ChaseLook::default())
+            .add_systems(Update, rover_chase_camera);
+        let cam = app
+            .world_mut()
+            .spawn((Transform::default(), RoverTestCam))
+            .id();
+        app.update();
+        let tf = *app.world().get::<Transform>(cam).expect("posed");
+        let world = app.world().resource::<WorkshopWorld>();
+        let rs = world.rover.as_ref().expect("rover world");
+        let q = rs.rover.body.orientation;
+        let (up, fwd) = (q * DVec3::Y, q * DVec3::Z);
+        let mut points: Vec<DVec3> = corners(&rs.lattice)
+            .into_iter()
+            .map(|c| q * (c - rs.com))
+            .collect();
+        for w in &rs.rover.wheels {
+            let centre = q * w.mount - up * w.rest_length;
+            for d in [up, -up, fwd, -fwd] {
+                points.push(centre + d * w.radius);
+            }
+        }
+        share(&points, tf.translation.as_dvec3(), tf.rotation)
+    }
+
+    #[test]
+    fn the_rover_radius_reaches_past_its_wheels() {
+        let lattice = rover_of(0.1, 1, 1);
+        let asm = assemble_rover(&lattice, DVec3::ZERO, ROVER_GRAVITY).expect("a rover");
+        let reach = asm
+            .rover
+            .wheels
+            .iter()
+            .map(|w| w.mount.length() + w.rest_length + w.radius)
+            .fold(0.0, f64::max);
+        let chassis = craft_bounding_radius(&lattice).expect("cells");
+        assert!(
+            reach > chassis,
+            "the fixture's wheels reach {reach} m, chassis {chassis} m"
+        );
+        let world = WorkshopWorld::rover(
+            asm,
+            lattice,
+            TestGround::Flat(Terrain {
+                amplitude: 0.0,
+                ..Default::default()
+            }),
+        );
+        let radius = world.rover.expect("rover world").view_radius;
+        assert!(
+            radius >= reach,
+            "view radius {radius} m, wheel reach {reach} m"
+        );
+    }
+
+    #[test]
+    fn the_rover_camera_frames_the_build_at_every_scale() {
+        let mut results: Vec<_> = [0.1, 1.0]
+            .iter()
+            .map(|&cell| (format!("rover {cell} m"), rover_share(&rover_at(cell))))
+            .collect();
+        // One cell of chassis: the wheels (1.5 cells in radius) reach well past it.
+        results.push((
+            "rover 1×1×1 0.1 m".into(),
+            rover_share(&rover_of(0.1, 1, 1)),
+        ));
+        assert_framed(&results);
+    }
+}
