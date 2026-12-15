@@ -113,10 +113,56 @@ pub struct Session {
     /// it arrived at (anchor reports, heartbeats, accepted frames) — the
     /// basis of the WI 1223 drift measurement (WI 1331).
     pub reported: Option<(f64, f64)>,
+    /// Universe seconds per server second between this time-stream's reports, measured across at
+    /// least [`RATE_WINDOW_S`] (WI 2953): the rate its reports are extrapolated at. `None` until
+    /// two reports that far apart.
+    pub report_rate: Option<f64>,
+    /// The earlier report the next rate measurement spans from: `(universe time, wall)`.
+    pub(crate) rate_base: Option<(f64, f64)>,
+    /// This time-stream's offset from its engagement's leading clock, settled the first time the
+    /// session is measured as an engaged member holder (WI 2953): the drift budget judges only
+    /// the lag it accrues beyond it. Kept across engagements until the session leaves the stream.
+    pub stream_offset: Option<f64>,
     /// Registered as an engagement adjudicator (WI 1331).
     pub adjudicator: bool,
     /// The session's fresh proximity candidacy, if any (WI 1331).
     pub(crate) candidacy: Option<Candidacy>,
+}
+
+/// The least server time (s) a report-rate measurement spans (WI 2953): long enough that a
+/// report's arrival jitter does not swamp the rate, short against the 5 s heartbeat.
+pub const RATE_WINDOW_S: f64 = 1.0;
+
+/// A measured report rate above this multiple of the subspace's rate is a clock jump (a joiner
+/// adopting the subspace's time after a report from before it), not a pace: the measurement
+/// starts again from the jumped report (WI 2953).
+pub const RATE_JUMP_FACTOR: f64 = 2.0;
+
+impl Session {
+    /// Records a reported universe time at server time `now`, and measures the report rate once
+    /// [`RATE_WINDOW_S`] has passed since the rate's base report; `subspace_rate` (when anchored)
+    /// tells a pace from a jump.
+    pub(crate) fn note_report(&mut self, time: f64, now: f64, subspace_rate: Option<f64>) {
+        self.reported = Some((time, now));
+        match self.rate_base {
+            Some((t0, w0)) if now - w0 >= RATE_WINDOW_S => {
+                let rate = ((time - t0) / (now - w0)).max(0.0);
+                let jump = subspace_rate.is_some_and(|r| rate > RATE_JUMP_FACTOR * r);
+                self.report_rate = (!jump).then_some(rate);
+                self.rate_base = Some((time, now));
+            }
+            Some(_) => {}
+            None => self.rate_base = Some((time, now)),
+        }
+    }
+
+    /// Forgets the reports, rate and offset of a time-stream the session has left.
+    pub(crate) fn clear_reports(&mut self) {
+        self.reported = None;
+        self.report_rate = None;
+        self.rate_base = None;
+        self.stream_offset = None;
+    }
 }
 
 /// A stored record with its change sequence (the cursor unit).
@@ -434,6 +480,9 @@ impl UniverseStore {
                 last_seen: now,
                 subspace: subspace_id,
                 reported: None,
+                report_rate: None,
+                rate_base: None,
+                stream_offset: None,
                 adjudicator: false,
                 candidacy: None,
             },
@@ -507,7 +556,7 @@ impl UniverseStore {
         });
         // An anchor report is a reported time (the drift basis, WI 1331).
         if let Some(s) = self.sessions.get_mut(token) {
-            s.reported = Some((universe_time, now));
+            s.note_report(universe_time, now, Some(rate));
         }
         Ok(())
     }
@@ -546,7 +595,7 @@ impl UniverseStore {
         );
         let s = self.sessions.get_mut(token).expect("present");
         s.subspace = new_id.clone();
-        s.reported = None; // a fresh time-stream: the next report declares it
+        s.clear_reports(); // a fresh time-stream: the next report declares it
         new_id
     }
 
@@ -617,7 +666,7 @@ impl UniverseStore {
         s.subspace = subspace_id.to_string();
         // A reported time belongs to one time-stream: the joiner reports anew
         // (its clock jumps forward client-side) before any drift is measured.
-        s.reported = None;
+        s.clear_reports();
         Ok((subspace_id.to_string(), target_time, target_anchor.rate))
     }
 
@@ -643,6 +692,15 @@ impl UniverseStore {
             .map(|a| a.current_time(now))
     }
 
+    /// The rate of the session's subspace, if anchored.
+    pub(crate) fn session_rate(&self, token: &str) -> Option<f64> {
+        let session = self.sessions.get(token)?;
+        self.subspaces
+            .get(&session.subspace)?
+            .anchor
+            .map(|a| a.rate)
+    }
+
     /// Explicit lease renewal (a no-op beyond the `auth` it performs).
     pub fn heartbeat(&mut self, now: f64, token: &str) -> Result<(), StoreError> {
         self.heartbeat_at(now, token, None)
@@ -659,8 +717,9 @@ impl UniverseStore {
     ) -> Result<(), StoreError> {
         self.auth(now, token)?;
         if let Some(t) = local_time.filter(|t| t.is_finite()) {
+            let rate = self.session_rate(token);
             if let Some(s) = self.sessions.get_mut(token) {
-                s.reported = Some((t, now));
+                s.note_report(t, now, rate);
             }
         }
         Ok(())

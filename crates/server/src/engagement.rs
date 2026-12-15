@@ -24,9 +24,14 @@
 //!   **The budget** judges the *engagement-relative lag* instead — how far a
 //!   session trails the engagement's leading member holder (the live-check
 //!   finding: members that all run below wall speed together are mutually
-//!   consistent and must not be demoted for it). An engaged member over the
-//!   budget is **demoted** (server-side detach into a fresh singleton — the
-//!   existing machinery); an adjudicator over it **dissolves** the engagement.
+//!   consistent and must not be demoted for it). A member holder is judged on
+//!   the lag it **accrues** (WI 2953): its time-stream's offset from the
+//!   leading clock, settled the first time it is measured engaged, is its own
+//!   and is kept across engagements until it leaves the stream, so a join that
+//!   lands a member ahead of a slow incumbent demotes nobody. Every report
+//!   extrapolates at its session's measured rate. An engaged member over the budget is
+//!   **demoted** (server-side detach into a fresh singleton — the existing
+//!   machinery); an adjudicator over it **dissolves** the engagement.
 //!   A shared subspace's anchor is never re-based by a member's report.
 
 use crate::store::{Session, StoreError, UniverseStore};
@@ -35,6 +40,11 @@ use sounding_sim::engagement::{
     CANDIDACY_WINDOW_S, DRIFT_BUDGET_S, FRAME_MIN_INTERVAL_S,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// How old (s of server time) a report may be and still settle an entry offset
+/// before its session's rate is measured (WI 2953): a fresh report's
+/// extrapolation error is at most this times one minus the rate.
+pub const FRESH_REPORT_S: f64 = 0.5;
 
 /// Who may form an engagement by proximity (decision record Q1: config-owned,
 /// default auto-form).
@@ -284,12 +294,83 @@ impl UniverseStore {
         Some(anchor.current_time(now) - (reported + anchor.rate * (now - wall)))
     }
 
-    /// A session's reported time extrapolated to `now` at its subspace rate.
+    /// A session's reported time extrapolated to `now` at its measured report
+    /// rate (WI 2953), or at its subspace rate until one is measured.
     fn reported_now(&self, now: f64, session_id: &str) -> Option<f64> {
+        let session = self.session_by_id(session_id)?;
+        let (reported, wall) = session.reported?;
+        let rate = match session.report_rate {
+            Some(rate) => rate,
+            None => self.subspaces.get(&session.subspace)?.anchor?.rate,
+        };
+        Some(reported + rate * (now - wall))
+    }
+
+    /// A session's reported time extrapolated to `now` at its subspace rate:
+    /// the adjudicator's basis (WI 1331), since its clock follows the members'
+    /// feed and stands still between feeds, which a measured rate would read
+    /// as a stall.
+    fn subspace_rate_now(&self, now: f64, session_id: &str) -> Option<f64> {
         let session = self.session_by_id(session_id)?;
         let (reported, wall) = session.reported?;
         let rate = self.subspaces.get(&session.subspace)?.anchor?.rate;
         Some(reported + rate * (now - wall))
+    }
+
+    /// [`Self::reported_now`] for a session whose extrapolation can be trusted:
+    /// one with a measured rate, or a report under [`FRESH_REPORT_S`] old.
+    fn measured_now(&self, now: f64, session_id: &str) -> Option<f64> {
+        let session = self.session_by_id(session_id)?;
+        let (_, wall) = session.reported?;
+        if session.report_rate.is_none() && now - wall > FRESH_REPORT_S {
+            return None;
+        }
+        self.reported_now(now, session_id)
+    }
+
+    /// A settled session's clock net of its time-stream offset.
+    fn normalised_now(&self, now: f64, session_id: &str) -> Option<f64> {
+        let offset = self.session_by_id(session_id)?.stream_offset?;
+        Some(self.measured_now(now, session_id)? - offset)
+    }
+
+    /// Settles a time-stream offset for each measurable member holder of the
+    /// engagement that has none (WI 2953): its clock minus the largest
+    /// normalised clock among the settled members, so it starts level with
+    /// the leader; when none has settled yet, every measurable member settles
+    /// at once against the largest of their clocks.
+    fn settle_stream_offsets(&mut self, now: f64, engagement_id: &str) {
+        let Some(e) = self.engagements.get(engagement_id) else {
+            return;
+        };
+        let mut sessions: Vec<String> = e.members.iter().map(|m| m.session_id.clone()).collect();
+        sessions.sort();
+        sessions.dedup();
+        let unsettled = |s: &String| {
+            self.session_by_id(s)
+                .is_some_and(|session| session.stream_offset.is_none())
+        };
+        let fresh: Vec<(String, f64)> = sessions
+            .iter()
+            .filter(|s| unsettled(s))
+            .filter_map(|s| Some((s.clone(), self.measured_now(now, s)?)))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let settled = sessions
+            .iter()
+            .filter_map(|s| self.normalised_now(now, s))
+            .reduce(f64::max);
+        let Some(reference) = settled.or_else(|| fresh.iter().map(|(_, t)| *t).reduce(f64::max))
+        else {
+            return;
+        };
+        for (id, t) in fresh {
+            if let Some(session) = self.sessions.values_mut().find(|s| s.id == id) {
+                session.stream_offset = Some(t - reference);
+            }
+        }
     }
 
     /// The engagement-relative lag — the **budget's basis** (WI 1331 live-check
@@ -297,19 +378,25 @@ impl UniverseStore {
     /// member holder. Peer-relative, not anchor-relative: members that all run
     /// below wall speed together (occluded, throttled windows) are mutually
     /// consistent and nobody is demoted; a member slower than its peers is.
-    /// The anchor-relative [`Self::member_drift`] stays the informational
-    /// registry measure. `None` without reports on both sides.
+    /// For a member holder it is the lag accrued (WI 2953), net of every
+    /// member's time-stream offset, at measured rates; for the adjudicator it
+    /// is the plain lag at the subspace rate (WI 1331's rule). The anchor-relative
+    /// [`Self::member_drift`] stays the informational registry measure. `None`
+    /// until both sides are measured (and, for a member, settled).
     pub fn engagement_lag(&self, now: f64, engagement_id: &str, session_id: &str) -> Option<f64> {
         let e = self.engagements.get(engagement_id)?;
-        let mine = self.reported_now(now, session_id)?;
-        let leader = e
-            .members
-            .iter()
-            .filter(|m| m.session_id != session_id)
-            .filter_map(|m| self.reported_now(now, &m.session_id))
-            .fold(None, |acc: Option<f64>, t| {
-                Some(acc.map_or(t, |a| a.max(t)))
-            })?;
+        let others = e.members.iter().filter(|m| m.session_id != session_id);
+        if e.adjudicator == session_id {
+            let mine = self.subspace_rate_now(now, session_id)?;
+            let leader = others
+                .filter_map(|m| self.subspace_rate_now(now, &m.session_id))
+                .reduce(f64::max)?;
+            return Some(leader - mine);
+        }
+        let mine = self.normalised_now(now, session_id)?;
+        let leader = others
+            .filter_map(|m| self.normalised_now(now, &m.session_id))
+            .reduce(f64::max)?;
         Some(leader - mine)
     }
 
@@ -458,8 +545,8 @@ impl UniverseStore {
             assignment,
             refusal,
             last_verdict,
-            // Engaged: the lag behind the leading member (what the budget
-            // judges); otherwise the anchor-relative drift.
+            // Engaged: the lag accrued behind the leading member (what the
+            // budget judges); otherwise the anchor-relative drift.
             drift_s: match self.engagement_of_session(&session_id) {
                 Some(eid) => self.engagement_lag(now, &eid, &session_id),
                 None => self.member_drift(now, &session_id),
@@ -508,8 +595,9 @@ impl UniverseStore {
         let stamp = frame.stamp;
         self.frames
             .insert(frame.vessel_id.clone(), FrameSlot { frame, wall: now });
+        let rate = self.session_rate(token);
         if let Some(s) = self.sessions.get_mut(token) {
-            s.reported = Some((stamp, now));
+            s.note_report(stamp, now, rate);
         }
         self.push_stats.frames_relayed += 1;
         // The frame is the finest drift report there is: check the sender now.
@@ -714,6 +802,7 @@ impl UniverseStore {
         // dissolves.
         let ids: Vec<String> = self.engagements.keys().cloned().collect();
         for id in ids {
+            self.settle_stream_offsets(now, &id);
             let Some(e) = self.engagements.get(&id) else {
                 continue;
             };
@@ -758,6 +847,7 @@ impl UniverseStore {
         }) else {
             return false;
         };
+        self.settle_stream_offsets(now, &eid);
         let Some(drift) = self.engagement_lag(now, &eid, session_id) else {
             return false;
         };

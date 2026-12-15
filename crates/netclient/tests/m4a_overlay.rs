@@ -127,7 +127,9 @@ fn engagement_forms_motion_flows_and_a_stalled_member_is_demoted() {
 
     // Bob's clock stalls (his heartbeats keep reporting the same local time):
     // drift grows past the budget ⇒ demoted into a fresh singleton, presences
-    // dropped; alice's engagement dissolves below two.
+    // dropped; alice's engagement dissolves below two. The registry poll can
+    // show the new subspace before the push event is drained, so the wait
+    // includes the event (WI 2953).
     let bob_subspace_before = p.bob.shared.lock().unwrap().subspace_id.clone().unwrap();
     wait("bob demoted", 15, || {
         tick_clocks(&p, true);
@@ -137,6 +139,7 @@ fn engagement_forms_motion_flows_and_a_stalled_member_is_demoted() {
             .is_some_and(|s| s != bob_subspace_before)
             && b.engagement.is_none()
             && b.presences.is_empty()
+            && b.push_events.iter().any(|l| l.starts_with("demoted"))
     });
     {
         let b = p.bob.shared.lock().unwrap();

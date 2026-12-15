@@ -432,19 +432,31 @@ fn a_member_over_the_drift_budget_is_demoted_and_the_engagement_dissolves_below_
         .unwrap();
     let _ = r.store.take_events();
     // Bob's frames carry a stalled stamp: at wall 1.0 the subspace derived
-    // time is 1001; bob keeps reporting 1000.5 as wall advances.
+    // time is 1001; bob keeps reporting 1000.5 as wall advances, while
+    // alice's frames keep pace (they also make her measurable, WI 2953).
+    let alice_frame = |r: &mut Rig, wall: f64| {
+        assert!(r
+            .store
+            .ingest_frame(wall, &r.alice.1, frame(&r.va, 1000.0 + wall))
+            .unwrap()
+            .is_ok());
+    };
+    alice_frame(&mut r, 1.0);
     assert!(r
         .store
         .ingest_frame(1.0, &r.bob.1, frame(&r.vb, 1000.5))
         .unwrap()
         .is_ok());
     assert!(r.store.member_drift(1.0, &r.bob.0).unwrap() < DRIFT_BUDGET_S);
+    alice_frame(&mut r, 2.0);
     assert!(r
         .store
         .ingest_frame(2.0, &r.bob.1, frame(&r.vb, 1000.6))
         .unwrap()
         .is_ok());
-    // At wall 4.0 bob reports 1000.7: derived 1004 − 1000.7 = 3.3 s behind.
+    // At wall 4.0 bob reports 1000.7 and alice 1004: bob entered 0.5 s
+    // behind her, so he has accrued 3.3 − 0.5 = 2.8 s.
+    alice_frame(&mut r, 4.0);
     let out = r
         .store
         .ingest_frame(4.0, &r.bob.1, frame(&r.vb, 1000.7))
@@ -655,4 +667,357 @@ fn registry_rows_carry_drift_adjudicator_and_engagement() {
     );
     assert!(r.store.session_by_id(&r.judge.0).unwrap().adjudicator);
     assert!(r.store.subspace_engagement_id(&r.subspace).is_none());
+}
+
+// ----- WI 2953: the budget judges the lag a member accrues -----------------
+
+/// The rate of a sim running below wall speed (WI 2953's reproduction ran at 0.26×).
+const SLOW: f64 = 0.27;
+
+/// The universe time at wall `w` of a clock that read `base` at wall 0 and runs at [`SLOW`].
+fn slow(base: f64, w: f64) -> f64 {
+    base + SLOW * w
+}
+
+/// The rig with alice and bob engaged at wall 1.0, the events drained.
+fn engaged_rig() -> (Rig, String) {
+    let mut r = rig(0.0);
+    r.store
+        .candidate(1.0, &r.alice.1, &r.va, vec![r.vb.clone()], false)
+        .unwrap();
+    r.store
+        .candidate(1.0, &r.bob.1, &r.vb, vec![r.va.clone()], false)
+        .unwrap();
+    let eid = r.store.engagements()[0].id.clone();
+    let _ = r.store.take_events();
+    (r, eid)
+}
+
+/// Steps wall time in tenths from `from` (inclusive) to `to` (exclusive): each `(token, vessel,
+/// base)` holder sends a frame stamped by its [`slow`] clock, then the store evaluates. Returns
+/// every `demoted` event with the wall it came at.
+fn fly(
+    r: &mut Rig,
+    from: u32,
+    to: u32,
+    holders: &[(String, String, f64)],
+) -> Vec<(f64, PushEvent)> {
+    let mut demoted = Vec::new();
+    for i in from..to {
+        let w = f64::from(i) / 10.0;
+        for (token, vessel, base) in holders {
+            let _ = r
+                .store
+                .ingest_frame(w, token, frame(vessel, slow(*base, w)));
+        }
+        r.store.evaluate(w);
+        for (_, ev) in events_named(&r.store.take_events(), "demoted") {
+            demoted.push((w, ev));
+        }
+    }
+    demoted
+}
+
+#[test]
+fn a_constant_offset_set_at_a_join_is_the_joiners_not_lag() {
+    let (mut r, eid) = engaged_rig();
+    // Bob joined onto the subspace's wall-derived time: his clock stands 2.5 s ahead of
+    // alice's, and both run at the same slow rate.
+    let holders = [
+        (r.alice.1.clone(), r.va.clone(), 1000.0),
+        (r.bob.1.clone(), r.vb.clone(), 1002.5),
+    ];
+    let demoted = fly(&mut r, 10, 610, &holders);
+    assert!(demoted.is_empty(), "nobody falls behind: {demoted:?}");
+    assert_eq!(r.store.engagements().len(), 1, "the engagement holds");
+    for (who, id) in [("alice", &r.alice.0), ("bob", &r.bob.0)] {
+        let lag = r.store.engagement_lag(60.9, &eid, id).expect("measured");
+        assert!(lag.abs() < 0.05, "{who}'s accrued lag {lag}");
+    }
+}
+
+#[test]
+fn a_member_that_falls_behind_its_peers_is_still_demoted() {
+    let (mut r, _) = engaged_rig();
+    let alice = (r.alice.1.clone(), r.va.clone(), 1000.0);
+    let bob = (r.bob.1.clone(), r.vb.clone(), 1002.5);
+    assert!(fly(&mut r, 10, 200, &[alice.clone(), bob.clone()]).is_empty());
+    // Alice's sim stalls at wall 20: she sends no frames, and her heartbeats carry her frozen
+    // clock, while bob's run on.
+    let frozen = slow(1000.0, 19.9);
+    let mut demoted = Vec::new();
+    for i in 200..300 {
+        let w = f64::from(i) / 10.0;
+        let _ = r
+            .store
+            .ingest_frame(w, &bob.0, frame(&bob.1, slow(bob.2, w)));
+        if i % 10 == 0 {
+            let _ = r.store.heartbeat_at(w, &alice.0, Some(frozen));
+        }
+        r.store.evaluate(w);
+        for (target, ev) in events_named(&r.store.take_events(), "demoted") {
+            demoted.push((w, target, ev));
+        }
+    }
+    let (w, target, ev) = demoted.first().expect("alice is demoted").clone();
+    assert_eq!(
+        target, r.alice.0,
+        "the member that stalled is the one demoted"
+    );
+    assert!(
+        w > 25.0,
+        "not before 5 s of stall (about 1.35 s accrued): demoted at wall {w}"
+    );
+    let drift = ev.drift_s.expect("the accrued lag");
+    assert!(
+        drift > DRIFT_BUDGET_S && drift < 3.0,
+        "demoted at {drift} s"
+    );
+}
+
+#[test]
+fn reports_extrapolate_at_each_sessions_measured_rate() {
+    let mut r = rig(0.0);
+    // Bob reports only by heartbeat, every 5 s; alice sends frames. Both run slow, with no
+    // offset between them.
+    r.store
+        .heartbeat_at(1.0, &r.bob.1, Some(slow(1000.0, 1.0)))
+        .unwrap();
+    r.store
+        .candidate(1.0, &r.alice.1, &r.va, vec![r.vb.clone()], false)
+        .unwrap();
+    r.store
+        .candidate(1.0, &r.bob.1, &r.vb, vec![r.va.clone()], false)
+        .unwrap();
+    let eid = r.store.engagements()[0].id.clone();
+    let mut demoted = Vec::new();
+    let mut at_10_9 = None;
+    for i in 10..310 {
+        let w = f64::from(i) / 10.0;
+        if i % 50 == 10 {
+            r.store
+                .heartbeat_at(w, &r.bob.1, Some(slow(1000.0, w)))
+                .unwrap();
+        }
+        let _ = r
+            .store
+            .ingest_frame(w, &r.alice.1, frame(&r.va, slow(1000.0, w)));
+        r.store.evaluate(w);
+        demoted.extend(events_named(&r.store.take_events(), "demoted"));
+        if i == 109 {
+            at_10_9 = r.store.engagement_lag(w, &eid, &r.alice.0);
+        }
+    }
+    assert!(demoted.is_empty(), "nobody falls behind: {demoted:?}");
+    // 4.9 s after bob's heartbeat at 6.0: at the subspace rate his clock would read 3.6 s ahead.
+    let lag = at_10_9.expect("measured");
+    assert!(
+        lag.abs() < 0.05,
+        "alice's lag 4.9 s after bob's report: {lag}"
+    );
+}
+
+#[test]
+fn a_later_joiner_brings_its_own_offset() {
+    let (mut r, eid) = engaged_rig();
+    let alice = (r.alice.1.clone(), r.va.clone(), 1000.0);
+    let bob = (r.bob.1.clone(), r.vb.clone(), 1002.5);
+    assert!(fly(&mut r, 10, 100, &[alice.clone(), bob.clone()]).is_empty());
+    // Carol joins the subspace and the engagement at wall 10 with her clock 5 s ahead of bob's.
+    let carol = session(&mut r.store, 10.0, "carol");
+    r.store.report_anchor(10.0, &carol.1, 500.0, 1.0).unwrap();
+    r.store.join(10.0, &carol.1, &r.subspace).unwrap();
+    let vc = mint_vessel_id();
+    r.store
+        .publish(10.0, &carol.1, live_record(&vc, "carol", 1010.0, 10.0))
+        .unwrap();
+    r.store
+        .candidate(10.0, &carol.1, &vc, vec![r.va.clone()], false)
+        .unwrap();
+    r.store
+        .candidate(
+            10.0,
+            &r.alice.1,
+            &r.va,
+            vec![r.vb.clone(), vc.clone()],
+            false,
+        )
+        .unwrap();
+    assert_eq!(r.store.engagements()[0].members.len(), 3, "carol joined");
+    let _ = r.store.take_events();
+    let carol = (carol.1.clone(), vc, 1007.5);
+    let demoted = fly(&mut r, 100, 300, &[alice, bob, carol.clone()]);
+    assert!(demoted.is_empty(), "nobody falls behind: {demoted:?}");
+    let carol_id = r
+        .store
+        .registry(29.9)
+        .into_iter()
+        .find(|(s, _)| s.player == "carol")
+        .expect("carol")
+        .0
+        .id;
+    for (who, id) in [
+        ("alice", r.alice.0.clone()),
+        ("bob", r.bob.0.clone()),
+        ("carol", carol_id),
+    ] {
+        let lag = r.store.engagement_lag(29.9, &eid, &id).expect("measured");
+        assert!(lag.abs() < 0.05, "{who}'s accrued lag {lag}");
+    }
+}
+
+#[test]
+fn a_report_rate_is_measured_across_a_second_and_forgotten_on_a_move() {
+    let mut store = store();
+    let a = session(&mut store, 0.0, "a");
+    store.report_anchor(0.0, &a.1, 100.0, 1.0).unwrap();
+    store.heartbeat_at(0.5, &a.1, Some(100.1)).unwrap();
+    assert_eq!(
+        store.session_by_id(&a.0).unwrap().report_rate,
+        None,
+        "half a second is too short to measure"
+    );
+    store.heartbeat_at(1.2, &a.1, Some(100.3)).unwrap();
+    let rate = store.session_by_id(&a.0).unwrap().report_rate;
+    assert!(
+        rate.is_some_and(|r| (r - 0.25).abs() < 1e-12),
+        "rate {rate:?}"
+    );
+    store.detach(2.0, &a.1).unwrap();
+    assert_eq!(
+        store.session_by_id(&a.0).unwrap().report_rate,
+        None,
+        "a fresh time-stream forgets it"
+    );
+}
+
+#[test]
+fn a_clock_jump_is_not_a_report_rate() {
+    let mut store = store();
+    let a = session(&mut store, 0.0, "a");
+    store.report_anchor(0.0, &a.1, 100.0, 1.0).unwrap();
+    store.heartbeat_at(1.0, &a.1, Some(101.0)).unwrap();
+    assert_eq!(store.session_by_id(&a.0).unwrap().report_rate, Some(1.0));
+    // The client adopts a time 30 s on (a join's catch-up), then runs on at its pace.
+    store.heartbeat_at(2.0, &a.1, Some(132.0)).unwrap();
+    assert_eq!(
+        store.session_by_id(&a.0).unwrap().report_rate,
+        None,
+        "31 s in 1 s is a jump, not a pace"
+    );
+    store.heartbeat_at(3.0, &a.1, Some(133.0)).unwrap();
+    assert_eq!(
+        store.session_by_id(&a.0).unwrap().report_rate,
+        Some(1.0),
+        "measured again from the jumped report"
+    );
+}
+
+#[test]
+fn a_member_that_leaves_and_returns_settles_afresh() {
+    let (mut r, eid) = engaged_rig();
+    let alice = (r.alice.1.clone(), r.va.clone(), 1000.0);
+    let bob = (r.bob.1.clone(), r.vb.clone(), 1002.5);
+    assert!(fly(&mut r, 10, 50, &[alice.clone(), bob.clone()]).is_empty());
+    // Carol joins 5 s ahead of bob, flies, warps away (a detach leaves the engagement), and
+    // comes back with her clock 4 s behind where it stood.
+    let carol = session(&mut r.store, 5.0, "carol");
+    let vc = mint_vessel_id();
+    let enter = |r: &mut Rig, w: f64| {
+        r.store.report_anchor(w, &carol.1, 500.0, 1.0).unwrap();
+        r.store.join(w, &carol.1, &r.subspace).unwrap();
+        r.store
+            .publish(w, &carol.1, live_record(&vc, "carol", 1000.0 + w, 10.0))
+            .unwrap();
+        r.store
+            .candidate(w, &carol.1, &vc, vec![r.va.clone()], false)
+            .unwrap();
+        r.store
+            .candidate(w, &r.alice.1, &r.va, vec![r.vb.clone(), vc.clone()], false)
+            .unwrap();
+        assert_eq!(r.store.engagements()[0].members.len(), 3, "carol in");
+    };
+    enter(&mut r, 5.0);
+    let first = (carol.1.clone(), vc.clone(), 1007.5);
+    assert!(fly(&mut r, 50, 100, &[alice.clone(), bob.clone(), first]).is_empty());
+    r.store.detach(10.0, &carol.1).unwrap();
+    assert_eq!(r.store.engagements()[0].members.len(), 2, "carol out");
+    enter(&mut r, 10.1);
+    let back = (carol.1.clone(), vc.clone(), 1003.5);
+    let demoted = fly(&mut r, 102, 200, &[alice, bob, back]);
+    assert!(demoted.is_empty(), "nobody falls behind: {demoted:?}");
+    let lag = r
+        .store
+        .engagement_lag(19.9, &eid, &carol.0)
+        .expect("measured");
+    assert!(
+        lag.abs() < 0.05,
+        "carol's accrued lag after her return: {lag}"
+    );
+}
+
+#[test]
+fn a_deficit_outlives_a_reformed_engagement() {
+    let (mut r, _) = engaged_rig();
+    let alice = (r.alice.1.clone(), r.va.clone(), 1000.0);
+    let bob = (r.bob.1.clone(), r.vb.clone(), 1002.5);
+    assert!(fly(&mut r, 10, 100, &[alice.clone(), bob.clone()]).is_empty());
+    // Alice loses 1.5 s on bob (her clock stands still for 1.5 / SLOW s of wall), under the
+    // budget; then the adjudicator dissolves the engagement and the pair re-forms.
+    let frozen = slow(1000.0, 9.9);
+    let resume = 9.9 + 1.5 / SLOW;
+    let mut w10 = 100;
+    while f64::from(w10) / 10.0 < resume {
+        let w = f64::from(w10) / 10.0;
+        let _ = r
+            .store
+            .ingest_frame(w, &bob.0, frame(&bob.1, slow(bob.2, w)));
+        if w10 % 10 == 0 {
+            let _ = r.store.heartbeat_at(w, &alice.0, Some(frozen));
+        }
+        r.store.evaluate(w);
+        w10 += 1;
+    }
+    assert!(events_named(&r.store.take_events(), "demoted").is_empty());
+    let eid = r.store.engagements()[0].id.clone();
+    let w = f64::from(w10) / 10.0;
+    r.store.dissolve(w, &r.judge.1, "test").unwrap();
+    assert!(r.store.engagements().is_empty());
+    r.store
+        .candidate(w, &r.alice.1, &r.va, vec![r.vb.clone()], false)
+        .unwrap();
+    r.store
+        .candidate(w, &r.bob.1, &r.vb, vec![r.va.clone()], false)
+        .unwrap();
+    assert_ne!(r.store.engagements()[0].id, eid, "re-formed");
+    // Alice runs on from her frozen clock at the slow rate: her 1.5 s deficit stands. A
+    // further 1 s lost puts her 2.5 s behind, over the budget.
+    let back = frozen - SLOW * w;
+    let resume2 = w + 1.0 / SLOW;
+    let mut demoted = Vec::new();
+    let mut i = w10;
+    while demoted.is_empty() && f64::from(i) / 10.0 < resume2 + 5.0 {
+        let t = f64::from(i) / 10.0;
+        let _ = r
+            .store
+            .ingest_frame(t, &bob.0, frame(&bob.1, slow(bob.2, t)));
+        if t < resume2 {
+            if i % 10 == 0 {
+                let _ = r.store.heartbeat_at(t, &alice.0, Some(slow(back, w)));
+            }
+        } else {
+            let _ = r
+                .store
+                .ingest_frame(t, &alice.0, frame(&alice.1, slow(back, t) - 1.0));
+        }
+        r.store.evaluate(t);
+        demoted.extend(events_named(&r.store.take_events(), "demoted"));
+        i += 1;
+    }
+    let ev = demoted
+        .first()
+        .map(|(_, e)| e.clone())
+        .expect("alice is demoted");
+    let drift = ev.drift_s.expect("the accrued lag");
+    assert!(drift > DRIFT_BUDGET_S, "demoted at {drift} s");
 }
