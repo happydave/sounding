@@ -457,3 +457,113 @@ fn a_pair_takes_the_series_value_of_its_two_caps() {
     assert_eq!(pair_slip_damping(f64::INFINITY, 5.0), 5.0);
     assert_eq!(pair_slip_damping(5.0, f64::INFINITY), 5.0);
 }
+
+/// The sized contact (WI 3121) puts a face's normal mode at `ω_c`, critically damped, and its friction
+/// cap at the slip bound: `k·Λ_n = ω²`, `c·Λ_n = 2ω`, `slip·Λ_t = 2ω`, for a 1 m 2³ block whose Λ
+/// `face_inverse_mass_matches_a_hand_sum` pins.
+#[test]
+fn the_sized_contact_puts_each_face_at_the_contact_frequency() {
+    let mut v = VoxelCraft::new(1.0);
+    for x in 0..2 {
+        for y in 0..2 {
+            for z in 0..2 {
+                v.voxels.push(Voxel {
+                    cell: IVec3::new(x, y, z),
+                    material: Material::COMPOSITE,
+                });
+            }
+        }
+    }
+    let m = v.mass_properties().expect("mass").mass;
+    let inverse = face_inverse_mass(m, &v).expect("sizable");
+    let p = sized_contact(&inverse, 0.004);
+    let w = CONTACT_OMEGA;
+    for (got, want, what) in [
+        (p.normal_stiffness * inverse.normal, w * w, "k·Λ_n"),
+        (p.normal_damping * inverse.normal, 2.0 * w, "c·Λ_n"),
+        (p.slip_damping * inverse.tangential, 2.0 * w, "slip·Λ_t"),
+    ] {
+        assert!(
+            (got - want).abs() < 1e-12 * want,
+            "{what} {got}, want {want}"
+        );
+    }
+    assert_eq!(p.friction, ContactParams::default().friction);
+    assert_eq!(
+        body_contact(m, &v, 0.004).normal_stiffness,
+        p.normal_stiffness
+    );
+}
+
+/// `ω_c` is exactly 140 at the scenes' 4 ms substep and at the rover's, and the `h·ω` cap lowers it
+/// at a longer step: 0.56 / 0.01 s = 56 rad/s.
+#[test]
+fn the_contact_frequency_is_capped_at_long_steps() {
+    assert_eq!(contact_omega(0.004), 140.0);
+    assert_eq!(contact_omega(1.0 / 1920.0), 140.0);
+    assert!((contact_omega(0.01) - 56.0).abs() < 1e-12);
+}
+
+/// A pair takes each rate's series value; an infinite side (a static partner) leaves the other's.
+#[test]
+fn a_pair_contact_is_the_series_value_of_its_two() {
+    let a = ContactParams {
+        normal_stiffness: 3.0,
+        normal_damping: 6.0,
+        friction: 0.8,
+        slip_damping: 12.0,
+    };
+    let b = ContactParams {
+        normal_stiffness: 6.0,
+        normal_damping: 3.0,
+        friction: 0.5,
+        slip_damping: 4.0,
+    };
+    let p = pair_contact(&a, &b);
+    assert!((p.normal_stiffness - 2.0).abs() < 1e-12, "{p:?}");
+    assert!((p.normal_damping - 2.0).abs() < 1e-12, "{p:?}");
+    assert!((p.slip_damping - 3.0).abs() < 1e-12, "{p:?}");
+    assert_eq!(p.friction, 0.5);
+    let wall = ContactParams {
+        normal_stiffness: f64::INFINITY,
+        normal_damping: f64::INFINITY,
+        friction: 0.8,
+        slip_damping: f64::INFINITY,
+    };
+    let q = pair_contact(&a, &wall);
+    assert_eq!(
+        (q.normal_stiffness, q.normal_damping, q.slip_damping),
+        (3.0, 6.0, 12.0)
+    );
+}
+
+/// A body with nothing to size takes the default contact; it has no shape to touch with.
+#[test]
+fn an_empty_craft_takes_the_default_contact() {
+    let v = VoxelCraft::new(1.0);
+    assert!(face_inverse_mass(1.0, &v).is_none());
+    let p = body_contact(1.0, &v, 0.004);
+    let d = ContactParams::default();
+    assert_eq!(
+        (p.normal_stiffness, p.normal_damping, p.slip_damping),
+        (d.normal_stiffness, d.normal_damping, d.slip_damping)
+    );
+}
+
+/// The sized contact on a lone 0.1 m aluminium cube passes the coupling audit at the scenes' substep
+/// and at the rover's, where the default fails (`coupling::tests`).
+#[test]
+fn the_sized_contact_passes_the_audit_on_a_light_cube() {
+    use crate::coupling::body_coupling;
+    let mut v = VoxelCraft::new(0.1);
+    v.voxels.push(Voxel {
+        cell: IVec3::ZERO,
+        material: Material::ALUMINIUM,
+    });
+    let m = v.mass_properties().expect("mass").mass;
+    let inverse = face_inverse_mass(m, &v).expect("sizable");
+    for h in [0.004, 1.0 / 1920.0] {
+        let c = body_coupling(&body_contact(m, &v, h), &inverse, m, 9.81, h);
+        assert!(c.passes(), "h {h}: {c}");
+    }
+}

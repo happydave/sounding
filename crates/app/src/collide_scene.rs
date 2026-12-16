@@ -29,7 +29,7 @@ use sounding_sim::collision::{
     craft_bounds, craft_collision_shape, ground_half_space, Bounds, CollisionShape,
 };
 use sounding_sim::contact::{
-    body_contact_wrench, body_slip_damping, ground_contact_wrench, pair_slip_damping, ContactParams,
+    body_contact, body_contact_wrench, ground_contact_wrench, pair_contact, ContactParams,
 };
 use sounding_sim::sim::CentralBody;
 use sounding_sim::voxel::{Material, Voxel, VoxelCraft};
@@ -57,8 +57,8 @@ struct Collider {
     com: DVec3,
     /// The body's resting (or launch) state, restored on reset.
     home: ActiveBody,
-    /// `body_slip_damping` for this body (WI 3070); a pair takes the series value of its two.
-    slip_damping: f64,
+    /// Sized to this body (WI 3121); a pair takes `pair_contact` of its two.
+    contact: ContactParams,
 }
 
 impl Collider {
@@ -73,7 +73,7 @@ impl Collider {
             com: mp.center_of_mass,
             home: body,
             body,
-            slip_damping: body_slip_damping(mp.mass, voxels, SUBSTEP_DT),
+            contact: body_contact(mp.mass, voxels, SUBSTEP_DT),
         }
     }
 }
@@ -93,7 +93,6 @@ struct CollideFixtures {
 struct CollideWorld {
     colliders: Vec<Collider>,
     ground: CollisionShape,
-    params: ContactParams,
     accumulator: f64,
     /// Whether the projectile is being accelerated this step (SPACE held).
     thrust: bool,
@@ -163,7 +162,6 @@ impl CollideWorld {
         Self {
             colliders,
             ground: ground_half_space(surface),
-            params: ContactParams::default(),
             accumulator: 0.0,
             thrust: false,
         }
@@ -187,6 +185,16 @@ impl CollideWorld {
         self.thrust = false;
     }
 
+    /// Body `i`'s contact with the ground.
+    fn ground_contact(&self, i: usize) -> ContactParams {
+        self.colliders[i].contact
+    }
+
+    /// The contact between bodies `i` and `j`.
+    fn pair_contact(&self, i: usize, j: usize) -> ContactParams {
+        pair_contact(&self.colliders[i].contact, &self.colliders[j].contact)
+    }
+
     /// Advance every body one substep: gravity + ground + pairwise craft↔craft, then integrate.
     fn substep(&mut self, dt: f64) {
         let n = self.colliders.len();
@@ -194,10 +202,7 @@ impl CollideWorld {
         // Gravity + craft↔ground for each body.
         for (i, c) in self.colliders.iter().enumerate() {
             acc[i].0 += gravity_force(&c.body);
-            let own = ContactParams {
-                slip_damping: c.slip_damping,
-                ..self.params
-            };
+            let own = self.ground_contact(i);
             let (gf, gt) =
                 ground_contact_wrench(&c.body, &c.shape, c.bounds, c.com, &self.ground, &own);
             acc[i].0 += gf;
@@ -213,10 +218,7 @@ impl CollideWorld {
             for j in (i + 1)..n {
                 let a = &self.colliders[i];
                 let b = &self.colliders[j];
-                let pair = ContactParams {
-                    slip_damping: pair_slip_damping(a.slip_damping, b.slip_damping),
-                    ..self.params
-                };
+                let pair = self.pair_contact(i, j);
                 let ((fa, ta), (fb, tb)) = body_contact_wrench(
                     &a.body, &a.shape, a.bounds, a.com, &b.body, &b.shape, b.bounds, b.com, &pair,
                 );
@@ -440,6 +442,91 @@ mod tests {
     use crate::rest_probe::RestProbe;
     use sounding_sim::shape::{FillMode, Form, ShapedCell};
 
+    /// The coupling audit (WI 3121): the 2³ cube (projectile slot) and a one-cell aluminium cube (target
+    /// slot) scaled from 1 kg to 10 t, each on the ground and as a pair; and the shipped debris pile's
+    /// cubes on the ground and stacked.
+    #[test]
+    fn the_contacts_pass_the_coupling_audit() {
+        use crate::coupling_sweep::{scaled, Audit, SWEEP_KG};
+        use sounding_sim::contact::face_inverse_mass;
+        use sounding_sim::coupling::{body_coupling, pair_coupling};
+        let gravity = BODY.mu / (BODY.radius * BODY.radius);
+        let at = |n: i32, material: Material| {
+            move |s: f64| {
+                let mut c = cube_craft(n, material);
+                c.cell_size = s;
+                c
+            }
+        };
+        let fixture = |craft: VoxelCraft| {
+            Some(Fixture {
+                name: "swept".into(),
+                craft,
+            })
+        };
+        let inverse = |w: &CollideWorld| -> Vec<_> {
+            w.colliders
+                .iter()
+                .map(|c| face_inverse_mass(c.body.mass, &c.voxels).expect("sizable"))
+                .collect()
+        };
+        let mut audit = Audit::default();
+        for kg in SWEEP_KG {
+            let w = CollideWorld::new(&CollideFixtures {
+                projectile: fixture(scaled(&at(2, Material::COMPOSITE), 1.0, kg)),
+                target: fixture(scaled(&at(1, Material::ALUMINIUM), 1.0, kg)),
+            });
+            let inv = inverse(&w);
+            for (i, label) in [(0, "2³ cube"), (1, "cell cube")] {
+                let m = w.colliders[i].body.mass;
+                audit.check(
+                    &format!("{label} on the ground"),
+                    m,
+                    body_coupling(&w.ground_contact(i), &inv[i], m, gravity, SUBSTEP_DT),
+                );
+            }
+            let heavier = w.colliders[0].body.mass.max(w.colliders[1].body.mass);
+            audit.check(
+                "2³ cube on cell cube",
+                kg,
+                pair_coupling(
+                    &w.pair_contact(0, 1),
+                    &inv[0],
+                    &inv[1],
+                    heavier,
+                    gravity,
+                    SUBSTEP_DT,
+                ),
+            );
+        }
+        let w = CollideWorld::new(&CollideFixtures::default());
+        let inv = inverse(&w);
+        for (i, inverse) in inv.iter().enumerate().skip(2) {
+            let m = w.colliders[i].body.mass;
+            audit.check(
+                &format!("pile cube {i} on the ground"),
+                m,
+                body_coupling(&w.ground_contact(i), inverse, m, gravity, SUBSTEP_DT),
+            );
+        }
+        for (i, j) in [(2, 3), (3, 4)] {
+            let m = w.colliders[i].body.mass;
+            audit.check(
+                &format!("pile cubes {i} and {j}"),
+                m,
+                pair_coupling(
+                    &w.pair_contact(i, j),
+                    &inv[i],
+                    &inv[j],
+                    m,
+                    gravity,
+                    SUBSTEP_DT,
+                ),
+            );
+        }
+        audit.finish(3 * SWEEP_KG.len() + 5);
+    }
+
     #[test]
     fn a_loaded_shaped_target_swaps_only_its_slot_and_rests_by_its_own_height() {
         let mut shaped = cube_craft(2, Material::ALUMINIUM);
@@ -501,6 +588,88 @@ mod tests {
                 speed <= 0.05,
                 "pile cube {i} moving at {speed} m/s in the last second"
             );
+        }
+    }
+    fn light_cube() -> VoxelCraft {
+        let mut cube = cube_craft(1, Material::ALUMINIUM);
+        cube.cell_size = 0.1;
+        cube
+    }
+
+    /// Steps `world` for `secs`, probing every body from `from`; returns the probes and each body's
+    /// highest CoM height above the surface.
+    fn settle(world: &mut CollideWorld, secs: f64, from: f64) -> (Vec<RestProbe>, Vec<f64>) {
+        let n = world.colliders.len();
+        let mut probes: Vec<RestProbe> = (0..n).map(|_| RestProbe::from(from)).collect();
+        let mut top = vec![f64::NEG_INFINITY; n];
+        for k in 0..(secs / SUBSTEP_DT).round() as usize {
+            world.substep(SUBSTEP_DT);
+            let t = (k + 1) as f64 * SUBSTEP_DT;
+            for (i, c) in world.colliders.iter().enumerate() {
+                probes[i].sample(t, &c.body);
+                top[i] = top[i].max(c.body.position.y - BODY.radius);
+            }
+        }
+        (probes, top)
+    }
+
+    /// A lone 0.1 m aluminium cube (2.7 kg) in each slot, released 1 mm above its rest, keeps still and
+    /// is never thrown above its release (WI 3121).
+    #[test]
+    fn a_lone_light_cube_rests() {
+        let slot = || {
+            Some(Fixture {
+                name: "cube".into(),
+                craft: light_cube(),
+            })
+        };
+        let mut world = CollideWorld::new(&CollideFixtures {
+            projectile: slot(),
+            target: slot(),
+        });
+        world.colliders.truncate(2);
+        for c in &mut world.colliders {
+            c.body.position.y += 0.001;
+        }
+        let (probes, top) = settle(&mut world, 10.0, 4.0);
+        for i in 0..2 {
+            probes[i].assert_still(&format!("cube {i}"));
+            assert!(top[i] <= 0.052, "cube {i} rose to {} m", top[i]);
+        }
+    }
+
+    /// Two 0.1 m aluminium cubes stacked 1 cm off centre, the upper released 0.5 mm above the lower:
+    /// both keep still, through their pair contact (WI 3121).
+    #[test]
+    fn a_stack_of_two_light_cubes_rests() {
+        let surface = BODY.radius;
+        let cube = light_cube();
+        let mut world = CollideWorld::new(&CollideFixtures::default());
+        world.colliders = vec![
+            Collider::new(&cube, DVec3::new(0.0, surface + 0.051, 0.0), DVec3::ZERO),
+            Collider::new(&cube, DVec3::new(0.01, surface + 0.1515, 0.0), DVec3::ZERO),
+        ];
+        let (probes, top) = settle(&mut world, 10.0, 4.0);
+        for (i, rest) in [(0, 0.052), (1, 0.1525)] {
+            probes[i].assert_still(&format!("cube {i}"));
+            assert!(top[i] <= rest, "cube {i} rose to {} m", top[i]);
+        }
+    }
+
+    /// The debris pile no longer rocks (WI 3121): from 4 s every pile cube's angular velocity stays
+    /// within 0.005 rad/s on each axis, and the bottom cube keeps still. The upper two still creep on
+    /// the stack (WI 3177), held here to a guard.
+    #[test]
+    fn the_pile_does_not_rock() {
+        let mut world = CollideWorld::new(&CollideFixtures::default());
+        let (probes, _) = settle(&mut world, 14.0, 4.0);
+        for (i, p) in probes.iter().enumerate().skip(2) {
+            let spin = p.spin.max_element();
+            assert!(spin <= 5e-3, "pile cube {i} turning at {} rad/s", p.spin);
+        }
+        probes[2].assert_still("bottom pile cube");
+        for (i, p) in probes.iter().enumerate().skip(3) {
+            assert!(p.speed <= 0.03, "pile cube {i} creeping at {} m/s", p.speed);
         }
     }
 }

@@ -18,7 +18,7 @@ use crate::active::ActiveBody;
 use crate::collision::{craft_collision_shape, Bounds, BoxShape, CollisionShape};
 use crate::collision_detect::{contacts, ContactPoint};
 use crate::voxel::VoxelCraft;
-use glam::{DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 
 /// Penalty contact parameters.
 #[derive(Clone, Copy, Debug)]
@@ -48,12 +48,118 @@ impl Default for ContactParams {
 }
 
 /// Tangential speed below which friction is regularized to avoid chatter at rest.
-const FRICTION_V_EPS: f64 = 1.0e-3;
+pub(crate) const FRICTION_V_EPS: f64 = 1.0e-3;
 
 /// The most one substep's friction may correct a body's slip, as a fraction of the slip, summed over
 /// a face of points through the body's worst lever (WI 3067's `2ω_c·dt` = 2·140·0.004). An explicit
 /// step diverges at 2.
 pub const SLIP_BOUND: f64 = 1.12;
+
+/// A sized contact's frequency for its body's stiffest mode with one face touching, rad/s (WI 3121).
+pub const CONTACT_OMEGA: f64 = 140.0;
+/// The most `h·ω` a sized contact reaches: a substep longer than 4 ms lowers its frequency to
+/// `CONTACT_OMEGA_DT_MAX / h`.
+pub const CONTACT_OMEGA_DT_MAX: f64 = 0.56;
+/// The damping ratio of a sized contact's stiffest mode.
+pub const CONTACT_DAMPING_RATIO: f64 = 1.0;
+
+/// A body's inverse mass as its contact sees it (WI 3121), each the largest over the six extreme faces of
+/// its collision shape of a sum over that face's vertices: `normal` of `1/m + (r×n)ᵀI⁻¹(r×n)`, and
+/// `tangential` of the larger eigenvalue of the vertex's in-plane 2×2 inverse-mass matrix. Each bounds the
+/// largest eigenvalue of the face's normal (or tangential) coupling from above, since that eigenvalue is
+/// subadditive over the vertices. `points` is the vertex count of the face that sets `tangential`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceInverseMass {
+    pub normal: f64,
+    pub tangential: f64,
+    pub points: usize,
+}
+
+/// The vertices [`contact_size`] and [`face_inverse_mass`] read from a collision shape: box corners and
+/// convex points. A half-space has none.
+pub fn shape_vertices(shape: &CollisionShape) -> Vec<DVec3> {
+    match shape {
+        CollisionShape::CuboidCompound(boxes) => box_corners(boxes),
+        CollisionShape::Compound { boxes, convexes } => {
+            let mut v = box_corners(boxes);
+            v.extend(convexes.iter().flat_map(|c| c.points.iter().copied()));
+            v
+        }
+        CollisionShape::HalfSpace { .. } => Vec::new(),
+    }
+}
+
+/// [`FaceInverseMass`] of `vertices`, in the body's lattice frame whose centre of mass is `com`, on a
+/// body of `mass` and inertia tensor `inertia`; a vertex lies on a face within `tol` of its extreme.
+/// `None` for a non-positive mass, a singular inertia or no vertices.
+pub fn vertices_inverse_mass(
+    mass: f64,
+    inertia: DMat3,
+    com: DVec3,
+    vertices: &[DVec3],
+    tol: f64,
+) -> Option<FaceInverseMass> {
+    let inv = inertia.inverse();
+    if mass <= 0.0 || vertices.is_empty() || !inv.is_finite() || inertia.determinant() <= 0.0 {
+        return None;
+    }
+    let along = |a: DVec3, b: DVec3| a.dot(inv * b);
+    let mut best = FaceInverseMass {
+        normal: 0.0,
+        tangential: 0.0,
+        points: 0,
+    };
+    for axis in 0..3 {
+        let (n, t1, t2) = (
+            DVec3::AXES[axis],
+            DVec3::AXES[(axis + 1) % 3],
+            DVec3::AXES[(axis + 2) % 3],
+        );
+        let lo = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f64::INFINITY, f64::min);
+        let hi = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f64::NEG_INFINITY, f64::max);
+        for extreme in [lo, hi] {
+            let (mut normal, mut tangential, mut points) = (0.0, 0.0, 0);
+            for v in vertices.iter().filter(|v| (v[axis] - extreme).abs() <= tol) {
+                let r = *v - com;
+                let rn = r.cross(n);
+                normal += 1.0 / mass + along(rn, rn);
+                let (a1, a2) = (r.cross(t1), r.cross(t2));
+                let q11 = 1.0 / mass + along(a1, a1);
+                let q22 = 1.0 / mass + along(a2, a2);
+                let q12 = along(a1, a2);
+                let half_gap = 0.5 * (q11 - q22);
+                tangential += 0.5 * (q11 + q22) + (half_gap * half_gap + q12 * q12).sqrt();
+                points += 1;
+            }
+            best.normal = best.normal.max(normal);
+            if tangential > best.tangential {
+                best.tangential = tangential;
+                best.points = points;
+            }
+        }
+    }
+    Some(best)
+}
+
+/// A body's [`FaceInverseMass`] from its lattice: the lattice's inertia and CoM, its collision shape's
+/// vertices, and the body's `mass` (which may differ from the lattice's, as a wet craft's does).
+pub fn face_inverse_mass(mass: f64, voxels: &VoxelCraft) -> Option<FaceInverseMass> {
+    let mp = voxels.mass_properties()?;
+    let vertices = shape_vertices(&craft_collision_shape(voxels));
+    vertices_inverse_mass(
+        mass,
+        mp.inertia,
+        mp.center_of_mass,
+        &vertices,
+        1e-6 * voxels.cell_size,
+    )
+}
 
 /// A body's contact size (WI 3065): `(m_eff, n)`, where `m_eff = 1 / (1/m + r²/I_min)` is the mass a
 /// point at the collision shape's farthest vertex sees and `n` the most shape vertices on any one
@@ -64,15 +170,7 @@ pub fn contact_size(mass: f64, voxels: &VoxelCraft) -> Option<(f64, usize)> {
     if mass <= 0.0 || i_min <= 0.0 {
         return None;
     }
-    let vertices: Vec<DVec3> = match craft_collision_shape(voxels) {
-        CollisionShape::CuboidCompound(boxes) => box_corners(&boxes),
-        CollisionShape::Compound { boxes, convexes } => {
-            let mut v = box_corners(&boxes);
-            v.extend(convexes.into_iter().flat_map(|c| c.points));
-            v
-        }
-        CollisionShape::HalfSpace { .. } => Vec::new(),
-    };
+    let vertices = shape_vertices(&craft_collision_shape(voxels));
     let reach = vertices
         .iter()
         .map(|v| (*v - mp.center_of_mass).length())
@@ -115,6 +213,52 @@ fn box_corners(boxes: &[BoxShape]) -> Vec<DVec3> {
         }
     }
     out
+}
+
+/// The frequency a sized contact gives at substep `dt`: [`CONTACT_OMEGA`], or less where a longer step
+/// would put `h·ω` past [`CONTACT_OMEGA_DT_MAX`].
+pub fn contact_omega(dt: f64) -> f64 {
+    if CONTACT_OMEGA * dt <= CONTACT_OMEGA_DT_MAX {
+        CONTACT_OMEGA
+    } else {
+        CONTACT_OMEGA_DT_MAX / dt
+    }
+}
+
+/// The contact sized to a body's `inverse` mass at substep `dt` (WI 3121): per point
+/// `k = ω²/Λ_n` and `c = 2ζω/Λ_n`, so the stiffest normal mode of a face is at most `ω` and critically
+/// damped, and friction's slope capped at `2ζω/Λ_t`, so a face corrects at most [`SLIP_BOUND`] of its
+/// slip per substep.
+pub fn sized_contact(inverse: &FaceInverseMass, dt: f64) -> ContactParams {
+    let omega = contact_omega(dt);
+    ContactParams {
+        normal_stiffness: omega * omega / inverse.normal,
+        normal_damping: 2.0 * CONTACT_DAMPING_RATIO * omega / inverse.normal,
+        friction: ContactParams::default().friction,
+        slip_damping: 2.0 * CONTACT_DAMPING_RATIO * omega / inverse.tangential,
+    }
+}
+
+/// [`sized_contact`] for a body of `mass` built from `voxels`; the default for a body without mass,
+/// inertia or shape, which has nothing to size.
+pub fn body_contact(mass: f64, voxels: &VoxelCraft, dt: f64) -> ContactParams {
+    face_inverse_mass(mass, voxels)
+        .map(|inverse| sized_contact(&inverse, dt))
+        .unwrap_or_default()
+}
+
+/// The contact between two bodies with contacts `a` and `b`: each rate's series value. The pair's
+/// relative motion sees both bodies' inverse masses, so with `k_a·Λ_a = k_b·Λ_b = ω²` the series
+/// stiffness on `Λ_a + Λ_b` is `ω²` again (and the same for the damping and the friction cap). An
+/// infinite side (a static partner) leaves the other's.
+pub fn pair_contact(a: &ContactParams, b: &ContactParams) -> ContactParams {
+    let series = |x: f64, y: f64| 1.0 / (1.0 / x + 1.0 / y);
+    ContactParams {
+        normal_stiffness: series(a.normal_stiffness, b.normal_stiffness),
+        normal_damping: series(a.normal_damping, b.normal_damping),
+        friction: a.friction.min(b.friction),
+        slip_damping: series(a.slip_damping, b.slip_damping),
+    }
 }
 
 /// A body's per-point friction slope cap ([`ContactParams::slip_damping`]) at substep `dt`:

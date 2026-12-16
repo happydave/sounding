@@ -15,7 +15,9 @@
 
 use crate::active::ActiveBody;
 use crate::collision::BoxShape;
+use crate::contact::vertices_inverse_mass;
 use crate::contact_surface::ContactSurface;
+use crate::coupling::{coupling, quarter_car, Coupling, QuarterCar};
 use crate::powertrain::{build_powertrain, RoverPowertrain};
 use crate::voxel::{DeviceKind, PartKind, RimSpec, SuspensionSpec, TireSpec, VoxelCraft};
 use glam::{DMat3, DQuat, DVec3, IVec3};
@@ -742,6 +744,71 @@ impl Rover {
         self.external_torque += torque;
     }
 
+    /// The rover's couplings at substep `dt` for the assembly-time audit (WI 3121): each live wheel's
+    /// coupling to the chassis and its quarter-car, and the hull contact's coupling (`None` without hull
+    /// points). Reads the rover's sizing; changes nothing.
+    pub fn couplings(&self, dt: f64) -> RoverCouplings {
+        let body = &self.body;
+        let inv = body.inertia.inverse();
+        let live: Vec<&Wheel> = self.wheels.iter().filter(|w| !w.inert).collect();
+        // The chassis takes every strut force along its up axis at the wheel mounts: their inverse masses
+        // summed, as the contact audit sums a face's vertices.
+        let mounts: f64 = live
+            .iter()
+            .map(|w| {
+                let a = w.mount.cross(DVec3::Y);
+                1.0 / body.mass + a.dot(inv * a)
+            })
+            .sum();
+        let corner = body.mass / live.len().max(1) as f64;
+        let wheels = live
+            .iter()
+            .map(|w| {
+                if w.unsprung_mass < MIN_UNSPRUNG_MASS {
+                    let k = series_stiffness(w.stiffness, w.tire_stiffness);
+                    let ride = (k / corner).sqrt();
+                    WheelCoupling {
+                        chassis: coupling(k, w.damping, 0.0, mounts, mounts, dt),
+                        quarter_car: QuarterCar {
+                            ride,
+                            hop: 0.0,
+                            heave_zeta: w.damping / (2.0 * ride * corner),
+                        },
+                    }
+                } else {
+                    let m_u = w.unsprung_mass;
+                    let k_t = w.tire_stiffness.min((TIRE_OMEGA_DT_MAX / dt).powi(2) * m_u);
+                    let c_t = 2.0 * TIRE_DAMPING_RATIO * (k_t * m_u).sqrt();
+                    WheelCoupling {
+                        chassis: coupling(w.stiffness, w.damping, 0.0, mounts, mounts, dt),
+                        quarter_car: quarter_car(corner, m_u, w.stiffness, w.damping, k_t, c_t),
+                    }
+                }
+            })
+            .collect();
+        let n_hull = self.hull_points.len() as f64;
+        let reach = self
+            .hull_points
+            .iter()
+            .map(|p| p.length())
+            .fold(0.0_f64, f64::max);
+        let hull = vertices_inverse_mass(
+            body.mass,
+            body.inertia,
+            DVec3::ZERO,
+            &self.hull_points,
+            1e-9 * reach,
+        )
+        .map(|face| {
+            let k = HULL_CONTACT_OMEGA * HULL_CONTACT_OMEGA * body.mass / n_hull;
+            let c = 2.0 * HULL_CONTACT_DAMPING_RATIO * (k * body.mass / n_hull).sqrt();
+            // The hull's friction arrests a point's share of the slip in one substep: slope m/(dt·n).
+            let slope = body.mass / (dt * n_hull);
+            coupling(k, c, slope, face.normal, face.tangential, dt)
+        });
+        RoverCouplings { wheels, hull }
+    }
+
     /// Swept obstacle-collision proxies for the **live** wheels (WI 631c): one body-frame axis-aligned
     /// [`BoxShape`] per non-`inert` wheel, sized `(WHEEL_HALF_WIDTH_FRAC·radius, radius, radius)` about
     /// the hub, in the **lattice frame** (`center = mount + dry_com`) so the caller can union them onto
@@ -947,6 +1014,22 @@ pub enum ContactSite {
     Tire(usize),
     /// Wheel `i`'s rim (inner radius — e.g. a blown/low tire running on the rim).
     Rim(usize),
+}
+
+/// A wheel's audit values (WI 3121).
+#[derive(Clone, Copy, Debug)]
+pub struct WheelCoupling {
+    /// The strut on the chassis, on the summed inverse mass of every live wheel's mount.
+    pub chassis: Coupling,
+    /// The corner's quarter-car; a strut without an axle has no hop mode (`hop` 0).
+    pub quarter_car: QuarterCar,
+}
+
+/// A rover's audit values (WI 3121): one per live wheel, and the hull contact.
+#[derive(Clone, Debug)]
+pub struct RoverCouplings {
+    pub wheels: Vec<WheelCoupling>,
+    pub hull: Option<Coupling>,
 }
 
 /// What an obstacle impact did to the wheels (WI 618): which wheels sheared, plus the most-stressed

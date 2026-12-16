@@ -29,6 +29,7 @@ pub mod contact;
 pub mod contact_surface;
 pub mod content;
 pub mod control;
+pub mod coupling;
 pub mod diagnostics;
 pub mod director;
 pub mod engagement;

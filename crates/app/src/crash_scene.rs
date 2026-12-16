@@ -28,7 +28,7 @@ use sounding_sim::collision::{
     craft_bounds, craft_collision_shape, ground_half_space, Bounds, CollisionShape,
 };
 use sounding_sim::contact::{
-    body_contact_wrench, body_slip_damping, ground_contact_wrench, pair_slip_damping, ContactParams,
+    body_contact, body_contact_wrench, ground_contact_wrench, pair_contact, ContactParams,
 };
 use sounding_sim::shape::form_outline;
 use sounding_sim::voxel::{Axis, Material, Thermal, Voxel, VoxelCraft};
@@ -57,23 +57,23 @@ const FRAGMENT_PALETTE: [Color; 5] = [
     Color::srgb(0.95, 0.45, 0.55),
 ];
 
-/// One collidable piece: its lattice, rigid state, draw colour, and its friction slope cap.
+/// One collidable piece: its lattice, rigid state, draw colour, and its contact.
 struct Piece {
     voxels: VoxelCraft,
     body: ActiveBody,
     color: Color,
-    /// `body_slip_damping` for this piece (WI 3070); a pair takes the series value of its two.
-    slip_damping: f64,
+    /// Sized to this piece (WI 3121); a pair takes `pair_contact` of its two.
+    contact: ContactParams,
 }
 
 impl Piece {
     fn new(voxels: VoxelCraft, body: ActiveBody, color: Color) -> Self {
-        let slip_damping = body_slip_damping(body.mass, &voxels, SUBSTEP_DT);
+        let contact = body_contact(body.mass, &voxels, SUBSTEP_DT);
         Self {
             voxels,
             body,
             color,
-            slip_damping,
+            contact,
         }
     }
     fn shape(&self) -> CollisionShape {
@@ -168,7 +168,6 @@ fn initial_pieces(fixtures: &CrashFixtures) -> Vec<(VoxelCraft, ActiveBody, Colo
 struct CrashWorld {
     pieces: Vec<Piece>,
     ground: CollisionShape,
-    params: ContactParams,
     /// SPACE held this frame (accelerate the projectile).
     thrust: bool,
     /// The projectile (index 0) has not yet fractured.
@@ -184,7 +183,6 @@ impl CrashWorld {
                 .map(|(voxels, body, color)| Piece::new(voxels, body, color))
                 .collect(),
             ground: ground_half_space(0.0),
-            params: ContactParams::default(),
             thrust: false,
             intact: true,
             accumulator: 0.0,
@@ -193,6 +191,16 @@ impl CrashWorld {
 
     fn reset(&mut self, fixtures: &CrashFixtures) {
         *self = Self::new(fixtures);
+    }
+
+    /// Piece `i`'s contact with the ground.
+    fn ground_contact(&self, i: usize) -> ContactParams {
+        self.pieces[i].contact
+    }
+
+    /// The contact between pieces `i` and `j`.
+    fn pair_contact(&self, i: usize, j: usize) -> ContactParams {
+        pair_contact(&self.pieces[i].contact, &self.pieces[j].contact)
     }
 
     /// Advance every piece one substep, then fracture the projectile if its contact load is high
@@ -207,10 +215,7 @@ impl CrashWorld {
         // the load actually transmitted through the structure).
         let mut contact = vec![(DVec3::ZERO, DVec3::ZERO); n];
         for i in 0..n {
-            let own = ContactParams {
-                slip_damping: self.pieces[i].slip_damping,
-                ..self.params
-            };
+            let own = self.ground_contact(i);
             let (gf, gt) = ground_contact_wrench(
                 &self.pieces[i].body,
                 &shapes[i],
@@ -224,13 +229,7 @@ impl CrashWorld {
         }
         for i in 0..n {
             for j in (i + 1)..n {
-                let pair = ContactParams {
-                    slip_damping: pair_slip_damping(
-                        self.pieces[i].slip_damping,
-                        self.pieces[j].slip_damping,
-                    ),
-                    ..self.params
-                };
+                let pair = self.pair_contact(i, j);
                 let ((fa, ta), (fb, tb)) = body_contact_wrench(
                     &self.pieces[i].body,
                     &shapes[i],
@@ -549,6 +548,116 @@ mod tests {
             w.pieces[0].shape(),
             CollisionShape::Compound { .. }
         ));
+    }
+
+    /// The coupling audit (WI 3121): each piece's ground contact and the bar–block pair, with the bar
+    /// and then the block scaled from 1 kg to 10 t against the other as shipped.
+    #[test]
+    fn the_contacts_pass_the_coupling_audit() {
+        use crate::coupling_sweep::{scaled, Audit, SWEEP_KG};
+        use sounding_sim::contact::face_inverse_mass;
+        use sounding_sim::coupling::{body_coupling, pair_coupling};
+        let bar = |s: f64| {
+            let mut c = frangible_bar(6);
+            c.cell_size = s;
+            c
+        };
+        let steel = |s: f64| {
+            let mut c = block(3, Material::STEEL);
+            c.cell_size = s;
+            c
+        };
+        let fixture = |craft: VoxelCraft| {
+            Some(Fixture {
+                name: "swept".into(),
+                craft,
+            })
+        };
+        let mut audit = Audit::default();
+        for kg in SWEEP_KG {
+            for (swept, fixtures) in [
+                (
+                    0,
+                    CrashFixtures {
+                        projectile: fixture(scaled(&bar, 1.0, kg)),
+                        target: None,
+                    },
+                ),
+                (
+                    1,
+                    CrashFixtures {
+                        projectile: None,
+                        target: fixture(scaled(&steel, 1.0, kg)),
+                    },
+                ),
+            ] {
+                let w = CrashWorld::new(&fixtures);
+                let inverse: Vec<_> = w
+                    .pieces
+                    .iter()
+                    .map(|p| face_inverse_mass(p.body.mass, &p.voxels).expect("sizable"))
+                    .collect();
+                let m = w.pieces[swept].body.mass;
+                let label = ["bar", "block"][swept];
+                audit.check(
+                    &format!("{label} on the ground"),
+                    m,
+                    body_coupling(&w.ground_contact(swept), &inverse[swept], m, G, SUBSTEP_DT),
+                );
+                let heavier = w.pieces[0].body.mass.max(w.pieces[1].body.mass);
+                audit.check(
+                    &format!("bar on block, {label} swept"),
+                    m,
+                    pair_coupling(
+                        &w.pair_contact(0, 1),
+                        &inverse[0],
+                        &inverse[1],
+                        heavier,
+                        G,
+                        SUBSTEP_DT,
+                    ),
+                );
+            }
+        }
+        audit.finish(4 * SWEEP_KG.len());
+    }
+
+    /// A lone 0.1 m aluminium cube (2.7 kg) in each slot, released 1 mm above its rest, keeps still and
+    /// is never thrown above its release (WI 3121).
+    #[test]
+    fn a_lone_light_cube_rests() {
+        let mut cube = VoxelCraft::new(0.1);
+        cube.voxels.push(Voxel {
+            cell: IVec3::ZERO,
+            material: Material::ALUMINIUM,
+        });
+        let slot = || {
+            Some(Fixture {
+                name: "cube".into(),
+                craft: cube.clone(),
+            })
+        };
+        let mut world = CrashWorld::new(&CrashFixtures {
+            projectile: slot(),
+            target: slot(),
+        });
+        for p in &mut world.pieces {
+            p.body.position.y += 0.001;
+        }
+        let mut probes: Vec<RestProbe> =
+            world.pieces.iter().map(|_| RestProbe::from(4.0)).collect();
+        let mut top = f64::NEG_INFINITY;
+        ram(&mut world, 0.0, 10.0, |w, t| {
+            for (p, piece) in probes.iter_mut().zip(&w.pieces) {
+                p.sample(t, &piece.body);
+                top = top.max(piece.body.position.y);
+            }
+        });
+        assert_eq!(probes.len(), 2);
+        for (i, p) in probes.iter().enumerate() {
+            p.assert_still(&format!("cube {i}"));
+        }
+        assert!(top <= 0.052, "a cube rose to {top} m");
     }
 
     /// Holds thrust for `hold` seconds, then coasts to `secs`; `each(world, t)` after every substep.

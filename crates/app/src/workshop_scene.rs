@@ -47,12 +47,13 @@ use sounding_sim::attitude::{AttitudeControl, AttitudePilot, ReactionWheels, Sas
 use sounding_sim::breakage::{fracture_on_impact, step_debris, StaticCollider};
 use sounding_sim::collision::{
     craft_bounding_radius, craft_bounds, craft_collision_shape, ground_half_space, Bounds,
-    BoxShape, CollisionShape,
+    BoxShape, CollisionShape, ConvexShape,
 };
 use sounding_sim::collision_detect::contacts;
 use sounding_sim::command::{Command, SasMode};
 use sounding_sim::contact::{
-    body_contact_wrench, contact_size, ground_contact_wrench, ContactParams,
+    body_contact_wrench, contact_size, ground_contact_wrench, pair_contact, shape_vertices,
+    sized_contact, vertices_inverse_mass, ContactParams,
 };
 use sounding_sim::contact_surface::{ContactSurface, SurfacePatch};
 use sounding_sim::control::{assemble_control, BatterySpec, ControlComputer};
@@ -565,9 +566,23 @@ struct RoverState {
     debris_ground_y: f64,
     /// The rover's radius about its CoM, wheels included, which sizes the chase camera (WI 3122).
     view_radius: f64,
+    /// Its contact with the pad obstacles ([`rover_obstacle_contact`]).
+    obstacle_contact: ContactParams,
 }
 
 impl RoverState {
+    /// The rover's contact with the pad obstacles.
+    fn obstacle_contact(&self) -> ContactParams {
+        self.obstacle_contact
+    }
+
+    /// The rover's collision shape as assembled, wheels included.
+    #[cfg(test)]
+    fn collision_shape(&self) -> CollisionShape {
+        let (boxes, convexes) = chassis_parts(&self.lattice);
+        rover_collision_shape(&boxes, &convexes, &self.rover, self.com)
+    }
+
     /// The point the rover-anchored render centres on: the live body while intact, the debris
     /// centroid once fractured (WI 672) — so the ground grid / ramp / debris all stay coherent
     /// around the wreck instead of the world vanishing with the (frozen) rover body.
@@ -754,6 +769,56 @@ fn size_contact(mass: f64, voxels: &VoxelCraft) -> Option<(ContactParams, usize)
     Some((params, points))
 }
 
+/// A rover's collision shape (WI 631c): the chassis boxes and convexes with each live wheel's proxy box.
+fn rover_collision_shape(
+    chassis_boxes: &[BoxShape],
+    chassis_convexes: &[ConvexShape],
+    rover: &Rover,
+    com: DVec3,
+) -> CollisionShape {
+    let mut boxes = chassis_boxes.to_vec();
+    boxes.extend(rover.wheel_collider_boxes(com));
+    if chassis_convexes.is_empty() {
+        CollisionShape::CuboidCompound(boxes)
+    } else {
+        CollisionShape::Compound {
+            boxes,
+            convexes: chassis_convexes.to_vec(),
+        }
+    }
+}
+
+/// The contact between two fragments with contacts `a` and `b` (WI 3121).
+fn fragment_pair(a: &ContactParams, b: &ContactParams) -> ContactParams {
+    pair_contact(a, b)
+}
+
+/// A lattice's chassis collision parts: its boxes and its shaped cells' convex hulls.
+fn chassis_parts(lattice: &VoxelCraft) -> (Vec<BoxShape>, Vec<ConvexShape>) {
+    match craft_collision_shape(lattice) {
+        CollisionShape::CuboidCompound(b) => (b, Vec::new()),
+        CollisionShape::Compound { boxes, convexes } => (boxes, convexes),
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
+/// The rover's contact with the pad obstacles, sized once at assembly to its whole collision shape,
+/// wheels included, on the chassis body's mass and the lattice's inertia (WI 3121). A wheel that
+/// shears off later only removes points, which softens it.
+fn rover_obstacle_contact(lattice: &VoxelCraft, rover: &Rover, com: DVec3) -> ContactParams {
+    let (boxes, convexes) = chassis_parts(lattice);
+    let shape = rover_collision_shape(&boxes, &convexes, rover, com);
+    vertices_inverse_mass(
+        rover.body.mass,
+        rover.body.inertia,
+        com,
+        &shape_vertices(&shape),
+        1e-6 * lattice.cell_size,
+    )
+    .map(|inverse| sized_contact(&inverse, ROVER_SUBSTEP_DT))
+    .unwrap_or_default()
+}
+
 /// [`size_contact`]'s parameters, or the shared default for a degenerate body.
 fn body_contact(mass: f64, voxels: &VoxelCraft) -> ContactParams {
     size_contact(mass, voxels)
@@ -849,6 +914,7 @@ impl WorkshopWorld {
         rover.body.position = DVec3::new(0.0, ground_h + drop, 0.0);
         let spin_angle = vec![0.0; rover.wheels.len()];
         let view_radius = rover_view_radius(&lattice, &rover);
+        let obstacle_contact = rover_obstacle_contact(&lattice, &rover, com);
         world.rover = Some(RoverState {
             rover,
             ground,
@@ -875,6 +941,7 @@ impl WorkshopWorld {
             fragments: Vec::new(),
             debris_ground_y: 0.0,
             view_radius,
+            obstacle_contact,
         });
         world
     }
@@ -1039,12 +1106,7 @@ impl WorkshopWorld {
             for j in (i + 1)..n {
                 let (_, bi) = &self.fragments[i];
                 let (_, bj) = &self.fragments[j];
-                // The softer of the two, so the pair's contact is no stiffer than either body's.
-                let pair = if params[i].normal_stiffness <= params[j].normal_stiffness {
-                    params[i]
-                } else {
-                    params[j]
-                };
+                let pair = fragment_pair(&params[i], &params[j]);
                 let ((fa, ta), (fb, tb)) = body_contact_wrench(
                     bi, &shapes[i], bounds[i], coms[i], bj, &shapes[j], bounds[j], coms[j], &pair,
                 );
@@ -1964,7 +2026,6 @@ fn step_workshop(
                 offset: rs.debris_ground_y,
             };
             let gravity = DVec3::new(0.0, -ROVER_GRAVITY, 0.0);
-            let contact = ContactParams::default();
             // The pad obstacles are static colliders the debris stops against (WI 674) — no more
             // ghosting through the wall.
             let colliders: Vec<StaticCollider> = rs
@@ -1983,7 +2044,6 @@ fn step_workshop(
                     &ground,
                     &colliders,
                     gravity,
-                    &contact,
                     ROVER_SUBSTEP_DT,
                 );
                 rs.accumulator -= ROVER_SUBSTEP_DT;
@@ -2007,13 +2067,9 @@ fn step_workshop(
         // an obstacle and the contact can be attributed to tire/rim/chassis (rebuilt below per sub-step
         // so a sheared wheel loses its collider). Chassis boxes are the static base.
         // A shaped chassis carries its convex form hulls too (WI 837); wheels stay boxes.
-        let (chassis_boxes, chassis_convexes) = match craft_collision_shape(&rs.lattice) {
-            CollisionShape::CuboidCompound(b) => (b, Vec::new()),
-            CollisionShape::Compound { boxes, convexes } => (boxes, convexes),
-            _ => (Vec::new(), Vec::new()),
-        };
+        let (chassis_boxes, chassis_convexes) = chassis_parts(&rs.lattice);
         let com = rs.com;
-        let contact = ContactParams::default();
+        let contact = rs.obstacle_contact();
         // Chassis fracture gate (WI 672): a closing speed above this — clearly harder than the
         // toughest wheel's shear rating — is what fractures the chassis, so wheels shear first and a
         // gentle/leaning contact never fractures.
@@ -2032,16 +2088,8 @@ fn step_workshop(
             let mut fracture_pending: Option<Vec<(VoxelCraft, ActiveBody)>> = None;
             // Combined rover collision shape this sub-step (WI 631c): chassis hull ∪ live-wheel proxies.
             // Bounds `None` so the wheel proxies (outside the chassis AABB) are never broad-phase culled.
-            let mut rover_boxes = chassis_boxes.clone();
-            rover_boxes.extend(rs.rover.wheel_collider_boxes(com));
-            let rover_shape = if chassis_convexes.is_empty() {
-                CollisionShape::CuboidCompound(rover_boxes)
-            } else {
-                CollisionShape::Compound {
-                    boxes: rover_boxes,
-                    convexes: chassis_convexes.clone(),
-                }
-            };
+            let rover_shape =
+                rover_collision_shape(&chassis_boxes, &chassis_convexes, &rs.rover, com);
             // The shape's world pose (the convention `body_contact_wrench` uses internally), so we can
             // fetch the contact points to attribute the impact site.
             let a_pose = (

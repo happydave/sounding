@@ -24,7 +24,7 @@
 use crate::active::ActiveBody;
 use crate::attitude::{AttitudeControl, AttitudePilot, ReactionWheels, Sas};
 use crate::command::Command;
-use crate::contact::{body_slip_damping, ContactParams};
+use crate::contact::body_contact;
 use crate::content::{DeviceSpec, Record, Setting};
 use crate::control::assemble_control;
 use crate::flight::{flight_step, FlightCraft, FlightParams, GroundContact};
@@ -411,16 +411,13 @@ pub fn instantiate(spawn: &ScenarioSpawn) -> Option<ScenarioFlight> {
         drag_coefficient: 1.0,
         lift: None,
         // A ground plane at the surface so a craft that comes back down
-        // lands/rests instead of tunnelling (WI 592 model). Its friction is
-        // capped for the dry craft, the lighter body, so the cap holds at any
-        // fill (WI 3070).
+        // lands/rests instead of tunnelling (WI 592 model). Its contact is
+        // sized for the dry craft, the lighter body, so it holds the audit's
+        // margins at any fill (WI 3121).
         ground: Some(GroundContact {
             normal: DVec3::Y,
             offset: spawn.surface_radius,
-            contact: ContactParams {
-                slip_damping: body_slip_damping(mp.mass, &voxels, SUBSTEP_DT),
-                ..Default::default()
-            },
+            contact: body_contact(mp.mass, &voxels, SUBSTEP_DT),
         }),
     };
 

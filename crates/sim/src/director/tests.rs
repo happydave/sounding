@@ -1048,3 +1048,38 @@ fn a_landed_flight_keeps_still_on_the_ground() {
     );
     assert!(drift <= 1e-3, "crept {drift} m in 10 s");
 }
+
+/// The coupling audit (WI 3121): the ground contact `instantiate` gives the starter blueprint, scaled
+/// (cells and devices) from 1 kg to 10 t, is within the margins for the dry lattice it sizes from.
+#[test]
+fn the_flights_ground_contact_passes_the_coupling_audit() {
+    use crate::contact::face_inverse_mass;
+    use crate::coupling::body_coupling;
+    use crate::coupling::sweep::{scaled, Audit, SWEEP_KG};
+    let at = |s: f64| {
+        let mut craft = blueprint();
+        let volume = (s / craft.cell_size).powi(3);
+        craft.cell_size = s;
+        for d in &mut craft.devices {
+            d.mass *= volume;
+        }
+        craft
+    };
+    let mut audit = Audit::default();
+    for kg in SWEEP_KG {
+        let craft = scaled(&at, 0.35, kg);
+        let mut spawn = spawn_payload();
+        spawn.craft = craft.clone();
+        let flight = instantiate(&spawn).expect("the starter assembles");
+        let dry = craft.mass_properties().expect("mass").mass;
+        let inverse = face_inverse_mass(dry, &craft).expect("sizable");
+        let gravity = spawn.mu / (spawn.surface_radius * spawn.surface_radius);
+        let contact = flight.params.ground.expect("a ground plane").contact;
+        audit.check(
+            "starter flight on its ground",
+            dry,
+            body_coupling(&contact, &inverse, dry, gravity, SUBSTEP_DT),
+        );
+    }
+    audit.finish(SWEEP_KG.len());
+}

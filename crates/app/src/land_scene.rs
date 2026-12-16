@@ -17,7 +17,7 @@ use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use sounding_sim::active::ActiveBody;
 use sounding_sim::attitude::{AttitudeControl, AttitudePilot, ReactionWheels, Sas};
-use sounding_sim::contact::{body_slip_damping, ContactParams};
+use sounding_sim::contact::body_contact;
 use sounding_sim::control::ControlSystem;
 use sounding_sim::flight::{flight_step, FlightCraft, FlightParams, GroundContact};
 use sounding_sim::fluid::FluidMedium;
@@ -39,6 +39,22 @@ const MAX_SUBSTEPS: u32 = 250;
 const LOW_DROP: f64 = 6.0;
 const HIGH_DROP: f64 = 40.0;
 
+/// A compact 2×2×2 composite cube of `cell`-metre cells — a stable flat base for resting.
+fn composite_cube(cell: f64) -> VoxelCraft {
+    let mut voxels = VoxelCraft::new(cell);
+    for x in 0..2 {
+        for y in 0..2 {
+            for z in 0..2 {
+                voxels.voxels.push(Voxel {
+                    cell: IVec3::new(x, y, z),
+                    material: Material::COMPOSITE,
+                });
+            }
+        }
+    }
+    voxels
+}
+
 /// The dropped craft.
 #[derive(Resource)]
 struct LandWorld {
@@ -53,21 +69,14 @@ struct LandWorld {
 
 impl LandWorld {
     fn new() -> Self {
-        // A compact 2×2×2 cube — a stable flat base for resting.
-        let mut voxels = VoxelCraft::new(1.0);
-        for x in 0..2 {
-            for y in 0..2 {
-                for z in 0..2 {
-                    voxels.voxels.push(Voxel {
-                        cell: IVec3::new(x, y, z),
-                        material: Material::COMPOSITE,
-                    });
-                }
-            }
-        }
+        Self::with_craft(composite_cube(1.0))
+    }
+
+    /// The scene dropping `voxels` (non-empty) from the low height.
+    fn with_craft(voxels: VoxelCraft) -> Self {
         let mp = voxels.mass_properties().expect("non-empty craft");
         let drag_area = max_cross_section(&voxels);
-        let slip_damping = body_slip_damping(mp.mass, &voxels, SUBSTEP_DT);
+        let contact = body_contact(mp.mass, &voxels, SUBSTEP_DT);
 
         let propulsion = Propulsion {
             graph: ResourceGraph::default(),
@@ -111,10 +120,7 @@ impl LandWorld {
                 ground: Some(GroundContact {
                     normal: DVec3::Y,
                     offset: surface,
-                    contact: ContactParams {
-                        slip_damping,
-                        ..ContactParams::default()
-                    },
+                    contact,
                 }),
             },
             craft: FlightCraft {
@@ -368,6 +374,52 @@ mod tests {
             flight_step(body, craft, params, pad, SUBSTEP_DT);
             each(world, (k + 1) as f64 * SUBSTEP_DT);
         }
+    }
+
+    /// The coupling audit (WI 3121): the ground contact the scene gives its cube, scaled from 1 kg to
+    /// 10 t, is within the margins.
+    #[test]
+    fn the_ground_contact_passes_the_coupling_audit() {
+        use crate::coupling_sweep::{scaled, Audit, SWEEP_KG};
+        use sounding_sim::contact::face_inverse_mass;
+        use sounding_sim::coupling::body_coupling;
+        let gravity = BODY.mu / (BODY.radius * BODY.radius);
+        let mut audit = Audit::default();
+        for kg in SWEEP_KG {
+            let v = scaled(&composite_cube, 1.0, kg);
+            let world = LandWorld::with_craft(v.clone());
+            let m = world.body.mass;
+            let inverse = face_inverse_mass(m, &v).expect("sizable");
+            let contact = world.params.ground.expect("a ground plane").contact;
+            audit.check(
+                "land cube on the ground",
+                m,
+                body_coupling(&contact, &inverse, m, gravity, SUBSTEP_DT),
+            );
+        }
+        audit.finish(SWEEP_KG.len());
+    }
+
+    /// A lone 0.1 m aluminium cube (2.7 kg) released 1 mm above its rest keeps still on the ground and
+    /// is never thrown above its release (WI 3121).
+    #[test]
+    fn a_lone_light_cube_rests_on_the_ground() {
+        let mut cube = VoxelCraft::new(0.1);
+        cube.voxels.push(Voxel {
+            cell: IVec3::ZERO,
+            material: Material::ALUMINIUM,
+        });
+        let mut world = LandWorld::with_craft(cube);
+        world.body.position = DVec3::new(0.0, BODY.radius + 0.051, 0.0);
+        let mut probe = RestProbe::from(4.0);
+        let mut top = f64::NEG_INFINITY;
+        run(&mut world, 10.0, |w, t| {
+            probe.sample(t, &w.body);
+            top = top.max(w.altitude());
+        });
+        probe.assert_still("lone cube");
+        assert!(top <= 0.052, "the cube rose to {top} m");
+        assert!(world.body.position.is_finite());
     }
 
     /// The dropped cube, landed, keeps still on the ground (WI 3070): its capped friction does not

@@ -46,10 +46,9 @@ fn debris_fragment_falls_and_comes_to_rest() {
     // A cube released at y=5 over a ground at y=0 settles near the surface with ~zero speed.
     let mut frags = vec![cube_fragment(DVec3::new(0.0, 5.0, 0.0), DVec3::ZERO)];
     let ground = flat_ground(0.0);
-    let params = ContactParams::default();
     let g = DVec3::new(0.0, -9.81, 0.0);
     for _ in 0..3000 {
-        step_debris(&mut frags, &ground, &[], g, &params, 0.004);
+        step_debris(&mut frags, &ground, &[], g, 0.004);
     }
     let b = &frags[0].1;
     assert!(b.position.is_finite(), "position went non-finite");
@@ -81,10 +80,9 @@ fn debris_overlapping_fragments_separate_without_sinking() {
         cube_fragment(DVec3::new(0.5, 0.0, 0.0), DVec3::ZERO),
     ];
     let ground = flat_ground(-1000.0);
-    let params = ContactParams::default();
     let sep0 = (frags[1].1.position - frags[0].1.position).length();
     for _ in 0..50 {
-        step_debris(&mut frags, &ground, &[], DVec3::ZERO, &params, 0.004);
+        step_debris(&mut frags, &ground, &[], DVec3::ZERO, 0.004);
     }
     let sep1 = (frags[1].1.position - frags[0].1.position).length();
     assert!(
@@ -102,16 +100,8 @@ fn debris_free_fall_is_gravity_impulse_and_finite() {
     // No contact (ground far below): one step changes vertical velocity by exactly g·dt.
     let mut frags = vec![cube_fragment(DVec3::new(0.0, 0.0, 0.0), DVec3::ZERO)];
     let ground = flat_ground(-1000.0);
-    let params = ContactParams::default();
     let dt = 0.01;
-    step_debris(
-        &mut frags,
-        &ground,
-        &[],
-        DVec3::new(0.0, -9.81, 0.0),
-        &params,
-        dt,
-    );
+    step_debris(&mut frags, &ground, &[], DVec3::new(0.0, -9.81, 0.0), dt);
     let b = &frags[0].1;
     assert!(b.velocity.is_finite() && b.position.is_finite());
     assert!(
@@ -159,9 +149,8 @@ fn debris_is_stopped_by_a_static_obstacle() {
         }),
     }];
     let ground = flat_ground(-1000.0);
-    let params = ContactParams::default();
     for _ in 0..400 {
-        step_debris(&mut frags, &ground, &obstacles, DVec3::ZERO, &params, 0.004);
+        step_debris(&mut frags, &ground, &obstacles, DVec3::ZERO, 0.004);
     }
     let b = &frags[0].1;
     assert!(b.position.is_finite());
@@ -868,17 +857,115 @@ fn a_fragment_pairs_friction_does_not_reverse_their_slip() {
         ),
     ];
     let far_ground = flat_ground(-100.0);
-    step_debris(
-        &mut frags,
-        &far_ground,
-        &[],
-        DVec3::ZERO,
-        &ContactParams::default(),
-        0.004,
-    );
+    step_debris(&mut frags, &far_ground, &[], DVec3::ZERO, 0.004);
     let after = frags[1].1.velocity.x - frags[0].1.velocity.x;
     assert!(
         after > 0.0 && after < slip,
         "relative slip {after} m/s after one substep, from {slip}"
     );
+}
+
+/// The coupling audit (WI 3121): a debris fragment's ground contact and a pair's, at the rover's
+/// substep, for a one-cell aluminium fragment scaled from 1 kg to 10 t.
+#[test]
+fn debris_contacts_pass_the_coupling_audit() {
+    use crate::contact::face_inverse_mass;
+    use crate::coupling::sweep::{scaled, Audit, SWEEP_KG};
+    use crate::coupling::{body_coupling, pair_coupling};
+    let dt = 1.0 / 1920.0;
+    let at = |s: f64| {
+        let mut c = VoxelCraft::new(s);
+        c.voxels.push(Voxel {
+            cell: IVec3::ZERO,
+            material: Material::ALUMINIUM,
+        });
+        c
+    };
+    let mut audit = Audit::default();
+    for kg in SWEEP_KG {
+        let v = scaled(&at, 1.0, kg);
+        let m = v.mass_properties().expect("mass").mass;
+        let inverse = face_inverse_mass(m, &v).expect("sizable");
+        let own = debris_contact(m, &v, dt);
+        audit.check(
+            "fragment on the ground",
+            m,
+            body_coupling(&own, &inverse, m, 9.81, dt),
+        );
+        let pair = debris_pair(&own, &own);
+        audit.check(
+            "fragment pair",
+            m,
+            pair_coupling(&pair, &inverse, &inverse, m, 9.81, dt),
+        );
+    }
+    audit.finish(2 * SWEEP_KG.len());
+}
+
+/// A lone 0.1 m aluminium fragment (2.7 kg), released 1 mm above the ground against a wall it touches,
+/// keeps still at the rover's substep and is never thrown above its release (WI 3121).
+#[test]
+fn a_lone_light_fragment_rests_against_a_wall() {
+    use crate::collision::BoxShape;
+    use glam::DMat3;
+    let dt: f64 = 1.0 / 1920.0;
+    let mut cube = VoxelCraft::new(0.1);
+    cube.voxels.push(Voxel {
+        cell: IVec3::ZERO,
+        material: Material::ALUMINIUM,
+    });
+    let mp = cube.mass_properties().expect("mass");
+    let body = ActiveBody::new(
+        DVec3::new(0.0, 0.051, 0.0),
+        DVec3::ZERO,
+        mp.mass,
+        mp.inertia,
+    );
+    let mut frags = vec![(cube, body)];
+    // A wall whose face is the cube's +x face, x = 0.05.
+    let half = DVec3::splat(0.25);
+    let wall_body = ActiveBody::new(
+        DVec3::new(0.3, 0.25, 0.0),
+        DVec3::ZERO,
+        1.0e12,
+        DMat3::IDENTITY,
+    );
+    let wall_shape = CollisionShape::CuboidCompound(vec![BoxShape {
+        center: DVec3::ZERO,
+        half_extents: half,
+    }]);
+    let obstacles = [StaticCollider {
+        body: &wall_body,
+        shape: &wall_shape,
+        bounds: Some(Bounds {
+            aabb_min: -half,
+            aabb_max: half,
+            sphere_center: DVec3::ZERO,
+            sphere_radius: half.length(),
+        }),
+    }];
+    let ground = flat_ground(0.0);
+    let gravity = DVec3::new(0.0, -9.81, 0.0);
+    let (mut start, mut speed, mut spin, mut top) = (None, 0.0_f64, DVec3::ZERO, f64::NEG_INFINITY);
+    for k in 0..(10.0 / dt).round() as usize {
+        step_debris(&mut frags, &ground, &obstacles, gravity, dt);
+        let b = &frags[0].1;
+        top = top.max(b.position.y);
+        if (k + 1) as f64 * dt >= 4.0 {
+            start.get_or_insert(b.position);
+            speed = speed.max(DVec3::new(b.velocity.x, 0.0, b.velocity.z).length());
+            spin = spin.max(b.angular_velocity().abs());
+        }
+    }
+    let b = &frags[0].1;
+    let d = b.position - start.expect("stepped past 4 s");
+    let drift = DVec3::new(d.x, 0.0, d.z).length();
+    assert!(b.position.is_finite());
+    assert!(top <= 0.052, "the fragment rose to {top} m");
+    assert!(speed <= 1e-3, "horizontal speed {speed} m/s at rest");
+    assert!(
+        spin.max_element() <= 5e-3,
+        "angular velocity {spin} rad/s at rest"
+    );
+    assert!(drift <= 1e-3, "crept {drift} m");
 }

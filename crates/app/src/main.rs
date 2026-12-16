@@ -50,6 +50,8 @@ mod catalog_arg;
 mod check_cli;
 mod collide_scene;
 mod compartments_scene;
+#[cfg(test)]
+mod coupling_sweep;
 mod craft_library;
 mod crash_scene;
 mod debug_control;

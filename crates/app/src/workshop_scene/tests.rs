@@ -164,7 +164,6 @@ fn a_fractured_rovers_debris_keeps_still_on_the_pad() {
             &ground,
             &colliders,
             DVec3::new(0.0, -ROVER_GRAVITY, 0.0),
-            &ContactParams::default(),
             ROVER_SUBSTEP_DT,
         );
         let t = (k + 1) as f64 * ROVER_SUBSTEP_DT;
@@ -1119,5 +1118,210 @@ mod chase_framing {
             rover_share(&rover_of(0.1, 1, 1)),
         ));
         assert_framed(&results);
+    }
+}
+
+/// The coupling audit (WI 3121): every contact and wheel the workshop's Test steps, over builds scaled
+/// from 1 kg to 10 t.
+mod coupling_audit {
+    use super::*;
+    use crate::coupling_sweep::{scaled, Audit, SWEEP_KG};
+    use crate::editor::WheelPreset;
+    use sounding_sim::contact::{face_inverse_mass, shape_vertices, vertices_inverse_mass};
+    use sounding_sim::coupling::{body_coupling, pair_coupling, Coupling, HEAVE_ZETA_MIN};
+    use sounding_sim::voxel::{Part, PartKind, SuspensionSpec};
+
+    /// The default lattice at cell size `s`, its devices massed for that cell.
+    fn lattice_at(s: f64) -> VoxelCraft {
+        let mut v = default_lattice();
+        v.cell_size = s;
+        for d in &mut v.devices {
+            d.mass = device_mass(d.kind, s);
+        }
+        v
+    }
+
+    /// A one-cell fragment of the workshop's frame at cell size `s`.
+    fn cell_at(s: f64) -> VoxelCraft {
+        let mut v = VoxelCraft::new(s);
+        v.voxels.push(Voxel {
+            cell: IVec3::ZERO,
+            material: FRAME,
+        });
+        v
+    }
+
+    /// A 3×1×5 slab with an OffRoad wheel station at each bottom corner, at cell size `cell`, as
+    /// `-- rover` builds it; `rigid` leaves out the suspension parts.
+    fn rover_at(cell: f64, rigid: bool) -> VoxelCraft {
+        let (w, l) = (3, 5);
+        let mut craft = VoxelCraft::new(cell);
+        for x in 0..w {
+            for z in 0..l {
+                craft.voxels.push(Voxel {
+                    cell: IVec3::new(x, 0, z),
+                    material: Material::COMPOSITE,
+                });
+            }
+        }
+        let preset = WheelPreset::OffRoad;
+        let (fx, fz, drop) = (w as f64 * cell, l as f64 * cell, 0.2 * cell);
+        for (id, (x, z, steer)) in [
+            (0.0, 0.0, false),
+            (fx, 0.0, false),
+            (0.0, fz, true),
+            (fx, fz, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mount = DVec3::new(x, -drop, z);
+            let station = Some(id as u32);
+            let wheel_mass = (8.0 * cell).max(0.5);
+            craft.parts.push(Part {
+                mount,
+                mass: wheel_mass,
+                kind: PartKind::Rim(preset.rim(cell, steer)),
+                station,
+            });
+            craft.parts.push(Part {
+                mount,
+                mass: wheel_mass,
+                kind: PartKind::Tire(preset.tire(cell)),
+                station,
+            });
+            if !rigid {
+                craft.parts.push(Part {
+                    mount,
+                    mass: (4.0 * cell).max(0.3),
+                    kind: PartKind::Suspension(SuspensionSpec::for_cell_size(cell)),
+                    station,
+                });
+            }
+        }
+        craft
+    }
+
+    fn gravity() -> f64 {
+        BODY.mu / (BODY.radius * BODY.radius)
+    }
+
+    /// The rocket's ground contact (its fracture check reads the same) for the default lattice scaled
+    /// with its devices.
+    #[test]
+    fn the_rockets_ground_contact_passes() {
+        let mut audit = Audit::default();
+        for kg in SWEEP_KG {
+            let v = scaled(&lattice_at, 0.1, kg);
+            let world = WorkshopWorld::from_lattice(&v);
+            let m = world.body.mass;
+            let inverse = face_inverse_mass(m, &v).expect("sizable");
+            let contact = world.params.ground.expect("a ground plane").contact;
+            audit.check(
+                "rocket on the pad",
+                m,
+                body_coupling(&contact, &inverse, m, gravity(), SUBSTEP_DT),
+            );
+        }
+        audit.finish(SWEEP_KG.len());
+    }
+
+    /// Two equal one-cell fragments of the rocket's debris, as `step_fragments` pairs them.
+    #[test]
+    fn a_fragment_pair_passes() {
+        let mut audit = Audit::default();
+        for kg in SWEEP_KG {
+            let v = scaled(&cell_at, 0.1, kg);
+            let m = v.mass_properties().expect("mass").mass;
+            let inverse = face_inverse_mass(m, &v).expect("sizable");
+            let own = body_contact(m, &v);
+            audit.check(
+                "fragment pair",
+                m,
+                pair_coupling(
+                    &fragment_pair(&own, &own),
+                    &inverse,
+                    &inverse,
+                    m,
+                    gravity(),
+                    SUBSTEP_DT,
+                ),
+            );
+        }
+        audit.finish(SWEEP_KG.len());
+    }
+
+    /// The rover branch: its obstacle contact on the rover's whole collision shape, each wheel's strut
+    /// on the chassis, hop and heave damping, and the hull contact — sprung and rigid struts. The
+    /// rover's part masses floor its mass near 4 kg.
+    #[test]
+    fn the_rover_passes() {
+        let mut audit = Audit::default();
+        let (mut lightest, mut heaviest) = (f64::INFINITY, 0.0_f64);
+        for rigid in [false, true] {
+            for kg in SWEEP_KG {
+                let v = scaled(&|s| rover_at(s, rigid), 0.3, kg);
+                let asm = assemble_rover(&v, DVec3::ZERO, ROVER_GRAVITY).expect("a rover");
+                let world = WorkshopWorld::rover(
+                    asm,
+                    v.clone(),
+                    TestGround::Flat(Terrain {
+                        amplitude: 0.0,
+                        ..Default::default()
+                    }),
+                );
+                let rs = world.rover.as_ref().expect("rover world");
+                let body = rs.rover.body;
+                let m = body.mass;
+                lightest = lightest.min(m);
+                heaviest = heaviest.max(m);
+                let label = if rigid { "rigid rover" } else { "rover" };
+                let inverse = vertices_inverse_mass(
+                    m,
+                    body.inertia,
+                    rs.com,
+                    &shape_vertices(&rs.collision_shape()),
+                    1e-6 * v.cell_size,
+                )
+                .expect("sizable");
+                audit.check(
+                    &format!("{label} on an obstacle"),
+                    m,
+                    body_coupling(
+                        &rs.obstacle_contact(),
+                        &inverse,
+                        m,
+                        ROVER_GRAVITY,
+                        ROVER_SUBSTEP_DT,
+                    ),
+                );
+                let couplings = rs.rover.couplings(ROVER_SUBSTEP_DT);
+                for (i, wheel) in couplings.wheels.iter().enumerate() {
+                    audit.check(&format!("{label} wheel {i} strut"), m, wheel.chassis);
+                    let hop = Coupling {
+                        h_omega: ROVER_SUBSTEP_DT * wheel.quarter_car.hop,
+                        damping: 0.0,
+                        slip: 0.0,
+                    };
+                    audit.check(&format!("{label} wheel {i} hop"), m, hop);
+                    let zeta = wheel.quarter_car.heave_zeta;
+                    if zeta.is_nan() || zeta < HEAVE_ZETA_MIN {
+                        audit.fail(format!(
+                            "{label} wheel {i} at {m:.3} kg: heave ζ {zeta} (≥ {HEAVE_ZETA_MIN})"
+                        ));
+                    }
+                }
+                audit.check(
+                    &format!("{label} hull"),
+                    m,
+                    couplings.hull.expect("hull points"),
+                );
+            }
+        }
+        assert!(
+            lightest < 5.0 && heaviest > 9.0e3,
+            "swept {lightest:.2} to {heaviest:.0} kg"
+        );
+        audit.finish(2 * SWEEP_KG.len() * 10);
     }
 }
