@@ -193,6 +193,7 @@ fn default_lattice_is_not_a_rover() {
 /// lattice at 1 m cells, stepped through `advance_rocket` as `step_workshop` steps it.
 mod rocket_test {
     use super::*;
+    use sounding_sim::contact::{face_inverse_mass, SLIP_BOUND};
 
     const FRAME_DT: f64 = 1.0 / 60.0;
 
@@ -401,61 +402,66 @@ mod rocket_test {
         assert_slide_stops(WorkshopWorld::from_lattice(&lattice_at(1.0)), "1 m");
     }
 
+    /// The friction cap is finite and lets a face correct `SLIP_BOUND` of its slip per substep, on the
+    /// tangential inverse mass of the dry craft.
     #[test]
-    fn the_sized_contact_caps_friction_at_its_normal_damping() {
+    fn the_sized_contact_caps_friction_at_the_face_bound() {
         for (world, label) in [
             (WorkshopWorld::new(), "0.1 m default"),
             (WorkshopWorld::from_lattice(&lattice_at(1.0)), "1 m"),
         ] {
             let c = world.params.ground.expect("the Test has a ground").contact;
+            let inverse =
+                face_inverse_mass(world.craft.dry_mass, &world.craft.voxels).expect("sizable");
             assert!(
                 c.slip_damping.is_finite(),
                 "{label}: friction slope uncapped"
             );
-            assert_eq!(
-                c.slip_damping, c.normal_damping,
-                "{label}: slip damping is not the normal damping"
+            let correction = c.slip_damping * inverse.tangential * SUBSTEP_DT;
+            assert!(
+                (correction - SLIP_BOUND).abs() <= 1e-12 * SLIP_BOUND,
+                "{label}: a face corrects {correction} of its slip per substep, not {SLIP_BOUND}"
             );
         }
     }
 
-    /// `size_contact`'s values to the bit, as the workshop computed them before its geometry moved
-    /// to `sounding_sim::contact` (WI 3070).
+    /// The craft's contact is the shared per-face sizing of its dry mass, to the bit, and a fragment's is
+    /// the fragment's own.
     #[test]
-    fn the_sized_contact_is_unchanged_by_the_shared_geometry() {
-        for (world, n_want, k, c) in [
-            (
-                WorkshopWorld::new(),
-                16,
-                0x40ab_4c5f_5b4b_a7c2_u64,
-                0x4048_f55e_7f5b_1d0a_u64,
-            ),
-            (
-                WorkshopWorld::from_lattice(&lattice_at(1.0)),
-                16,
-                0x414a_a895_1f27_e1d0,
-                0x40e8_5f9e_485e_fa58,
-            ),
+    fn the_rocket_and_its_debris_take_the_shared_body_contact() {
+        let same = |got: ContactParams, want: ContactParams, label: &str| {
+            for (name, g, w) in [
+                ("stiffness", got.normal_stiffness, want.normal_stiffness),
+                ("damping", got.normal_damping, want.normal_damping),
+                ("friction", got.friction, want.friction),
+                ("slip damping", got.slip_damping, want.slip_damping),
+            ] {
+                assert_eq!(g.to_bits(), w.to_bits(), "{label}: {name} {g}, sized {w}");
+            }
+        };
+        let mut v = default_lattice();
+        v.devices.retain(|d| d.kind != DeviceKind::Engine);
+        for (world, label) in [
+            (WorkshopWorld::new(), "0.1 m default"),
+            (WorkshopWorld::from_lattice(&lattice_at(1.0)), "1 m"),
+            (WorkshopWorld::from_lattice(&v), "engineless"),
         ] {
-            let (params, n) = size_contact(world.body.mass, &world.craft.voxels).expect("sizable");
-            assert_eq!(n, n_want);
-            assert_eq!(
-                params.normal_stiffness.to_bits(),
-                k,
-                "stiffness {}",
-                params.normal_stiffness
-            );
-            assert_eq!(
-                params.normal_damping.to_bits(),
-                c,
-                "damping {}",
-                params.normal_damping
-            );
-            assert_eq!(
-                params.slip_damping.to_bits(),
-                c,
-                "slip damping {}",
-                params.slip_damping
+            let contact = world.params.ground.expect("the Test has a ground").contact;
+            let want = body_contact(world.craft.dry_mass, &world.craft.voxels, SUBSTEP_DT);
+            same(contact, want, label);
+        }
+        let world = WorkshopWorld::new();
+        let frags = sounding_sim::breakage::fracture(
+            &world.craft.voxels,
+            &world.body,
+            DVec3::new(0.0, 1.0e6, 0.0),
+        )
+        .expect("a 10⁵ g load breaks the craft");
+        for (i, (lattice, body)) in frags.iter().enumerate() {
+            same(
+                fragment_contact(lattice, body),
+                body_contact(body.mass, lattice, SUBSTEP_DT),
+                &format!("fragment {i}"),
             );
         }
     }
@@ -511,8 +517,59 @@ mod rocket_test {
         );
     }
 
-    /// Sized so the stiffest mode, with one whole face touching, is `CRAFT_CONTACT_OMEGA`:
-    /// `n·k·(1/m + r²/I_min) = ω²`, with `n` the vertices on the most-populated extreme face.
+    /// The largest normal-mode `ω²` of a face with every one of `vertices` touching, on penalty springs of
+    /// stiffness `k` per point: the generalised eigenvalue of the face's stiffness over the body's mass in
+    /// its four coordinates (travel along `n`, rotation), by power iteration.
+    fn face_mode(
+        k: f64,
+        mass: f64,
+        inertia: DMat3,
+        com: DVec3,
+        n: DVec3,
+        vertices: &[DVec3],
+    ) -> f64 {
+        let rows: Vec<[f64; 4]> = vertices
+            .iter()
+            .map(|v| {
+                let a = (*v - com).cross(n);
+                [1.0, a.x, a.y, a.z]
+            })
+            .collect();
+        let stiffness = |x: [f64; 4]| {
+            let mut out = [0.0; 4];
+            for g in &rows {
+                let s: f64 = (0..4).map(|i| g[i] * x[i]).sum();
+                for i in 0..4 {
+                    out[i] += k * s * g[i];
+                }
+            }
+            out
+        };
+        let inv = inertia.inverse();
+        let solve = |f: [f64; 4]| {
+            let r = inv * DVec3::new(f[1], f[2], f[3]);
+            [f[0] / mass, r.x, r.y, r.z]
+        };
+        let dot = |a: [f64; 4], b: [f64; 4]| (0..4).map(|i| a[i] * b[i]).sum::<f64>();
+        let mass_dot = |x: [f64; 4]| {
+            let r = inertia * DVec3::new(x[1], x[2], x[3]);
+            mass * x[0] * x[0] + x[1] * r.x + x[2] * r.y + x[3] * r.z
+        };
+        let mut x = [1.0, 0.3, 0.5, 0.7];
+        let mut lambda = 0.0;
+        for _ in 0..500 {
+            let y = solve(stiffness(x));
+            let norm = mass_dot(y).sqrt();
+            x = y.map(|c| c / norm);
+            lambda = dot(x, stiffness(x)) / mass_dot(x);
+        }
+        lambda
+    }
+
+    /// The contact puts each face's stiffest mode at or below `ω_c`, critically damped: `k·Λ_n = ω_c²` and
+    /// `c·Λ_n = 2ω_c` on the dry craft, and each extreme face's largest mode, computed from the shape
+    /// without Λ, is at most `ω_c²` and, on the face that sets Λ_n, at least `ω_c²/3` (the face's coupling
+    /// has rank at most three, so its trace is at most three times its largest eigenvalue).
     #[test]
     fn the_contact_bounds_the_stiffest_mode() {
         let mut column = VoxelCraft::new(0.1);
@@ -522,38 +579,86 @@ mod rocket_test {
                 material: FRAME,
             });
         }
-        for (voxels, mass, points) in [
-            (default_lattice(), 22.4, 16),
-            (lattice_at(1.0), 22_400.0, 16),
-            (column.clone(), column.mass_properties().unwrap().mass, 24),
+        let omega = sounding_sim::contact::CONTACT_OMEGA;
+        for (voxels, label) in [
+            (default_lattice(), "0.1 m default"),
+            (lattice_at(1.0), "1 m"),
+            (column, "column"),
         ] {
-            let (params, n) = size_contact(mass, &voxels).expect("sizable");
-            assert_eq!(n, points);
-            let mp = voxels.mass_properties().unwrap();
-            let i_min = mp.principal_moments.min_element();
-            let s = voxels.cell_size;
-            let reach = voxels
-                .voxels
-                .iter()
-                .flat_map(|v| {
-                    let lo = v.cell.as_dvec3() * s;
-                    [0.0, s].into_iter().flat_map(move |x| {
-                        [0.0, s]
-                            .into_iter()
-                            .flat_map(move |y| [0.0, s].map(move |z| lo + DVec3::new(x, y, z)))
-                    })
-                })
-                .map(|c| (c - mp.center_of_mass).length())
-                .fold(0.0_f64, f64::max);
-            let mode =
-                points as f64 * params.normal_stiffness * (1.0 / mass + reach * reach / i_min);
-            let want = CRAFT_CONTACT_OMEGA * CRAFT_CONTACT_OMEGA;
+            let world = WorkshopWorld::from_lattice(&voxels);
+            assert_eq!(
+                world.craft.voxels.voxels, voxels.voxels,
+                "{label} assembles"
+            );
+            let mass = world.craft.dry_mass;
+            let contact = world.params.ground.expect("the Test has a ground").contact;
+            let inverse = face_inverse_mass(mass, &voxels).expect("sizable");
+            let mode = contact.normal_stiffness * inverse.normal;
             assert!(
-                (mode - want).abs() <= 1e-9 * want,
-                "stiffest mode² {mode} against ω² {want} ({points} points)"
+                (mode - omega * omega).abs() <= 1e-12 * omega * omega,
+                "{label}: k·Λ_n {mode}, not ω_c² {}",
+                omega * omega
+            );
+            let damping = contact.normal_damping * inverse.normal;
+            assert!(
+                (damping - 2.0 * omega).abs() <= 1e-12 * omega,
+                "{label}: c·Λ_n {damping}, not 2ω_c"
+            );
+            let mp = voxels.mass_properties().unwrap();
+            let vertices = shape_vertices(&craft_collision_shape(&voxels));
+            let tol = 1e-6 * voxels.cell_size;
+            let mut faces = Vec::new();
+            for axis in 0..3 {
+                let n = DVec3::AXES[axis];
+                let lo = vertices
+                    .iter()
+                    .map(|v| v[axis])
+                    .fold(f64::INFINITY, f64::min);
+                let hi = vertices
+                    .iter()
+                    .map(|v| v[axis])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                for extreme in [lo, hi] {
+                    let on: Vec<DVec3> = vertices
+                        .iter()
+                        .copied()
+                        .filter(|v| (v[axis] - extreme).abs() <= tol)
+                        .collect();
+                    let trace: f64 = on
+                        .iter()
+                        .map(|v| {
+                            let a = (*v - mp.center_of_mass).cross(n);
+                            1.0 / mass + a.dot(mp.inertia.inverse() * a)
+                        })
+                        .sum();
+                    let largest = face_mode(
+                        contact.normal_stiffness,
+                        mass,
+                        mp.inertia,
+                        mp.center_of_mass,
+                        n,
+                        &on,
+                    );
+                    faces.push((trace, largest));
+                }
+            }
+            for (i, (_, largest)) in faces.iter().enumerate() {
+                assert!(
+                    *largest <= omega * omega * (1.0 + 1e-9),
+                    "{label}: face {i}'s stiffest mode ω² {largest} past ω_c² {}",
+                    omega * omega
+                );
+            }
+            let (_, setting) = faces
+                .iter()
+                .copied()
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("six faces");
+            assert!(
+                setting >= omega * omega / 3.0,
+                "{label}: the sizing face's stiffest mode ω² {setting} under ω_c²/3"
             );
         }
-        const { assert!(CRAFT_CONTACT_OMEGA * SUBSTEP_DT < 1.0) };
     }
 
     /// A drop at 10 m/s, which the 1 m design survives, leaves the 0.1 m craft intact: the fracture
@@ -610,8 +715,8 @@ mod rocket_test {
         }
     }
 
-    /// A one-cell fragment resting on a 16×16×16 one settles: their contact takes the lighter body's
-    /// sizing. The heavier one's is about 16 times stiffer, past the pebble's stable step.
+    /// A one-cell fragment resting on a 16×16×16 one settles: their contact is the series value of the
+    /// two fragments' sizings. The heavier one's alone is far stiffer, past the pebble's stable step.
     #[test]
     fn a_small_fragment_on_a_large_one_settles() {
         let s = 0.1;
@@ -1207,23 +1312,27 @@ mod coupling_audit {
     }
 
     /// The rocket's ground contact (its fracture check reads the same) for the default lattice scaled
-    /// with its devices.
+    /// with its devices, full and with its tanks empty.
     #[test]
     fn the_rockets_ground_contact_passes() {
         let mut audit = Audit::default();
         for kg in SWEEP_KG {
             let v = scaled(&lattice_at, 0.1, kg);
             let world = WorkshopWorld::from_lattice(&v);
-            let m = world.body.mass;
-            let inverse = face_inverse_mass(m, &v).expect("sizable");
             let contact = world.params.ground.expect("a ground plane").contact;
-            audit.check(
-                "rocket on the pad",
-                m,
-                body_coupling(&contact, &inverse, m, gravity(), SUBSTEP_DT),
-            );
+            for (m, label) in [
+                (world.body.mass, "full rocket on the pad"),
+                (world.craft.dry_mass, "empty rocket on the pad"),
+            ] {
+                let inverse = face_inverse_mass(m, &v).expect("sizable");
+                audit.check(
+                    label,
+                    m,
+                    body_coupling(&contact, &inverse, m, gravity(), SUBSTEP_DT),
+                );
+            }
         }
-        audit.finish(SWEEP_KG.len());
+        audit.finish(2 * SWEEP_KG.len());
     }
 
     /// Two equal one-cell fragments of the rocket's debris, as `step_fragments` pairs them.
@@ -1232,9 +1341,13 @@ mod coupling_audit {
         let mut audit = Audit::default();
         for kg in SWEEP_KG {
             let v = scaled(&cell_at, 0.1, kg);
-            let m = v.mass_properties().expect("mass").mass;
+            let mp = v.mass_properties().expect("mass");
+            let m = mp.mass;
             let inverse = face_inverse_mass(m, &v).expect("sizable");
-            let own = body_contact(m, &v);
+            let own = fragment_contact(
+                &v,
+                &ActiveBody::new(DVec3::ZERO, DVec3::ZERO, m, mp.inertia),
+            );
             audit.check(
                 "fragment pair",
                 m,

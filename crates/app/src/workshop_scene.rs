@@ -52,7 +52,7 @@ use sounding_sim::collision::{
 use sounding_sim::collision_detect::contacts;
 use sounding_sim::command::{Command, SasMode};
 use sounding_sim::contact::{
-    body_contact_wrench, contact_size, ground_contact_wrench, pair_contact, shape_vertices,
+    body_contact, body_contact_wrench, ground_contact_wrench, pair_contact, shape_vertices,
     sized_contact, vertices_inverse_mass, ContactParams,
 };
 use sounding_sim::contact_surface::{ContactSurface, SurfacePatch};
@@ -113,9 +113,6 @@ const ENGINE_FLOW_PER_M3: f64 = 90.0;
 const MANUAL_ANGULAR_ACCEL: f64 = 0.4;
 /// Reaction-wheel torque limit as an angular acceleration, rad/s², times the mean principal moment.
 const WHEEL_ANGULAR_ACCEL: f64 = 0.64;
-/// The stiffest ground-contact mode of a Test body, rad/s: `ω·SUBSTEP_DT` = 0.56 and the critical
-/// damping term `2ω·SUBSTEP_DT` = 1.12, both inside the explicit step's stability limit of 2.
-const CRAFT_CONTACT_OMEGA: f64 = 140.0;
 /// A lightweight test frame: flies and lands fine, but a hard crash overruns its bonds.
 const FRAME: Material = Material {
     density: 1_600.0,
@@ -750,25 +747,6 @@ fn assemble_from_lattice(voxels: &VoxelCraft) -> Option<(FlightCraft, ActiveBody
     Some((craft, body, pad))
 }
 
-/// Sizes a body's penalty contact so that its stiffest mode, with every point of one face touching,
-/// is [`CRAFT_CONTACT_OMEGA`]: per point `k = ω²·m_eff / n` and critical damping `c = 2ω·m_eff / n`,
-/// where `m_eff = 1 / (1/m + r²/I_min)` is the mass a point at the shape's farthest vertex sees and `n`
-/// the most shape vertices on any one extreme face. A point at lever `r` adds at most `k / m_eff` to
-/// the stiffest mode, so `n` points give at most `ω²`; fewer touching points are softer. The same
-/// `c` caps friction's slope, so a resting body's slip stays inside the damping's bound. Returns
-/// the parameters and `n`; `None` for a body without mass, inertia or shape.
-fn size_contact(mass: f64, voxels: &VoxelCraft) -> Option<(ContactParams, usize)> {
-    let (effective_mass, points) = contact_size(mass, voxels)?;
-    let n = points as f64;
-    let params = ContactParams {
-        normal_stiffness: CRAFT_CONTACT_OMEGA * CRAFT_CONTACT_OMEGA * effective_mass / n,
-        normal_damping: 2.0 * CRAFT_CONTACT_OMEGA * effective_mass / n,
-        friction: ContactParams::default().friction,
-        slip_damping: 2.0 * CRAFT_CONTACT_OMEGA * effective_mass / n,
-    };
-    Some((params, points))
-}
-
 /// A rover's collision shape (WI 631c): the chassis boxes and convexes with each live wheel's proxy box.
 fn rover_collision_shape(
     chassis_boxes: &[BoxShape],
@@ -819,17 +797,22 @@ fn rover_obstacle_contact(lattice: &VoxelCraft, rover: &Rover, com: DVec3) -> Co
     .unwrap_or_default()
 }
 
-/// [`size_contact`]'s parameters, or the shared default for a degenerate body.
-fn body_contact(mass: f64, voxels: &VoxelCraft) -> ContactParams {
-    size_contact(mass, voxels)
-        .map(|(params, _)| params)
-        .unwrap_or_default()
+/// The Test craft's ground contact, sized on its dry mass: the contact is fixed at assembly and the
+/// propellant burns, and a lighter body is stiffer on the same contact, so the empty craft is the
+/// case the bound must hold for.
+fn craft_contact(craft: &FlightCraft) -> ContactParams {
+    body_contact(craft.dry_mass, &craft.voxels, SUBSTEP_DT)
+}
+
+/// A debris fragment's contact, sized to the fragment.
+fn fragment_contact(voxels: &VoxelCraft, body: &ActiveBody) -> ContactParams {
+    body_contact(body.mass, voxels, SUBSTEP_DT)
 }
 
 impl WorkshopWorld {
     /// Wrap an assembled craft + body + pad into a fresh Test world (on the pad, intact).
     fn wrap(craft: FlightCraft, body: ActiveBody, pad: LaunchPad) -> Self {
-        let contact = body_contact(body.mass, &craft.voxels);
+        let contact = craft_contact(&craft);
         Self {
             params: FlightParams {
                 mu: BODY.mu,
@@ -1071,7 +1054,7 @@ impl WorkshopWorld {
         let params: Vec<ContactParams> = self
             .fragments
             .iter()
-            .map(|(v, b)| body_contact(b.mass, v))
+            .map(|(v, b)| fragment_contact(v, b))
             .collect();
         let shapes: Vec<CollisionShape> = self
             .fragments
