@@ -3017,3 +3017,128 @@ fn per_step_surface_queries_are_bounded_independent_of_craters() {
         );
     assert!(queries > 0, "expected some surface queries");
 }
+
+/// A patch at rest at the origin, rolling along +Z with +X to its side, under a load whose law slope
+/// far exceeds the stick's damper (WI 3178).
+fn patch_at_rest() -> Patch {
+    Patch {
+        point: DVec3::ZERO,
+        forward: DVec3::Z,
+        lateral: DVec3::X,
+        v_lat: 0.0,
+        law_slope: 1.0e6,
+        law_fy: 0.0,
+        grip_left: 300.0,
+    }
+}
+
+const GRIP_K: f64 = 1.0e6;
+const GRIP_C: f64 = 1.0e4;
+
+#[test]
+fn a_patch_holds_a_sideways_slip_inside_its_grip() {
+    let anchor = DVec3::new(-0.0001, 0.0, 0.0);
+    let (fy, out) = patch_grip(&patch_at_rest(), Some(anchor), GRIP_K, GRIP_C);
+    assert!(
+        (fy - (-GRIP_K * 0.0001)).abs() < 1e-9,
+        "the stick pulls back: fy {fy}"
+    );
+    assert_eq!(out, Some(anchor), "the anchor holds");
+}
+
+#[test]
+fn a_patch_slips_sideways_past_its_grip() {
+    let patch = Patch {
+        law_fy: -280.0,
+        ..patch_at_rest()
+    };
+    let (fy, out) = patch_grip(&patch, Some(DVec3::new(-0.001, 0.0, 0.0)), GRIP_K, GRIP_C);
+    assert_eq!(fy, -280.0, "1,000 N past 300 N of grip: the law's force");
+    assert_eq!(out, Some(DVec3::ZERO), "the anchor moves to the patch");
+}
+
+#[test]
+fn a_held_anchor_follows_the_wheel_along_its_roll() {
+    let anchor = DVec3::new(-0.0001, 0.0, -0.002);
+    let (_, out) = patch_grip(&patch_at_rest(), Some(anchor), GRIP_K, GRIP_C);
+    assert_eq!(out, Some(DVec3::new(-0.0001, 0.0, 0.0)));
+}
+
+#[test]
+fn a_rolling_patch_keeps_the_slip_angle_law() {
+    let patch = Patch {
+        law_slope: 0.5 * GRIP_C,
+        law_fy: 123.0,
+        v_lat: -0.01,
+        ..patch_at_rest()
+    };
+    let (fy, out) = patch_grip(&patch, Some(DVec3::new(-0.0001, 0.0, 0.0)), GRIP_K, GRIP_C);
+    assert_eq!(fy, 123.0, "the law, bit for bit");
+    assert_eq!(out, Some(DVec3::ZERO));
+}
+
+#[test]
+fn a_patch_without_load_drops_its_anchor() {
+    let patch = Patch {
+        grip_left: 0.0,
+        law_fy: 7.0,
+        ..patch_at_rest()
+    };
+    assert_eq!(
+        patch_grip(&patch, Some(DVec3::X), GRIP_K, GRIP_C),
+        (7.0, None)
+    );
+}
+
+#[test]
+fn rolling_resistance_fades_in_from_rest() {
+    assert_eq!(rolling_force(100.0, 0.0), 0.0, "none at rest");
+    assert!((rolling_force(100.0, 0.001) - (-100.0 * 0.1_f64.tanh())).abs() < 1e-12);
+    for v in [0.2, 1.0, 30.0] {
+        assert_eq!(rolling_force(100.0, v), -100.0, "the full drag at {v} m/s");
+        assert_eq!(rolling_force(100.0, -v), 100.0, "the full drag at −{v} m/s");
+    }
+}
+
+#[test]
+fn the_grip_sits_at_the_contact_frequency() {
+    let asm = assemble_rover(&chassis_with_stations(), DVec3::ZERO, 1.62).expect("a rover");
+    let rover = &asm.rover;
+    let dt = SUBSTEP_DT;
+    let (k, c) = rover.grip_rates(dt);
+    let lateral = rover.patch_inverse_mass(DVec3::X);
+    assert!(
+        lateral > 4.0 / rover.body.mass,
+        "the patches' turning adds to their inverse mass"
+    );
+    let omega = contact_omega(dt);
+    assert!((k * lateral - omega * omega).abs() < 1e-9 * omega * omega);
+    assert!((c * lateral - 2.0 * CONTACT_DAMPING_RATIO * omega).abs() < 1e-9 * omega);
+    let grip = rover.couplings(dt).grip;
+    assert!((grip.stick - dt * omega).abs() < 1e-12, "{grip}");
+    let rolling = AUDIT_ROLLING_RESISTANCE * (rover.body.mass / 4.0) * 1.62 / ROLLING_FADE_SPEED;
+    let slip = rolling * rover.patch_inverse_mass(DVec3::Z) * dt;
+    assert!(
+        slip > 0.0 && (grip.slip - slip).abs() < 1e-12 * slip,
+        "{grip}"
+    );
+    assert!(grip.passes(), "{grip}");
+}
+
+#[test]
+fn an_airborne_or_inert_wheel_drops_its_anchor() {
+    let mut r = collider_rover();
+    r.body.position.y = 10.0;
+    r.wheels[0].inert = true;
+    for w in &mut r.wheels {
+        w.grip_anchor = Some(DVec3::new(0.0, 0.0, 0.0));
+    }
+    let flat = Terrain {
+        amplitude: 0.0,
+        ..Default::default()
+    };
+    r.step(&flat, SUBSTEP_DT);
+    for (i, w) in r.wheels.iter().enumerate() {
+        assert_eq!(w.grip_anchor, None, "wheel {i}");
+    }
+}

@@ -182,6 +182,158 @@ fn a_fractured_rovers_debris_keeps_still_on_the_pad() {
     }
 }
 
+/// The workshop's default wheeled lattice on the flat pad (WI 3178).
+fn pad_rover() -> RoverState {
+    let v = wheeled_lattice();
+    let asm = assemble_rover(&v, DVec3::ZERO, ROVER_GRAVITY).expect("wheels ⇒ rover");
+    WorkshopWorld::rover(
+        asm,
+        v,
+        TestGround::Flat(Terrain {
+            amplitude: 0.0,
+            ..Default::default()
+        }),
+    )
+    .rover
+    .expect("rover world")
+}
+
+/// A rover driven into the pad wall keeps still once it is there (WI 3178): the default wheeled lattice at
+/// 40 N·m on every wheel, stepped as `step_workshop` steps it (each obstacle's push, then the rover), moves
+/// at most 1 mm/s along, across and into the wall, drifts at most 1 mm, and turns at most 0.005 rad/s on
+/// each axis, from 4 s to 12 s after it first touches.
+#[test]
+fn a_rover_pressed_against_the_wall_keeps_still() {
+    use crate::rest_probe::RestProbe;
+    let mut rs = pad_rover();
+    let terrain = rs.ground;
+    let (boxes, convexes) = chassis_parts(&rs.lattice);
+    let com = rs.com;
+    let contact = rs.obstacle_contact();
+    for w in rs.rover.wheels.iter_mut() {
+        w.drive_torque = 40.0;
+    }
+    let mut touch: Option<f64> = None;
+    let mut probe: Option<RestProbe> = None;
+    let mut vertical = 0.0_f64;
+    let mut k = 0;
+    loop {
+        let shape = rover_collision_shape(&boxes, &convexes, &rs.rover, com);
+        for obs in &rs.obstacles {
+            let ((force, torque), raw) = obstacle_push(&rs.rover.body, &shape, com, obs, &contact);
+            if raw.length_squared() > 1e-9 {
+                touch.get_or_insert(k as f64 * ROVER_SUBSTEP_DT);
+            }
+            rs.rover.apply_external(force, torque);
+        }
+        rs.rover.step(&terrain, ROVER_SUBSTEP_DT);
+        k += 1;
+        let t = k as f64 * ROVER_SUBSTEP_DT;
+        let Some(t0) = touch else {
+            assert!(t < 10.0, "the rover reaches the wall");
+            continue;
+        };
+        let p = probe.get_or_insert_with(|| RestProbe::from(t0 + 4.0));
+        p.sample(t, &rs.rover.body);
+        if t >= t0 + 4.0 {
+            vertical = vertical.max(rs.rover.body.velocity.y.abs());
+        }
+        if t >= t0 + 12.0 {
+            break;
+        }
+    }
+    probe
+        .expect("touched")
+        .assert_still("the rover at the wall");
+    assert!(
+        vertical <= 1e-3,
+        "the rover at the wall: vertical speed {vertical} m/s"
+    );
+}
+
+/// The obstacle push damps the rover only while it moves into the obstacle (WIs 672, 3178): at the first
+/// touch of a rover driven into the pad wall, the push is the contact force plus `OBSTACLE_CONTACT_DAMP·m`
+/// times the closing speed along the contact normal; with the rover stopped, it is the contact force alone.
+#[test]
+fn the_obstacle_push_damps_only_motion_into_the_obstacle() {
+    let mut rs = pad_rover();
+    let terrain = rs.ground;
+    let (boxes, convexes) = chassis_parts(&rs.lattice);
+    let com = rs.com;
+    let contact = rs.obstacle_contact();
+    for w in rs.rover.wheels.iter_mut() {
+        w.drive_torque = 40.0;
+    }
+    for _ in 0..(10.0 / ROVER_SUBSTEP_DT).round() as usize {
+        let shape = rover_collision_shape(&boxes, &convexes, &rs.rover, com);
+        for obs in &rs.obstacles {
+            let ((force, _), raw) = obstacle_push(&rs.rover.body, &shape, com, obs, &contact);
+            if raw.length_squared() > 1e-9 {
+                let n = raw.normalize();
+                let vn = rs.rover.body.velocity.dot(n);
+                assert!(vn < 0.0, "the first touch closes");
+                let damp = OBSTACLE_CONTACT_DAMP * rs.rover.body.mass * -vn;
+                assert!(
+                    (force - raw - n * damp).length() <= 1e-9 * damp,
+                    "moving in: {force} against {raw} + {damp} N"
+                );
+                let mut still = rs.rover.body;
+                still.velocity = DVec3::ZERO;
+                let ((out, _), raw_still) = obstacle_push(&still, &shape, com, obs, &contact);
+                assert_eq!(out, raw_still, "not moving in: the contact force alone");
+                return;
+            }
+        }
+        rs.rover.step(&terrain, ROVER_SUBSTEP_DT);
+    }
+    panic!("the rover reaches the wall");
+}
+
+/// A rover holds a steady sideways push inside its grip (WI 3178): the default wheeled lattice, pushed
+/// sideways at its CoM by a fifth of its weight, keeps still from 2 s to 8 s. A damper alone would let it
+/// creep at the push over the patches' damping.
+#[test]
+fn a_rover_holds_a_sideways_push_inside_its_grip() {
+    use crate::rest_probe::RestProbe;
+    let mut rs = pad_rover();
+    let terrain = rs.ground;
+    let push = DVec3::X * 0.2 * rs.rover.body.mass * ROVER_GRAVITY;
+    let mut probe = RestProbe::from(2.0);
+    for k in 0..(8.0 / ROVER_SUBSTEP_DT).round() as usize {
+        rs.rover.apply_external(push, DVec3::ZERO);
+        rs.rover.step(&terrain, ROVER_SUBSTEP_DT);
+        probe.sample((k + 1) as f64 * ROVER_SUBSTEP_DT, &rs.rover.body);
+    }
+    probe.assert_still("the rover pushed sideways");
+}
+
+/// A rover standing alone on the pad keeps still, free and braked (WI 3178): from 2 s to 10 s it moves at
+/// most 1 mm/s, drifts at most 1 mm, and turns at most 0.005 rad/s on each axis.
+#[test]
+fn a_rover_alone_keeps_still_on_the_pad() {
+    use crate::rest_probe::RestProbe;
+    for brake in [0.0, 1.0e4] {
+        let mut rs = pad_rover();
+        let terrain = rs.ground;
+        for w in rs.rover.wheels.iter_mut() {
+            w.brake = brake;
+        }
+        let mut probe = RestProbe::from(2.0);
+        let mut vertical = 0.0_f64;
+        for k in 0..(10.0 / ROVER_SUBSTEP_DT).round() as usize {
+            rs.rover.step(&terrain, ROVER_SUBSTEP_DT);
+            let t = (k + 1) as f64 * ROVER_SUBSTEP_DT;
+            probe.sample(t, &rs.rover.body);
+            if t >= 2.0 {
+                vertical = vertical.max(rs.rover.body.velocity.y.abs());
+            }
+        }
+        let label = format!("the rover alone, brake {brake} N·m");
+        probe.assert_still(&label);
+        assert!(vertical <= 1e-3, "{label}: vertical speed {vertical} m/s");
+    }
+}
+
 /// The default (wheel-less) lattice is a rocket: `assemble_rover` is None, so the Test path
 /// flies it (the discriminator).
 #[test]
@@ -1430,12 +1582,13 @@ mod coupling_audit {
                     m,
                     couplings.hull.expect("hull points"),
                 );
+                audit.check(&format!("{label} tire grip"), m, couplings.grip);
             }
         }
         assert!(
             lightest < 5.0 && heaviest > 9.0e3,
             "swept {lightest:.2} to {heaviest:.0} kg"
         );
-        audit.finish(2 * SWEEP_KG.len() * 10);
+        audit.finish(2 * SWEEP_KG.len() * 11);
     }
 }

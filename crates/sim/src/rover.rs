@@ -15,7 +15,7 @@
 
 use crate::active::ActiveBody;
 use crate::collision::BoxShape;
-use crate::contact::vertices_inverse_mass;
+use crate::contact::{contact_omega, vertices_inverse_mass, CONTACT_DAMPING_RATIO};
 use crate::contact_surface::ContactSurface;
 use crate::coupling::{coupling, quarter_car, Coupling, QuarterCar};
 use crate::powertrain::{build_powertrain, RoverPowertrain};
@@ -27,6 +27,13 @@ const C_LONG: f64 = 5.0;
 /// Lateral slip stiffness (shape of the slip-angle → force curve).
 const C_LAT: f64 = 4.0;
 const EPS: f64 = 1e-3;
+/// Speed (m/s) over which rolling resistance fades in from zero at rest (WI 3178): the term is
+/// `rr·N·tanh(v_long/ROLLING_FADE_SPEED)`. A sign that flipped with a sub-mm/s creep stepped the load
+/// on whatever held the rover. Above 0.2 m/s the tanh is 1 in f64, the shipped `rr·N·sign(v_long)`.
+const ROLLING_FADE_SPEED: f64 = 0.01;
+/// The largest rolling resistance a surface material in content carries (mud, `biome.rs`): the
+/// rover audit sizes the rolling fade's slope at it.
+const AUDIT_ROLLING_RESISTANCE: f64 = 0.25;
 /// Aerodynamic drag coefficient (N·s²/m²): gives the rover a finite (but high)
 /// top speed of roughly 100 m/s.
 const DRAG: f64 = 0.55;
@@ -272,6 +279,9 @@ pub struct Wheel {
     /// [`motor_torque`]. Set from the selected motor at [`assemble_rover`]; defaults to the legacy
     /// [`MAX_WHEEL_SPIN`] so hand-built fixtures are unchanged.
     pub max_spin: f64,
+    /// The world point the tire patch holds to sideways (WI 3178), for [`patch_grip`]. `None` while the
+    /// wheel is off the ground.
+    pub grip_anchor: Option<DVec3>,
 }
 
 impl Wheel {
@@ -320,6 +330,7 @@ impl Wheel {
             tire_contact: false,
             slip_ratio: 0.0,
             max_spin: MAX_WHEEL_SPIN,
+            grip_anchor: None,
         }
     }
 
@@ -458,6 +469,7 @@ impl Rover {
         let mut net_force = DVec3::new(0.0, -self.gravity * self.body.mass, 0.0);
         let mut net_torque = DVec3::ZERO;
         let mut total_normal = 0.0;
+        let (grip_k, grip_c) = self.grip_rates(dt);
 
         for w in &mut self.wheels {
             // Contact observability (WI 642): reset each step; set true below once the wheel is found to
@@ -467,6 +479,7 @@ impl Rover {
             w.slip_ratio = 0.0;
             // A sheared-off wheel (WI 618) exerts nothing and does not spin.
             if w.inert {
+                w.grip_anchor = None;
                 continue;
             }
             let hub = self.body.position + r * w.mount;
@@ -486,6 +499,7 @@ impl Rover {
                 let compression = (target - clearance).clamp(0.0, target);
                 if compression <= 0.0 {
                     // Airborne: the wheel spins freely under drive/brake, no contact force.
+                    w.grip_anchor = None;
                     w.spin += motor_torque(w) / w.wheel_inertia * dt;
                     w.spin = apply_brake(w.spin, w.brake, w.wheel_inertia, dt);
                     continue;
@@ -603,10 +617,31 @@ impl Rover {
             let slip_ratio = (wheel_speed - v_long) / (v_long.abs() + 1.0);
             w.slip_ratio = slip_ratio; // observability (WI 650)
             let slip_angle = (-v_lat).atan2(v_long.abs() + EPS);
-            let (fx, fy) = tire_forces(slip_ratio, slip_angle, fmax, w.slip_long, w.slip_lat);
+            let (fx, fy_law) = tire_forces(slip_ratio, slip_angle, fmax, w.slip_long, w.slip_lat);
+            let (fy, anchor) = patch_grip(
+                &Patch {
+                    point: DVec3::new(hub.x, ground, hub.z),
+                    forward,
+                    lateral,
+                    v_lat,
+                    law_slope: fmax * w.slip_lat / (v_long.abs() + EPS),
+                    law_fy: fy_law,
+                    grip_left: if n_ground > 0.0 {
+                        (fmax * fmax - fx * fx).max(0.0).sqrt()
+                    } else {
+                        0.0
+                    },
+                },
+                w.grip_anchor,
+                grip_k,
+                grip_c,
+            );
+            w.grip_anchor = anchor;
             // Rolling resistance, scaled up for a damaged corner (blown tire / bent rim, WI 631b).
-            let rolling =
-                -material.rolling_resistance * w.rolling_scale * n_ground * v_long.signum();
+            let rolling = rolling_force(
+                material.rolling_resistance * w.rolling_scale * n_ground,
+                v_long,
+            );
 
             // Wheel forces are **purely geometric** (WI 634): a wheel pushes and grips only when it is
             // actually touching the ground (the quarter-car / series spring already produces zero force
@@ -744,6 +779,32 @@ impl Rover {
         self.external_torque += torque;
     }
 
+    /// Each tire patch's sideways stick stiffness and damper at substep `dt` (WI 3178): the contact
+    /// frequency `ω_c` at damping ratio `ζ` on the live patches' summed sideways inverse mass, so the
+    /// stick is a rate on the body at every build size.
+    pub fn grip_rates(&self, dt: f64) -> (f64, f64) {
+        let lateral = self.patch_inverse_mass(DVec3::X);
+        let omega = contact_omega(dt);
+        (
+            omega * omega / lateral,
+            2.0 * CONTACT_DAMPING_RATIO * omega / lateral,
+        )
+    }
+
+    /// The live tire patches' inverse mass along `axis` in the body frame (WI 3178), summed as
+    /// [`Rover::couplings`] sums the strut mounts. Each patch is at its nominal place below its mount.
+    pub fn patch_inverse_mass(&self, axis: DVec3) -> f64 {
+        let inv = self.body.inertia.inverse();
+        self.wheels
+            .iter()
+            .filter(|w| !w.inert)
+            .map(|w| {
+                let a = (w.mount - DVec3::Y * (w.rest_length + w.radius)).cross(axis);
+                1.0 / self.body.mass + a.dot(inv * a)
+            })
+            .sum()
+    }
+
     /// The rover's couplings at substep `dt` for the assembly-time audit (WI 3121): each live wheel's
     /// coupling to the chassis and its quarter-car, and the hull contact's coupling (`None` without hull
     /// points). Reads the rover's sizing; changes nothing.
@@ -806,7 +867,17 @@ impl Rover {
             let slope = body.mass / (dt * n_hull);
             coupling(k, c, slope, face.normal, face.tangential, dt)
         });
-        RoverCouplings { wheels, hull }
+        let (k, c) = self.grip_rates(dt);
+        let lateral = self.patch_inverse_mass(DVec3::X);
+        // The rolling fade's slope at rest, `rr·N/ROLLING_FADE_SPEED`, at a corner's static load.
+        let rolling = AUDIT_ROLLING_RESISTANCE * corner * self.gravity / ROLLING_FADE_SPEED;
+        let grip = Coupling {
+            h_omega: 0.0,
+            damping: c * lateral * dt,
+            slip: rolling * self.patch_inverse_mass(DVec3::Z) * dt,
+            stick: dt * (k * lateral).sqrt(),
+        };
+        RoverCouplings { wheels, hull, grip }
     }
 
     /// Swept obstacle-collision proxies for the **live** wheels (WI 631c): one body-frame axis-aligned
@@ -1030,6 +1101,9 @@ pub struct WheelCoupling {
 pub struct RoverCouplings {
     pub wheels: Vec<WheelCoupling>,
     pub hull: Option<Coupling>,
+    /// The tire patches (WI 3178): the sideways stick and its damper on the patches' lateral inverse
+    /// mass, and the rolling fade's slope on their longitudinal inverse mass as `slip`.
+    pub grip: Coupling,
 }
 
 /// What an obstacle impact did to the wheels (WI 618): which wheels sheared, plus the most-stressed
@@ -1426,6 +1500,50 @@ fn apply_brake(spin: f64, brake: f64, inertia: f64, dt: f64) -> f64 {
         0.0
     } else {
         spin - spin.signum() * delta
+    }
+}
+
+/// Rolling resistance of magnitude `drag` (`rr·N`) on a hub rolling at `v_long` (WI 3178): it fades
+/// in over [`ROLLING_FADE_SPEED`], so it is 0 at rest and the full `drag` against the roll above 0.2 m/s.
+fn rolling_force(drag: f64, v_long: f64) -> f64 {
+    -drag * (v_long / ROLLING_FADE_SPEED).tanh()
+}
+
+/// A tire patch's state for [`patch_grip`] (WI 3178).
+#[derive(Clone, Copy, Debug)]
+pub struct Patch {
+    /// The patch's world point: the hub over the ground.
+    pub point: DVec3,
+    /// The ground-tangent rolling and sideways directions.
+    pub forward: DVec3,
+    pub lateral: DVec3,
+    /// The hub's sideways speed.
+    pub v_lat: f64,
+    /// The slip-angle law's slope at zero slip, `fmax·C_lat/(|v_long| + EPS)`.
+    pub law_slope: f64,
+    /// The slip-angle law's sideways force.
+    pub law_fy: f64,
+    /// The grip the longitudinal force leaves, `√(fmax² − fx²)`; 0 off the ground.
+    pub grip_left: f64,
+}
+
+/// The tire's sideways force and its anchor out (WI 3178). At crawling speed the slip-angle law is
+/// far stiffer than one substep can carry, so at rest it flips at the friction limit every substep.
+/// There the patch holds on a stick to its anchor instead, `−k·s − c·v_lat` with `s` the patch's
+/// sideways offset from it, while that force is inside the grip left. The stick engages only where the
+/// law's slope exceeds `c`; elsewhere, or past the grip, the law's force applies and the anchor moves
+/// to the patch. A held anchor follows the wheel along its rolling direction. No grip drops it.
+pub fn patch_grip(patch: &Patch, anchor: Option<DVec3>, k: f64, c: f64) -> (f64, Option<DVec3>) {
+    if patch.grip_left <= 0.0 {
+        return (patch.law_fy, None);
+    }
+    let held = anchor.unwrap_or(patch.point);
+    let offset = patch.point - held;
+    let f = -k * offset.dot(patch.lateral) - c * patch.v_lat;
+    if patch.law_slope > c && f.abs() <= patch.grip_left {
+        (f, Some(held + patch.forward * offset.dot(patch.forward)))
+    } else {
+        (patch.law_fy, Some(patch.point))
     }
 }
 

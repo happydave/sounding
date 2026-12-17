@@ -747,6 +747,39 @@ fn assemble_from_lattice(voxels: &VoxelCraft) -> Option<(FlightCraft, ActiveBody
     Some((craft, body, pad))
 }
 
+/// One obstacle's push on the rover for a substep (WIs 610, 672): the contact wrench, with an unclamped
+/// damper along the contact normal while the rover still moves into the obstacle, so a hit thuds and
+/// stops rather than rebounding. Also returns the contact force before that damper, the structural load
+/// that fracture is judged on.
+fn obstacle_push(
+    body: &ActiveBody,
+    shape: &CollisionShape,
+    com: DVec3,
+    obs: &Obstacle,
+    contact: &ContactParams,
+) -> ((DVec3, DVec3), DVec3) {
+    let ((mut force, torque), _) = body_contact_wrench(
+        body,
+        shape,
+        None,
+        com,
+        &obs.body,
+        &obs.shape,
+        obs.bounds,
+        DVec3::ZERO,
+        contact,
+    );
+    let raw_force = force;
+    if force.length_squared() > 1e-9 {
+        let n = force.normalize();
+        let vn = body.velocity.dot(n);
+        if vn < 0.0 {
+            force -= n * (vn * OBSTACLE_CONTACT_DAMP * body.mass);
+        }
+    }
+    ((force, torque), raw_force)
+}
+
 /// A rover's collision shape (WI 631c): the chassis boxes and convexes with each live wheel's proxy box.
 fn rover_collision_shape(
     chassis_boxes: &[BoxShape],
@@ -2080,29 +2113,8 @@ fn step_workshop(
                 rs.rover.body.orientation,
             );
             for obs in &rs.obstacles {
-                let ((mut force, torque), _) = body_contact_wrench(
-                    &rs.rover.body,
-                    &rover_shape,
-                    None,
-                    com,
-                    &obs.body,
-                    &obs.shape,
-                    obs.bounds,
-                    DVec3::ZERO,
-                    &contact,
-                );
-                // The genuine structural contact load, before the rebound-kill damping is layered on
-                // for motion (WI 672): fracture is decided from this, not the ×40 damped force.
-                let raw_force = force;
-                // Kill the elastic rebound: when in contact and still moving *into* the obstacle,
-                // add unclamped damping along the contact normal so it thuds and stops.
-                if force.length_squared() > 1e-9 {
-                    let n = force.normalize();
-                    let vn = rs.rover.body.velocity.dot(n);
-                    if vn < 0.0 {
-                        force -= n * (vn * OBSTACLE_CONTACT_DAMP * rs.rover.body.mass);
-                    }
-                }
+                let ((force, torque), raw_force) =
+                    obstacle_push(&rs.rover.body, &rover_shape, com, obs, &contact);
                 // Impact damage (WI 618): keyed to the *closing speed* into the obstacle (not the
                 // sustained contact force, so leaning never shears). A hit shears the wheels facing it
                 // when their effective impact speed exceeds their material-rated speed; sheared wheels
