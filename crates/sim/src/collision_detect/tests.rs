@@ -200,3 +200,254 @@ fn two_overlapping_craft_report_contact() {
     assert!(!cs.is_empty(), "overlapping craft report a contact");
     assert!(cs[0].depth > 0.0);
 }
+
+fn manifold_points(dists: &[(bool, f64)]) -> Vec<TrackedContact<()>> {
+    dists
+        .iter()
+        .enumerate()
+        .map(|(i, &(witness, dist))| {
+            let id = if witness {
+                PackedFeatureId::UNKNOWN
+            } else {
+                PackedFeatureId::vertex(i as u32 + 1)
+            };
+            TrackedContact::new(Vector::ZERO, Vector::ZERO, id, id, dist)
+        })
+        .collect()
+}
+
+fn dists(points: &[TrackedContact<()>]) -> Vec<f64> {
+    points.iter().map(|p| p.dist).collect()
+}
+
+/// An exact touch's clipped points take the witness's depth (WI 3277): the
+/// `CB Wedge-o11-s1|cube0.1 edge` touch from WI 3167's battery.
+#[test]
+fn an_exact_touch_reports_its_clipped_points_at_the_witness_depth() {
+    let mut points = manifold_points(&[(true, -2.2e-16), (false, -1.071), (false, -1.141)]);
+    clamp_exact_touch(&mut points, 0.953);
+    assert_eq!(dists(&points), vec![-2.2e-16; 3]);
+}
+
+/// A witness separated by rounding lifts the clipped points above zero, so `pfm_pair` drops them
+/// (WI 3277): the cube and wedge touching edge-on, as parry 0.31.1 reports them.
+#[test]
+fn an_exact_touch_with_a_separated_witness_lifts_its_points_clear() {
+    let mut points = manifold_points(&[
+        (false, -0.596148654962378),
+        (false, -1.0176894114815154),
+        (true, 4.655814516159652e-17),
+    ]);
+    clamp_exact_touch(&mut points, 1.732);
+    assert_eq!(dists(&points), vec![4.655814516159652e-17; 3]);
+}
+
+/// A real penetration whose witness sits shallower than its clipped points keeps
+/// them (WI 3277).
+#[test]
+fn a_penetration_with_a_shallow_witness_keeps_its_depths() {
+    let mut points = manifold_points(&[(true, -0.03006), (false, -0.10183)]);
+    clamp_exact_touch(&mut points, 1.0);
+    assert_eq!(dists(&points), vec![-0.03006, -0.10183]);
+}
+
+/// A point within the tolerance of a touching witness is left as parry reports
+/// it (WI 3277).
+#[test]
+fn a_touch_with_no_point_past_the_tolerance_is_unchanged() {
+    let mut points = manifold_points(&[(true, -1e-16), (false, -1e-16), (false, -5e-10)]);
+    clamp_exact_touch(&mut points, 1.0);
+    assert_eq!(dists(&points), vec![-1e-16, -1e-16, -5e-10]);
+}
+
+/// A manifold without a GJK/EPA witness is left as it is (WI 3277).
+#[test]
+fn a_manifold_without_a_witness_is_unchanged() {
+    let mut points = manifold_points(&[(false, -1e-17), (false, -1.141)]);
+    clamp_exact_touch(&mut points, 0.953);
+    assert_eq!(dists(&points), vec![-1e-17, -1.141]);
+}
+
+fn part_vertices(shape: &CollisionShape) -> Vec<DVec3> {
+    let (boxes, convexes) = compound_parts(shape).expect("compound");
+    let mut verts: Vec<DVec3> = convexes.iter().flat_map(|c| c.points.clone()).collect();
+    for b in boxes {
+        for i in 0..8 {
+            let s = DVec3::new(
+                if i & 1 == 0 { -1.0 } else { 1.0 },
+                if i & 2 == 0 { -1.0 } else { 1.0 },
+                if i & 4 == 0 { -1.0 } else { 1.0 },
+            );
+            verts.push(b.center + b.half_extents * s);
+        }
+    }
+    verts
+}
+
+fn rotated_bounds(verts: &[DVec3], q: DQuat) -> (DVec3, DVec3) {
+    verts.iter().fold(
+        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+        |(lo, hi), &v| (lo.min(q * v), hi.max(q * v)),
+    )
+}
+
+fn box_compound(half_extents: DVec3) -> CollisionShape {
+    CollisionShape::CuboidCompound(vec![BoxShape {
+        center: DVec3::ZERO,
+        half_extents,
+    }])
+}
+
+fn convex_compound(points: Vec<DVec3>) -> CollisionShape {
+    CollisionShape::Compound {
+        boxes: vec![],
+        convexes: vec![ConvexShape { points }],
+    }
+}
+
+/// WI 3167's mixed compound: two unit boxes and a wedge on the first.
+fn mixed_compound() -> CollisionShape {
+    use crate::shape::{hull_vertices, Form};
+    CollisionShape::Compound {
+        boxes: vec![
+            BoxShape {
+                center: DVec3::splat(0.5),
+                half_extents: DVec3::splat(0.5),
+            },
+            BoxShape {
+                center: DVec3::new(1.5, 0.5, 0.5),
+                half_extents: DVec3::splat(0.5),
+            },
+        ],
+        convexes: vec![ConvexShape {
+            points: hull_vertices(Form::Wedge, 0)
+                .into_iter()
+                .map(|p| p + DVec3::Y)
+                .collect(),
+        }],
+    }
+}
+
+/// The deepest contact `b`, posed on top of `a` at `q`, reports with its lowest point `sink` below
+/// `a`'s top, `a` at the origin; `offset` slides `b` along X by that fraction of the narrower width.
+fn deepest_on_top(a: &CollisionShape, b: &CollisionShape, q: DQuat, sink: f64, offset: f64) -> f64 {
+    let (alo, ahi) = rotated_bounds(&part_vertices(a), DQuat::IDENTITY);
+    let (blo, bhi) = rotated_bounds(&part_vertices(b), q);
+    let (ac, bc) = (0.5 * (alo + ahi), 0.5 * (blo + bhi));
+    let lateral = offset * (ahi.x - alo.x).min(bhi.x - blo.x);
+    let pos = DVec3::new(ac.x - bc.x + lateral, ahi.y - sink - blo.y, ac.z - bc.z);
+    contacts(
+        a,
+        (DVec3::ZERO, DQuat::IDENTITY),
+        None,
+        b,
+        (pos, q),
+        None,
+        0.0,
+    )
+    .iter()
+    .map(|c| c.depth)
+    .fold(0.0, f64::max)
+}
+
+/// A convex pair touching exactly, or within 1e-15 of its height, reports no depth past the
+/// guard's tolerance (WI 3277): every non-cube form at each distinct orientation, at scales 1 and
+/// 0.1, on and under a 1 m cube, a 0.1 m cube and a panel, and WI 3167's mixed compound on and
+/// under a 1 m cube, posed face, edge, vertex and tilted, centred and offset. Without the guard,
+/// parry 0.31.1 reports extents as depth here (`MX mixed|cube1 edge touch` at 1.259 m in WI 3167's
+/// battery).
+#[test]
+fn convex_pairs_touching_exactly_report_no_deep_contact() {
+    use crate::shape::{constants, hull_vertices, Form, FORMS};
+    let corner = DQuat::from_axis_angle(DVec3::X, (1.0f64 / 2f64.sqrt()).atan())
+        * DQuat::from_axis_angle(DVec3::Z, std::f64::consts::FRAC_PI_4);
+    let rotations = [
+        ("face", DQuat::IDENTITY),
+        (
+            "edge",
+            DQuat::from_axis_angle(DVec3::Z, std::f64::consts::FRAC_PI_4),
+        ),
+        ("vertex", corner),
+        (
+            "tilt",
+            DQuat::from_axis_angle(DVec3::new(1.0, 0.0, 1.0).normalize(), 0.2),
+        ),
+    ];
+    let boxes = [
+        ("cube1", box_compound(DVec3::splat(0.5))),
+        ("cube0.1", box_compound(DVec3::splat(0.05))),
+        (
+            "panel",
+            box_compound(DVec3::new(0.5, 0.5, 0.5 * crate::voxel::PANEL_FILL)),
+        ),
+    ];
+    let mut pairs: Vec<(String, &CollisionShape, CollisionShape)> = Vec::new();
+    for form in FORMS.into_iter().filter(|&f| f != Form::Cube) {
+        for &o in &constants(form).distinct_orientations {
+            for s in [1.0, 0.1] {
+                let convex =
+                    convex_compound(hull_vertices(form, o).into_iter().map(|p| p * s).collect());
+                for (name, b) in &boxes {
+                    pairs.push((format!("{name}|{form:?}-o{o}-s{s}"), b, convex.clone()));
+                }
+            }
+        }
+    }
+    pairs.push(("cube1|mixed".into(), &boxes[0].1, mixed_compound()));
+    let mut checked = 0;
+    for (name, a, b) in &pairs {
+        for (x, y, order) in [(*a, b, "box below"), (b, *a, "box on top")] {
+            let size = [x, y]
+                .iter()
+                .map(|s| {
+                    let (lo, hi) = rotated_bounds(&part_vertices(s), DQuat::IDENTITY);
+                    0.5 * (hi - lo).length()
+                })
+                .sum::<f64>();
+            for (rname, q) in rotations {
+                let (blo, bhi) = rotated_bounds(&part_vertices(y), q);
+                let (alo, ahi) = rotated_bounds(&part_vertices(x), DQuat::IDENTITY);
+                let h = (ahi.y - alo.y).min(bhi.y - blo.y);
+                for sink in [0.0, 1e-15 * h, -1e-15 * h] {
+                    for offset in [0.0, 0.3] {
+                        let depth = deepest_on_top(x, y, q, sink, offset);
+                        assert!(
+                            depth <= 1e-9 * size,
+                            "{name} {order} {rname} sink {sink:e} offset {offset}: depth {depth}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 1000, "poses checked: {checked}");
+}
+
+/// A real penetration whose GJK/EPA witness sits shallower than its deepest point keeps that
+/// point's depth (WI 3277): the pose `BC cube0.1|Wedge-o2-s1 rand4` of WI 3167's battery, whose
+/// separating-axis depth is 0.14367 and witness depth 0.12756.
+#[test]
+fn a_penetration_with_a_shallow_witness_reports_its_full_depth() {
+    use crate::shape::{hull_vertices, Form};
+    let cube = box_compound(DVec3::splat(0.05));
+    let wedge = convex_compound(hull_vertices(Form::Wedge, 2));
+    let qa = DQuat::from_array([
+        -0.7780651618101001,
+        0.20584006913381309,
+        -0.44337350122961927,
+        -0.39454329081077844,
+    ]);
+    let qb = DQuat::from_array([
+        0.0051357332948206704,
+        -0.6361085779808048,
+        0.7707767440063646,
+        -0.03525212279721529,
+    ]);
+    let pb = DVec3::new(0.1122741129566095, 0.2142562077448525, 0.723922041261782);
+    let deepest = contacts(&cube, (DVec3::ZERO, qa), None, &wedge, (pb, qb), None, 0.0)
+        .iter()
+        .map(|c| c.depth)
+        .fold(0.0, f64::max);
+    assert!((deepest - 0.14367).abs() < 1e-4, "deepest {deepest}");
+}

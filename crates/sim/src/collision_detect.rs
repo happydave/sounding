@@ -22,8 +22,8 @@ use crate::collision::{Bounds, BoxShape, CollisionShape, ConvexShape};
 use glam::{DQuat, DVec3};
 use parry3d_f64::math::{Pose, Rot3, Vector};
 use parry3d_f64::query::details::{contact_manifold_cuboid_cuboid, contact_manifold_pfm_pfm};
-use parry3d_f64::query::ContactManifold;
-use parry3d_f64::shape::{ConvexPolyhedron, Cuboid, PolygonalFeatureMap};
+use parry3d_f64::query::{ContactManifold, TrackedContact};
+use parry3d_f64::shape::{ConvexPolyhedron, Cuboid, PackedFeatureId, PolygonalFeatureMap, Shape};
 
 /// A single contact: a world point, a unit `normal` (the direction to push **body A** out of
 /// penetration), and a non-negative penetration `depth`.
@@ -197,8 +197,8 @@ fn pfm_pair<S1, S2>(
     prediction: f64,
     out: &mut Vec<ContactPoint>,
 ) where
-    S1: ?Sized + PolygonalFeatureMap,
-    S2: ?Sized + PolygonalFeatureMap,
+    S1: ?Sized + PolygonalFeatureMap + Shape,
+    S2: ?Sized + PolygonalFeatureMap + Shape,
 {
     let pos12 = p1.inv_mul(p2);
     let mut manifold: ContactManifold<(), ()> = ContactManifold::new();
@@ -216,6 +216,9 @@ fn pfm_pair<S1, S2>(
     if manifold.points.is_empty() {
         return;
     }
+    let size = s1.compute_local_aabb().half_extents().length()
+        + s2.compute_local_aabb().half_extents().length();
+    clamp_exact_touch(&mut manifold.points, size);
     // local_n1 is A's outward normal (A→B); the push-A-out direction is its negation.
     let normal = -from_v(p1.transform_vector(manifold.local_n1));
     for p in &manifold.points {
@@ -226,6 +229,36 @@ fn pfm_pair<S1, S2>(
                 depth: -p.dist,
             });
         }
+    }
+}
+
+/// A PFM manifold's depth tolerance, as a fraction of the pair's size: the sum of the two shapes'
+/// local bounding half-diagonals (WI 3277).
+const EXACT_TOUCH_TOLERANCE: f64 = 1e-9;
+
+/// Reports an exactly touching PFM manifold's points no deeper than its GJK/EPA witness (WI 3277).
+///
+/// At an exact touch, parry 0.31.1's EPA leaves through its numerical-errors exit with an arbitrary
+/// face normal. The manifold clips the support features along that normal, so the clipped points
+/// carry the shapes' extents as depth. The witness, the one point with both feature ids
+/// `PackedFeatureId::UNKNOWN`, is GJK's or EPA's own closest pair and keeps the true depth. A positive
+/// witness `dist` lifts the clipped points out of `pfm_pair`'s contacts. A converged EPA can report a
+/// penetrating pair's witness shallower than its clipped points, which are then right, so a witness
+/// deeper than the tolerance is left alone.
+fn clamp_exact_touch<D>(points: &mut [TrackedContact<D>], size: f64) {
+    let tol = EXACT_TOUCH_TOLERANCE * size;
+    let Some(witness) = points
+        .iter()
+        .find(|p| p.fid1 == PackedFeatureId::UNKNOWN && p.fid2 == PackedFeatureId::UNKNOWN)
+        .map(|p| p.dist)
+    else {
+        return;
+    };
+    if witness.abs() > tol || !points.iter().any(|p| p.dist < witness - tol) {
+        return;
+    }
+    for p in points.iter_mut() {
+        p.dist = p.dist.max(witness);
     }
 }
 
