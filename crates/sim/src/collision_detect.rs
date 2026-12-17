@@ -1,7 +1,7 @@
 //! Collision detection adapter (WI 591) — the `parry3d-f64` seam.
 //!
 //! The **only** module that names parry/glamx types. It converts our `CollisionShape`s + f64
-//! poses (glam 0.30) into parry's types (glamx / glam 0.33, via `[f64;n]` array round-trips),
+//! poses into parry's glamx types,
 //! runs narrow-phase contact, and returns **contact manifolds in our types**. A
 //! `CuboidCompound` (the craft) is the movable **body A**; it is queried **box-by-box** so a
 //! craft's bottom cells each contribute a contact — a natural multi-point manifold for stable

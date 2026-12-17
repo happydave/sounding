@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "companion"
-version = "0.1.262"
+version = "0.1.263"
 dependencies = [
  "glam",
  "serde_json",
@@ -2459,7 +2459,7 @@ dependencies = [
  "mach2",
  "ndk",
  "ndk-context",
- "num-derive",
+ "num-derive 0.4.2",
  "num-traits",
  "objc2 0.6.4",
  "objc2-audio-toolbox",
@@ -4114,6 +4114,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-derive"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "num-integer"
 version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4657,9 +4668,9 @@ dependencies = [
 
 [[package]]
 name = "parry3d-f64"
-version = "0.28.0"
+version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd4914d128fa7236407b1d12fcdc689f7dc7010faae7ab4272c509c8b937c1cb"
+checksum = "ffb9e04261f1783d8f66f36767b2b73132a63c9b30b12a5ed47e1faa240f7591"
 dependencies = [
  "approx",
  "arrayvec",
@@ -4671,7 +4682,7 @@ dependencies = [
  "glamx",
  "hashbrown 0.17.1",
  "log",
- "num-derive",
+ "num-derive 0.5.1",
  "num-traits",
  "ordered-float",
  "rstar",
@@ -5300,9 +5311,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "simba"
-version = "0.10.0"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f45c644a9f3a386f9288625d9f0c1e999e1acf07a37df35d0516c7f199d9cb2"
+checksum = "f1a7200d82ff1c7b4235efd12f11e2537a402c91cf83a5cb97ce80eef787fde7"
 dependencies = [
  "approx",
  "num-complex",
@@ -5425,7 +5436,7 @@ dependencies = [
 
 [[package]]
 name = "sounding"
-version = "0.1.262"
+version = "0.1.263"
 dependencies = [
  "bevy",
  "serde",
@@ -5438,7 +5449,7 @@ dependencies = [
 
 [[package]]
 name = "sounding_netclient"
-version = "0.1.262"
+version = "0.1.263"
 dependencies = [
  "glam",
  "serde",
@@ -5451,7 +5462,7 @@ dependencies = [
 
 [[package]]
 name = "sounding_server"
-version = "0.1.262"
+version = "0.1.263"
 dependencies = [
  "glam",
  "serde",
@@ -5465,7 +5476,7 @@ dependencies = [
 
 [[package]]
 name = "sounding_sim"
-version = "0.1.262"
+version = "0.1.263"
 dependencies = [
  "bevy_app",
  "bevy_diagnostic",

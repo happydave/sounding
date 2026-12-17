@@ -10,7 +10,7 @@ texts ship with each crate. The principal dependencies and their licenses:
 
 | Crate | License |
 | ----- | ------- |
-| `bevy` (engine, 0.18) | MIT OR Apache-2.0 |
+| `bevy` (engine, 0.20) | MIT OR Apache-2.0 |
 | `glam` (f64 math) | MIT OR Apache-2.0 |
 | `serde` / `serde_json` | MIT OR Apache-2.0 |
 | `parry3d-f64` (collision detection) + `glamx` | Apache-2.0 |
