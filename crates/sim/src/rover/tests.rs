@@ -226,47 +226,271 @@ fn series_stiffness_is_softer_than_either_spring() {
 }
 
 #[test]
-fn softer_tire_settles_lower_than_a_stiff_tire() {
-    // A softer (but still physical) tire compresses more under load, so the body rests a little
-    // lower — the felt difference of "change the tires" (WI 630). But the tire is floored at
-    // TIRE_TO_SUSPENSION_RATIO× the suspension rate (WI 631b ride pass: a real tire is stiffer than
-    // the spring), so an *absurdly* soft tire does not sink/wallow — it clamps to the floor and
-    // rides the same as any other below-floor tire. Both settle finite.
+fn softer_tire_takes_more_of_the_sag() {
+    // The ride rate is set by the strut's sag share (WI 3179): a softer tire takes a larger share of the
+    // same sag and the strut a smaller one, so the body rests at the same height. Below the floor
+    // (`TIRE_TO_SUSPENSION_RATIO + 1` times the ride rate) tires size alike, so a very soft one cannot
+    // wallow (WI 631b).
     let terrain = Terrain {
         amplitude: 0.0,
         ..Default::default()
     };
-    let settle = |tire: TireSpec| {
+    let settle = |rate: f64| {
+        let tire = TireSpec {
+            stiffness: rate,
+            ..TireSpec::new(0.1)
+        };
         let mut rover = station_assembly(SuspensionSpec::new(), tire, &terrain).rover;
         for _ in 0..6_000 {
             rover.step(&terrain, DT);
         }
         assert!(rover.body.position.is_finite());
-        rover.body.position.y
+        // The fixture's wheels sit off its centre of mass, so the corners carry unequal loads: the
+        // tires' mean compression is the share of the sag they take.
+        let tire_compression = rover
+            .wheels
+            .iter()
+            .map(|w| {
+                let hub = rover.body.position + rover.body.orientation * w.mount;
+                terrain.height(hub.x, hub.z) + w.radius - (hub.y - w.axle_drop)
+            })
+            .sum::<f64>()
+            / rover.wheels.len() as f64;
+        (
+            rover.body.position.y,
+            tire_compression,
+            rover.wheels[0].tire_stiffness,
+        )
     };
-    // Within the physical range (both above the floor), a softer tire rides lower.
-    let stiff = settle(TireSpec::new(0.1)); // near-rigid
-    let soft = settle(TireSpec {
-        stiffness: 4.0e5,
-        ..TireSpec::new(0.1)
-    });
+    let (stiff_y, stiff_tire, _) = settle(TireSpec::default_stiffness());
+    let (soft_y, soft_tire, _) = settle(1.2e4);
     assert!(
-        soft < stiff - 0.01,
-        "a softer (physical) tire did not ride lower: soft {soft:.3} vs stiff {stiff:.3}"
+        soft_tire > stiff_tire + 0.003,
+        "a softer tire did not take more of the sag: {soft_tire:.4} vs {stiff_tire:.4} m"
     );
-    // Below the floor, tires clamp to the same rate (no wallow): two very soft tires ride alike.
-    let floored_a = settle(TireSpec {
-        stiffness: 3.0e4,
-        ..TireSpec::new(0.1)
-    });
-    let floored_b = settle(TireSpec {
-        stiffness: 1.0e4,
-        ..TireSpec::new(0.1)
-    });
     assert!(
-        (floored_a - floored_b).abs() < 0.01,
-        "below-floor tires should ride alike (floored): {floored_a:.3} vs {floored_b:.3}"
+        (soft_y - stiff_y).abs() < 0.002,
+        "the body's height changed with the tire: {soft_y:.4} vs {stiff_y:.4} m"
     );
+    let (a_y, _, a_rate) = settle(5.0e3);
+    let (b_y, _, b_rate) = settle(3.0e3);
+    assert_eq!(a_rate, b_rate, "below-floor tires sized apart");
+    assert!(
+        (a_y - b_y).abs() < 0.001,
+        "below-floor tires should ride alike: {a_y:.4} vs {b_y:.4} m"
+    );
+}
+
+/// The 0.3 m `-- rover` slab's sprung corner, at `gravity`.
+fn rover_corner(gravity: f64) -> CornerSpec {
+    let sprung = 652.8 - 4.0 * 4.8;
+    CornerSpec {
+        rigid: false,
+        corner_mass: sprung / 4.0,
+        unsprung_mass: 4.8,
+        corner_load: sprung / 4.0 * gravity,
+        static_load: 652.8 / 4.0 * gravity,
+        rest_length: 0.105,
+        profile: 0.2025,
+        tire_rate: 5.0e4,
+        mounts: 6.033 / (sprung / 4.0),
+        dt: SUBSTEP_DT,
+    }
+}
+
+/// The quarter-car of a sized sprung corner: its ride frequency and heave ζ, as the audit reads them.
+fn sized_ride(c: &CornerSpec, s: &CornerSizing) -> (f64, f64) {
+    let tire_damping = 2.0 * TIRE_DAMPING_RATIO * (s.tire_stiffness * c.unsprung_mass).sqrt();
+    let q = quarter_car(
+        c.corner_mass,
+        c.unsprung_mass,
+        s.stiffness,
+        s.damping,
+        s.tire_stiffness,
+        tire_damping,
+    );
+    (q.ride, q.heave_zeta)
+}
+
+#[test]
+fn a_sprung_corner_rides_at_its_geometric_frequency() {
+    for g in [9.81, 1.62] {
+        let c = rover_corner(g);
+        let s = size_corner(&c);
+        assert!(!s.ride_bound, "the rover's corner is ride-bound at g {g}");
+        let (ride, zeta) = sized_ride(&c, &s);
+        let law = (g / (0.25 * c.rest_length)).sqrt();
+        assert!(
+            (ride / law - 1.0).abs() <= 0.05,
+            "ride {ride:.3} rad/s against the law's {law:.3} at g {g}"
+        );
+        assert!((zeta - 0.7).abs() <= 0.05, "heave ζ {zeta:.3} at g {g}");
+    }
+}
+
+#[test]
+fn a_rigid_corner_rides_on_its_tire_in_series_with_the_strut() {
+    // The tire's geometric rate is a fifth of the strut's, so the series correction is a sixth.
+    let g = 9.81;
+    let geometric = RIGID_STRUT_STIFFNESS / 5.0;
+    let share_profile = tire_sag_share(1.0e5) * 0.1;
+    let c = CornerSpec {
+        rigid: true,
+        corner_mass: geometric * share_profile / g,
+        unsprung_mass: 0.0,
+        corner_load: geometric * share_profile,
+        static_load: geometric * share_profile,
+        rest_length: 0.1,
+        profile: 0.1,
+        tire_rate: 1.0e5,
+        mounts: 1.0e-4,
+        dt: SUBSTEP_DT,
+    };
+    let s = size_corner(&c);
+    assert!(!s.ride_bound);
+    let series = series_stiffness(s.stiffness, s.tire_stiffness);
+    let ride = (series / c.corner_mass).sqrt();
+    let law = (g / share_profile).sqrt();
+    assert!(
+        (ride / law - 1.0).abs() <= 0.05,
+        "ride {ride:.3} rad/s against the law's {law:.3}"
+    );
+    let zeta = s.damping / (2.0 * ride * c.corner_mass);
+    assert!((zeta - 0.7).abs() <= 0.05, "heave ζ {zeta:.3}");
+}
+
+#[test]
+fn a_soft_tire_sags_at_most_a_quarter_of_its_profile() {
+    assert_eq!(tire_sag_share(2.0e3), 0.25);
+    assert_eq!(tire_sag_share(0.0), 0.25);
+    assert_eq!(tire_sag_share(-1.0), 0.25);
+    let g = 9.81;
+    let c = CornerSpec {
+        rigid: true,
+        corner_mass: 10.0,
+        unsprung_mass: 0.0,
+        corner_load: 10.0 * g,
+        static_load: 10.0 * g,
+        rest_length: 0.03,
+        profile: 0.1,
+        tire_rate: 2.0e3,
+        mounts: 1.0,
+        dt: SUBSTEP_DT,
+    };
+    let s = size_corner(&c);
+    assert!(!s.ride_bound);
+    let sag = c.static_load / series_stiffness(s.stiffness, s.tire_stiffness);
+    assert!(
+        (sag / c.profile - 0.25).abs() < 1e-6,
+        "the tire sags {:.4} of its profile",
+        sag / c.profile
+    );
+}
+
+#[test]
+fn the_substep_bounds_a_corner_and_flags_it() {
+    let g = 9.81;
+    let omega_max = TIRE_OMEGA_DT_MAX / SUBSTEP_DT;
+    // A long, heavy corner on a light axle: its law asks for more than the axle ceiling.
+    let heavy = CornerSpec {
+        rigid: false,
+        corner_mass: 100.0,
+        unsprung_mass: 0.05,
+        corner_load: 100.0 * g,
+        static_load: 100.05 * g,
+        rest_length: 0.01,
+        profile: 0.05,
+        tire_rate: 5.0e4,
+        mounts: 0.03,
+        dt: SUBSTEP_DT,
+    };
+    let s = size_corner(&heavy);
+    let ceiling = omega_max * omega_max * heavy.unsprung_mass;
+    assert!(s.ride_bound);
+    assert_eq!(s.stiffness, ceiling);
+    assert_eq!(s.tire_stiffness, ceiling);
+    // A light chassis on its mounts: the damper is held to the audit's margin.
+    let light = CornerSpec {
+        mounts: 100.0,
+        ..rover_corner(g)
+    };
+    let s = size_corner(&light);
+    assert!(s.ride_bound);
+    let held = s.damping * light.mounts * SUBSTEP_DT;
+    assert!(
+        (held - RIDE_DAMPING_H_MAX).abs() < 1e-9,
+        "c·Λ·h {held} against {RIDE_DAMPING_H_MAX}"
+    );
+    // A rigid corner on a light chassis: the series rate is held to the chassis ceiling.
+    let rigid = CornerSpec {
+        rigid: true,
+        unsprung_mass: 0.0,
+        mounts: 10.0,
+        ..rover_corner(g)
+    };
+    let s = size_corner(&rigid);
+    assert!(s.ride_bound);
+    let series = series_stiffness(s.stiffness, s.tire_stiffness);
+    let chassis_ceiling = omega_max * omega_max / rigid.mounts;
+    assert!(
+        (series / chassis_ceiling - 1.0).abs() < 1e-9,
+        "series {series} against {chassis_ceiling}"
+    );
+    // A rigid corner on a light chassis whose rate is under the ceiling: only its damper is held.
+    let damped = CornerSpec {
+        rigid: true,
+        corner_mass: 100.0,
+        unsprung_mass: 0.0,
+        corner_load: 590.0,
+        static_load: 590.0,
+        rest_length: 0.03,
+        profile: 0.1,
+        tire_rate: 5.0e4,
+        mounts: 0.5,
+        dt: SUBSTEP_DT,
+    };
+    let s = size_corner(&damped);
+    let series = series_stiffness(s.stiffness, s.tire_stiffness);
+    assert!(
+        (series / 2.95e5 - 1.0).abs() < 1e-6,
+        "series {series} is not the tire's geometric rate"
+    );
+    assert!(s.ride_bound);
+    let held = s.damping * damped.mounts * SUBSTEP_DT;
+    assert!(
+        (held - RIDE_DAMPING_H_MAX).abs() < 1e-9,
+        "c·Λ·h {held} against {RIDE_DAMPING_H_MAX}"
+    );
+    // No strut, or a rigid strut with no tire profile: finite, at the ceiling, flagged.
+    for c in [
+        CornerSpec {
+            rest_length: 0.0,
+            ..rover_corner(g)
+        },
+        CornerSpec {
+            rigid: true,
+            unsprung_mass: 0.0,
+            profile: 0.0,
+            ..rover_corner(g)
+        },
+    ] {
+        let s = size_corner(&c);
+        assert!(
+            s.stiffness.is_finite() && s.damping.is_finite() && s.tire_stiffness.is_finite(),
+            "{s:?}"
+        );
+        assert!(s.ride_bound, "{c:?}");
+    }
+    // A sprung corner with no tire profile: the tire takes the axle ceiling, and the strut still meets
+    // the law in series with it.
+    let flat = CornerSpec {
+        profile: 0.0,
+        ..rover_corner(g)
+    };
+    let s = size_corner(&flat);
+    assert_eq!(s.tire_stiffness, omega_max * omega_max * flat.unsprung_mass);
+    assert!(s.stiffness.is_finite() && s.damping.is_finite());
+    assert!(!s.ride_bound);
 }
 
 #[test]

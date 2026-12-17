@@ -137,7 +137,7 @@ struct SurfaceChunk;
 struct HudText;
 
 /// Builds the editor-scale four-station buggy (mirrors `-- rover`).
-fn build_buggy() -> VoxelCraft {
+pub(crate) fn build_buggy() -> VoxelCraft {
     let mut craft = VoxelCraft::new(CELL);
     for x in 0..3 {
         for z in 0..5 {

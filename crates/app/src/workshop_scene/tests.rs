@@ -1386,6 +1386,7 @@ mod coupling_audit {
     use crate::editor::WheelPreset;
     use sounding_sim::contact::{face_inverse_mass, shape_vertices, vertices_inverse_mass};
     use sounding_sim::coupling::{body_coupling, pair_coupling, Coupling, HEAVE_ZETA_MIN};
+    use sounding_sim::rover::tire_sag_share;
     use sounding_sim::voxel::{Part, PartKind, SuspensionSpec};
 
     /// The default lattice at cell size `s`, its devices massed for that cell.
@@ -1411,6 +1412,11 @@ mod coupling_audit {
     /// A 3×1×5 slab with an OffRoad wheel station at each bottom corner, at cell size `cell`, as
     /// `-- rover` builds it; `rigid` leaves out the suspension parts.
     fn rover_at(cell: f64, rigid: bool) -> VoxelCraft {
+        rover_with(cell, rigid, WheelPreset::OffRoad)
+    }
+
+    /// [`rover_at`] on `preset`'s wheels.
+    fn rover_with(cell: f64, rigid: bool, preset: WheelPreset) -> VoxelCraft {
         let (w, l) = (3, 5);
         let mut craft = VoxelCraft::new(cell);
         for x in 0..w {
@@ -1421,7 +1427,6 @@ mod coupling_audit {
                 });
             }
         }
-        let preset = WheelPreset::OffRoad;
         let (fx, fz, drop) = (w as f64 * cell, l as f64 * cell, 0.2 * cell);
         for (id, (x, z, steer)) in [
             (0.0, 0.0, false),
@@ -1590,5 +1595,142 @@ mod coupling_audit {
             "swept {lightest:.2} to {heaviest:.0} kg"
         );
         audit.finish(2 * SWEEP_KG.len() * 11);
+    }
+
+    /// The builds the ride tests read (WI 3179): the coupling sweep, each preset's slab across cell
+    /// sizes, and the shipping rovers.
+    fn ride_builds() -> Vec<(String, VoxelCraft)> {
+        let mut builds = Vec::new();
+        for rigid in [false, true] {
+            let strut = if rigid { "rigid" } else { "sprung" };
+            for kg in SWEEP_KG {
+                builds.push((
+                    format!("sweep {strut} {kg} kg"),
+                    scaled(&|s| rover_at(s, rigid), 0.3, kg),
+                ));
+            }
+            for (name, preset) in [
+                ("OffRoad", WheelPreset::OffRoad),
+                ("Road", WheelPreset::Road),
+                ("Slick", WheelPreset::Slick),
+            ] {
+                for cell in [0.05, 0.1, 0.25, 0.3, 0.5, 1.0] {
+                    builds.push((
+                        format!("{name} {strut} {cell} m"),
+                        rover_with(cell, rigid, preset),
+                    ));
+                }
+            }
+        }
+        builds.push(("workshop lattice".to_string(), wheeled_lattice()));
+        builds.push(("moon buggy".to_string(), crate::moon_scene::build_buggy()));
+        builds
+    }
+
+    /// Every rover rides at its geometric frequency with heave ζ 0.7 (WI 3179): a sprung corner at
+    /// `√(g/(0.25·rest_length))`, a rigid strut's at `√(g/(share·profile))`. The builds the substep's
+    /// margins hold are named.
+    #[test]
+    fn the_rover_rides_at_its_geometric_frequency() {
+        let expected_bound = [
+            "sweep sprung 1 kg",
+            "sweep sprung 3 kg",
+            "sweep rigid 1 kg",
+            "Slick rigid 0.05 m",
+            "Slick rigid 0.1 m",
+            "Slick rigid 0.25 m",
+            "Slick rigid 0.3 m",
+        ];
+        let g = ROVER_GRAVITY;
+        let mut bound = Vec::new();
+        let mut failures = Vec::new();
+        for (label, v) in ride_builds() {
+            let authored = v
+                .parts
+                .iter()
+                .find_map(|p| match p.kind {
+                    PartKind::Tire(t) => Some(t.stiffness),
+                    _ => None,
+                })
+                .expect("a tire");
+            let rover = assemble_rover(&v, DVec3::ZERO, g).expect("a rover").rover;
+            let couplings = rover.couplings(ROVER_SUBSTEP_DT);
+            let live = rover.wheels.iter().filter(|w| !w.inert);
+            let mut any_bound = false;
+            for (i, (w, c)) in live.zip(&couplings.wheels).enumerate() {
+                if w.ride_bound {
+                    any_bound = true;
+                    continue;
+                }
+                let sag = if w.rigid_suspension {
+                    tire_sag_share(authored) * (w.radius - w.rim_radius)
+                } else {
+                    0.25 * w.rest_length
+                };
+                let ratio = c.quarter_car.ride / (g / sag).sqrt();
+                let zeta = c.quarter_car.heave_zeta;
+                if (ratio - 1.0).abs() > 0.05 || (zeta - 0.7).abs() > 0.05 {
+                    failures.push(format!(
+                        "{label} wheel {i}: ride {ratio:.4} of its law, heave ζ {zeta:.4}"
+                    ));
+                }
+            }
+            if any_bound {
+                bound.push(label);
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert_eq!(bound, expected_bound, "the ride-bound builds");
+    }
+
+    /// Settled on flat ground, a sprung rover's body sags a quarter of its strut and a rigid one's
+    /// tires 2 % of their profile, the OffRoad share (`TIRE_REFERENCE_LOADING` over 5×10⁴ N/m), at
+    /// every size (WI 3179).
+    #[test]
+    fn the_rover_sags_the_same_share_at_every_size() {
+        let terrain = Terrain {
+            amplitude: 0.0,
+            ..Default::default()
+        };
+        let mut failures = Vec::new();
+        for rigid in [false, true] {
+            for cell in [0.05, 0.1, 0.3, 1.0] {
+                let v = rover_at(cell, rigid);
+                let mut rover = assemble_rover(&v, DVec3::ZERO, ROVER_GRAVITY)
+                    .expect("a rover")
+                    .rover;
+                let ground = terrain.height(0.0, 0.0);
+                let low = rover
+                    .wheels
+                    .iter()
+                    .map(|w| w.mount.y - w.rest_length - w.radius)
+                    .fold(f64::INFINITY, f64::min);
+                rover.body.position = DVec3::new(0.0, ground - low + 1e-3 * cell, 0.0);
+                for _ in 0..(4.0 / ROVER_SUBSTEP_DT) as usize {
+                    rover.step(&terrain, ROVER_SUBSTEP_DT);
+                }
+                let speed = rover.body.velocity.length();
+                assert!(speed < 1e-3, "{cell} m still moving at {speed:e} m/s");
+                for (i, w) in rover.wheels.iter().enumerate() {
+                    let hub = rover.body.position + rover.body.orientation * w.mount;
+                    let under = terrain.height(hub.x, hub.z);
+                    let (share, target) = if rigid {
+                        let tire = w.rest_length + w.radius - (hub.y - under);
+                        (tire / (w.radius - w.rim_radius), 0.02)
+                    } else {
+                        let strut = w.rest_length - w.axle_drop;
+                        let tire = under + w.radius - (hub.y - w.axle_drop);
+                        ((strut + tire) / w.rest_length, 0.25)
+                    };
+                    if (share / target - 1.0).abs() > 0.05 {
+                        failures.push(format!(
+                            "{} {cell} m wheel {i}: sags {share:.4}, not {target}",
+                            if rigid { "rigid" } else { "sprung" }
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

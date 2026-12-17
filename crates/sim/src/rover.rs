@@ -17,7 +17,7 @@ use crate::active::ActiveBody;
 use crate::collision::BoxShape;
 use crate::contact::{contact_omega, vertices_inverse_mass, CONTACT_DAMPING_RATIO};
 use crate::contact_surface::ContactSurface;
-use crate::coupling::{coupling, quarter_car, Coupling, QuarterCar};
+use crate::coupling::{coupling, quarter_car, Coupling, QuarterCar, DAMPING_H_MAX};
 use crate::powertrain::{build_powertrain, RoverPowertrain};
 use crate::voxel::{DeviceKind, PartKind, RimSpec, SuspensionSpec, TireSpec, VoxelCraft};
 use glam::{DMat3, DQuat, DVec3, IVec3};
@@ -78,13 +78,26 @@ const TIRE_OMEGA_DT_MAX: f64 = 0.3;
 const MIN_UNSPRUNG_MASS: f64 = 0.02;
 /// Minimum tire-to-suspension stiffness ratio (WI 631b ride pass). In a real vehicle the tire is
 /// several times **stiffer** than the suspension spring, so the body's heave rides on the (well-damped)
-/// suspension rather than bobbing on a soft tire. The suspension rate is auto-sized to the build mass,
-/// so on a heavy rover it can exceed an authored (absolute) tire rate — inverting that ordering and
-/// leaving the heave-on-tire mode badly under-damped (a slow wallow after a landing). Flooring the tire
-/// at this multiple of the suspension rate restores the real ordering at any build scale, while a tire
-/// already stiffer than the floor keeps its authored feel (the soft/stiff preset distinction on lighter
-/// builds where the suspension rate is well below the authored tire rate).
+/// suspension rather than bobbing on a soft tire. A sprung tire is floored at `RATIO + 1` times the ride
+/// rate, which holds it at `RATIO` times the strut solved in series with it.
 const TIRE_TO_SUSPENSION_RATIO: f64 = 4.0;
+/// The share of its strut's rest length a sprung corner sags at rest, on its strut and tire in series
+/// (WI 3179). The ride frequency is then `√(g/(RIDE_SAG_SHARE·rest_length))` at every build size.
+const RIDE_SAG_SHARE: f64 = 0.25;
+/// The heave damping ratio of every corner's ride mode (WI 3179).
+const RIDE_DAMPING_RATIO: f64 = 0.7;
+/// The load per metre of tire profile (N/m) at which an authored tire rate is the rate it rides on (WI
+/// 3179): the editor's 0.1 m slab's corner (66.7 N on a 0.0675 m profile). An authored rate sets the
+/// share of its profile a tire sags, `TIRE_REFERENCE_LOADING / rate`, and that share holds at every
+/// build size.
+pub const TIRE_REFERENCE_LOADING: f64 = 1.0e3;
+/// The most of its profile a tire sags at rest, however soft its authored rate (WI 3179).
+const TIRE_SAG_SHARE_MAX: f64 = 0.25;
+/// A rigid strut's spring rate (N/m): a lock in series with the tire, so the body rides on the tire.
+const RIGID_STRUT_STIFFNESS: f64 = 1.0e9;
+/// The most `c·Λ·h` a corner's damper is sized to on the chassis mounts (WI 3179), inside the
+/// coupling audit's `DAMPING_H_MAX`.
+const RIDE_DAMPING_H_MAX: f64 = 0.9 * DAMPING_H_MAX;
 /// Tire load-sensitivity cap (WI 631a): the grip a corner can generate saturates at this multiple of
 /// its **static** load. The quarter-car's dynamic ground load spikes on bump/landing impacts; without a
 /// cap, those spikes multiply through the friction ellipse (especially with a grippy tire) into force
@@ -282,6 +295,9 @@ pub struct Wheel {
     /// The world point the tire patch holds to sideways (WI 3178), for [`patch_grip`]. `None` while the
     /// wheel is off the ground.
     pub grip_anchor: Option<DVec3>,
+    /// Whether the substep's margins held this corner's ride below its geometric frequency or its
+    /// heave damping below `RIDE_DAMPING_RATIO` (WI 3179). Set by [`assemble_rover`].
+    pub ride_bound: bool,
 }
 
 impl Wheel {
@@ -331,6 +347,7 @@ impl Wheel {
             slip_ratio: 0.0,
             max_spin: MAX_WHEEL_SPIN,
             grip_anchor: None,
+            ride_bound: false,
         }
     }
 
@@ -814,13 +831,7 @@ impl Rover {
         let live: Vec<&Wheel> = self.wheels.iter().filter(|w| !w.inert).collect();
         // The chassis takes every strut force along its up axis at the wheel mounts: their inverse masses
         // summed, as the contact audit sums a face's vertices.
-        let mounts: f64 = live
-            .iter()
-            .map(|w| {
-                let a = w.mount.cross(DVec3::Y);
-                1.0 / body.mass + a.dot(inv * a)
-            })
-            .sum();
+        let mounts = mounts_inverse_mass(body.mass, inv, live.iter().copied());
         let corner = body.mass / live.len().max(1) as f64;
         let wheels = live
             .iter()
@@ -1324,46 +1335,41 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
         return None;
     }
 
-    // Size each wheel. Two regimes of the one quarter-car model:
-    //  - **Compliant** (has an axle DOF): the suspension spring carries the sprung corner at ~25%
-    //    compression (damped near-critical); the tire spring carries the rest.
-    //  - **No axle DOF** (`unsprung_mass` 0 — a no-suspension/rigid wheel, or a massless fixture): the
-    //    rigid limit. The axle is locked to the chassis and the body rides directly on the tyre, via the
-    //    tire-on-body contact (a `1e9` strut makes the series rate ≈ the tyre's). A no-suspension wheel
-    //    is **critically damped** for the load it carries (no spawn bounce) and grip-capped; a bare
-    //    fixture keeps the lighter legacy damping and no cap.
+    // Size each wheel with [`size_corner`] (WI 3179). A bare fixture (sprung, no unsprung mass) keeps the
+    // legacy series contact, uncapped.
     let n = wheels.len() as f64;
     let load = (sprung_mass * gravity / n).max(1.0);
     let m_corner = sprung_mass / n;
     // Total static load each corner's tire carries at rest (the grip load-sensitivity reference).
     let corner_static = (mp.mass * gravity / n).max(1.0);
+    // The chassis's inverse mass at the wheel mounts, which the couplings audit reads.
+    let mounts = mounts_inverse_mass(sprung_mass, sprung_inertia.inverse(), wheels.iter());
     for w in &mut wheels {
         w.max_force = (load * 6.0).max(1.0e3);
-        if w.unsprung_mass < MIN_UNSPRUNG_MASS {
-            w.stiffness = 1.0e9;
+        if w.unsprung_mass < MIN_UNSPRUNG_MASS && !w.rigid_suspension {
+            w.stiffness = RIGID_STRUT_STIFFNESS;
             let k_eff = series_stiffness(w.stiffness, w.tire_stiffness);
-            if w.rigid_suspension {
-                // No-suspension wheel: body on the tyre. Critical (ζ = 1) for the carried corner load.
-                w.damping = 2.0 * (k_eff * m_corner).sqrt();
-                w.static_load = corner_static;
-            } else {
-                w.damping = 2.0 * 0.7 * (k_eff * m_corner).sqrt(); // massless fixture
-                w.static_load = 0.0;
-            }
-        } else {
-            let target_comp = (0.25 * w.rest_length).max(1e-3);
-            let k_ceiling = (TIRE_OMEGA_DT_MAX / SUBSTEP_DT).powi(2) * w.unsprung_mass;
-            w.stiffness = (load / target_comp).clamp(1.0e3, 5.0e5).min(k_ceiling);
-            w.damping = 2.0 * 0.7 * (w.stiffness * m_corner).sqrt();
-            // Keep the tire stiffer than the suspension (real ordering), so the body heave rides on the
-            // well-damped suspension instead of wallowing on a soft tire (WI 631b ride pass). Honour an
-            // authored tire that is already stiffer; clamp to the sub-step ceiling.
-            w.tire_stiffness = w
-                .tire_stiffness
-                .max(TIRE_TO_SUSPENSION_RATIO * w.stiffness)
-                .min(k_ceiling);
-            w.static_load = corner_static;
+            w.damping = 2.0 * 0.7 * (k_eff * m_corner).sqrt();
+            w.static_load = 0.0;
+            continue;
         }
+        let sized = size_corner(&CornerSpec {
+            rigid: w.rigid_suspension,
+            corner_mass: m_corner,
+            unsprung_mass: w.unsprung_mass,
+            corner_load: load,
+            static_load: corner_static,
+            rest_length: w.rest_length,
+            profile: w.radius - w.rim_radius,
+            tire_rate: w.tire_stiffness,
+            mounts,
+            dt: SUBSTEP_DT,
+        });
+        w.stiffness = sized.stiffness;
+        w.damping = sized.damping;
+        w.tire_stiffness = sized.tire_stiffness;
+        w.ride_bound = sized.ride_bound;
+        w.static_load = corner_static;
     }
 
     // Powertrain (WI 609): an `Engine` device is a combustion engine for the rover (drivetrain),
@@ -1448,6 +1454,121 @@ fn hull_contact_points(craft: &VoxelCraft, com: DVec3) -> Vec<DVec3> {
         pts = pts.iter().step_by(stride).copied().collect();
     }
     pts
+}
+
+/// The chassis's inverse mass along its up axis at the given wheels' mounts, summed (WI 3121): how the
+/// strut forces load the body, as the contact audit sums a face's vertices.
+fn mounts_inverse_mass<'a>(
+    mass: f64,
+    inverse_inertia: DMat3,
+    wheels: impl Iterator<Item = &'a Wheel>,
+) -> f64 {
+    wheels
+        .map(|w| {
+            let a = w.mount.cross(DVec3::Y);
+            1.0 / mass + a.dot(inverse_inertia * a)
+        })
+        .sum()
+}
+
+/// The share of its profile a tire of authored `rate` (N/m) sags at rest (WI 3179):
+/// `TIRE_REFERENCE_LOADING / rate`, at most `TIRE_SAG_SHARE_MAX`.
+pub fn tire_sag_share(rate: f64) -> f64 {
+    if rate > 0.0 {
+        (TIRE_REFERENCE_LOADING / rate).min(TIRE_SAG_SHARE_MAX)
+    } else {
+        TIRE_SAG_SHARE_MAX
+    }
+}
+
+/// What one corner's ride is sized from (WI 3179).
+#[derive(Clone, Copy, Debug)]
+struct CornerSpec {
+    /// A rigid strut: the body rides on the tire.
+    rigid: bool,
+    /// The sprung mass the corner carries (kg).
+    corner_mass: f64,
+    /// The axle's mass (kg); 0 on a rigid strut.
+    unsprung_mass: f64,
+    /// The sprung corner's weight (N).
+    corner_load: f64,
+    /// The whole corner's weight on its tire (N).
+    static_load: f64,
+    /// The strut's rest length (m).
+    rest_length: f64,
+    /// The tire's profile (m).
+    profile: f64,
+    /// The tire's authored rate (N/m).
+    tire_rate: f64,
+    /// The chassis's summed inverse mass at the wheel mounts (1/kg).
+    mounts: f64,
+    /// The substep (s).
+    dt: f64,
+}
+
+/// One corner's sized ride (WI 3179).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CornerSizing {
+    stiffness: f64,
+    damping: f64,
+    tire_stiffness: f64,
+    ride_bound: bool,
+}
+
+/// Size one corner's strut, damper and tire (WI 3179).
+///
+/// A sprung corner's strut and tire in series carry its weight at a sag of [`RIDE_SAG_SHARE`] of the
+/// strut's rest length. Its ride frequency is then `√(g/(RIDE_SAG_SHARE·rest_length))`. The tire sags
+/// [`tire_sag_share`] of its profile, floored at `TIRE_TO_SUSPENSION_RATIO + 1` times the ride rate.
+/// The strut is solved in series from both, and its damper from the quarter-car's ride mode for heave
+/// ζ [`RIDE_DAMPING_RATIO`]. A rigid-strut corner rides on its tire, sagging [`tire_sag_share`] of its
+/// profile, damped at the same ζ.
+///
+/// The substep bounds what the law asks. The axle springs stay under `(TIRE_OMEGA_DT_MAX/dt)²·m_u`, and
+/// a rigid corner's series rate under `(TIRE_OMEGA_DT_MAX/dt)²/mounts`. Every damper is held to
+/// `c·mounts·dt ≤ RIDE_DAMPING_H_MAX`. A corner any of these hold is `ride_bound`.
+fn size_corner(c: &CornerSpec) -> CornerSizing {
+    let omega_max = TIRE_OMEGA_DT_MAX / c.dt;
+    let damping_max = RIDE_DAMPING_H_MAX / (c.mounts * c.dt);
+    let tire_geometric = c.static_load / (tire_sag_share(c.tire_rate) * c.profile);
+    if c.rigid {
+        // The series rate stays well under the strut's, so the tire solved from it is finite.
+        let ceiling = (omega_max * omega_max / c.mounts).min(0.5 * RIGID_STRUT_STIFFNESS);
+        let series = tire_geometric.min(ceiling);
+        let critical = 2.0 * RIDE_DAMPING_RATIO * (series * c.corner_mass).sqrt();
+        return CornerSizing {
+            stiffness: RIGID_STRUT_STIFFNESS,
+            damping: critical.min(damping_max),
+            tire_stiffness: series * RIGID_STRUT_STIFFNESS / (RIGID_STRUT_STIFFNESS - series),
+            ride_bound: tire_geometric > ceiling || critical > damping_max,
+        };
+    }
+    let m_s = c.corner_mass;
+    let m_u = c.unsprung_mass;
+    let ceiling = omega_max * omega_max * m_u;
+    let ride_rate = c.corner_load / (RIDE_SAG_SHARE * c.rest_length);
+    let tire = tire_geometric
+        .max((TIRE_TO_SUSPENSION_RATIO + 1.0) * ride_rate)
+        .min(ceiling);
+    let strut_law = if tire > ride_rate {
+        ride_rate * tire / (tire - ride_rate)
+    } else {
+        f64::INFINITY
+    };
+    let strut = strut_law.min(ceiling);
+    // The tire's damper as the runtime sizes it; the strut's from the ride mode's shape (1, u):
+    // ζ = (c_s·(1−u)² + c_t·u²) / (2·ω·(m_s + m_u·u²)).
+    let tire_damping = 2.0 * TIRE_DAMPING_RATIO * (tire * m_u).sqrt();
+    let ride = quarter_car(m_s, m_u, strut, 0.0, tire, tire_damping).ride;
+    let u = (strut - ride * ride * m_s) / strut;
+    let wanted = 2.0 * RIDE_DAMPING_RATIO * ride * (m_s + m_u * u * u) - tire_damping * u * u;
+    let strut_damping = (wanted / ((1.0 - u) * (1.0 - u))).max(0.0);
+    CornerSizing {
+        stiffness: strut,
+        damping: strut_damping.min(damping_max),
+        tire_stiffness: tire,
+        ride_bound: strut_law > ceiling || strut_damping > damping_max,
+    }
 }
 
 /// Two springs in series (WI 630): the combined rate `ks·kt / (ks + kt)`, always softer than the
