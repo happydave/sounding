@@ -1523,8 +1523,8 @@ mod coupling_audit {
     }
 
     /// The rover branch: its obstacle contact on the rover's whole collision shape, each wheel's strut
-    /// on the chassis, hop and heave damping, and the hull contact — sprung and rigid struts. The
-    /// rover's part masses floor its mass near 4 kg.
+    /// on the chassis, its slope transfer, hop and heave damping, and the hull contact — sprung and
+    /// rigid struts. The rover's part masses floor its mass near 4 kg.
     #[test]
     fn the_rover_passes() {
         let mut audit = Audit::default();
@@ -1569,6 +1569,7 @@ mod coupling_audit {
                 let couplings = rs.rover.couplings(ROVER_SUBSTEP_DT);
                 for (i, wheel) in couplings.wheels.iter().enumerate() {
                     audit.check(&format!("{label} wheel {i} strut"), m, wheel.chassis);
+                    audit.check(&format!("{label} wheel {i} slope"), m, wheel.slope);
                     let hop = Coupling {
                         h_omega: ROVER_SUBSTEP_DT * wheel.quarter_car.hop,
                         damping: 0.0,
@@ -1596,11 +1597,11 @@ mod coupling_audit {
             lightest < 5.0 && heaviest > 9.0e3,
             "swept {lightest:.2} to {heaviest:.0} kg"
         );
-        audit.finish(2 * SWEEP_KG.len() * 12);
+        audit.finish(2 * SWEEP_KG.len() * 16);
     }
 
-    /// A 2 % grade rising along +Z, wide and long enough for every swept build (WI 3241).
-    fn gentle_slope() -> Terrain {
+    /// A grade of `g` (rise over run) rising along +Z, wide and long enough for every swept build.
+    fn grade(g: f64) -> Terrain {
         Terrain {
             amplitude: 0.0,
             ramp: Some(Ramp {
@@ -1608,51 +1609,90 @@ mod coupling_audit {
                 half_width: 1.0e3,
                 start_z: -1.0e3,
                 run: 2.0e3,
-                angle: 0.02_f64.atan(),
+                angle: g.atan(),
             }),
             ..Default::default()
         }
     }
 
-    /// The rover `v` builds, set down on [`gentle_slope`] with its highest-standing wheel a thousandth of
-    /// a cell clear and every wheel braked at the workshop's brake if `braked`, stepped 12 s: its probe
-    /// from 4 s and its body's Z at 4 s and at 12 s.
-    fn on_the_slope(v: &VoxelCraft, braked: bool) -> (RestProbe, f64, f64) {
-        let terrain = gentle_slope();
-        let mut rover = assemble_rover(v, DVec3::ZERO, ROVER_GRAVITY)
-            .expect("a rover")
-            .rover;
-        let y = rover
+    /// How [`on_a_grade`] runs a rover.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Run {
+        Free,
+        Braked,
+        Climb,
+    }
+
+    /// The rover `v` builds under `gravity`, set down on [`grade`] `g` with its highest-standing wheel a
+    /// thousandth of a cell clear and stepped 12 s: free, every wheel braked at the workshop's brake, or
+    /// at full throttle on its drive wheels. `each` sees the time and the rover at the start and after
+    /// every substep.
+    fn on_a_grade(
+        v: &VoxelCraft,
+        g: f64,
+        gravity: f64,
+        run: Run,
+        mut each: impl FnMut(f64, &Rover),
+    ) {
+        let terrain = grade(g);
+        let mut asm = assemble_rover(v, DVec3::ZERO, gravity).expect("a rover");
+        let y = asm
+            .rover
             .wheels
             .iter()
             .map(|w| terrain.height(w.mount.x, w.mount.z) - (w.mount.y - w.rest_length - w.radius))
             .fold(f64::NEG_INFINITY, f64::max);
-        rover.body.position = DVec3::new(0.0, y + 1e-3 * v.cell_size, 0.0);
-        let brake = if braked {
-            rover.body.mass * ROVER_BRAKE_PER_KG
+        asm.rover.body.position = DVec3::new(0.0, y + 1e-3 * v.cell_size, 0.0);
+        let brake = if run == Run::Braked {
+            asm.rover.body.mass * ROVER_BRAKE_PER_KG
         } else {
             0.0
         };
-        for w in rover.wheels.iter_mut() {
+        for w in asm.rover.wheels.iter_mut() {
             w.brake = brake;
         }
-        let mut probe = RestProbe::from(4.0);
-        let mut z4 = f64::NAN;
+        each(0.0, &asm.rover);
         for k in 0..(12.0 / ROVER_SUBSTEP_DT).round() as usize {
-            rover.step(&terrain, ROVER_SUBSTEP_DT);
-            let t = (k + 1) as f64 * ROVER_SUBSTEP_DT;
+            if run == Run::Climb {
+                let torque = asm.powertrain.drive_torque(1.0, ROVER_SUBSTEP_DT);
+                for (i, w) in asm.rover.wheels.iter_mut().enumerate() {
+                    w.drive_torque = if asm.drive.contains(&i) { torque } else { 0.0 };
+                }
+            }
+            asm.rover.step(&terrain, ROVER_SUBSTEP_DT);
+            each((k + 1) as f64 * ROVER_SUBSTEP_DT, &asm.rover);
+        }
+    }
+
+    /// [`on_a_grade`] on a 2 % grade, free or braked: the probe from 4 s and the body's Z at 4 s and at
+    /// 12 s.
+    fn on_the_slope(v: &VoxelCraft, braked: bool) -> (RestProbe, f64, f64) {
+        let mut probe = RestProbe::from(4.0);
+        let (mut z4, mut z12) = (f64::NAN, f64::NAN);
+        let run = if braked { Run::Braked } else { Run::Free };
+        on_a_grade(v, 0.02, ROVER_GRAVITY, run, |t, rover| {
             probe.sample(t, &rover.body);
             if z4.is_nan() && t >= 4.0 {
                 z4 = rover.body.position.z;
             }
-        }
-        (probe, z4, rover.body.position.z)
+            z12 = rover.body.position.z;
+        });
+        (probe, z4, z12)
+    }
+
+    /// The shipping sprung rovers: the `-- rover` slab, the workshop's lattice and the moon buggy.
+    fn shipping_rovers() -> [(&'static str, VoxelCraft); 3] {
+        [
+            ("sprung slab", rover_at(0.3, false)),
+            ("workshop lattice", wheeled_lattice()),
+            ("moon buggy", crate::moon_scene::build_buggy()),
+        ]
     }
 
     /// A braked rover keeps still on a 2 % grade at every swept size, sprung and rigid, and as the
-    /// workshop's lattice (WI 3241): from 4 s to 12 s it moves at most 1 mm/s, drifts at most 1 mm and
-    /// turns at most 0.005 rad/s on each axis. A locked wheel's slip law alone lets a rigid-strut rover
-    /// creep downhill; a sprung one feels no grade.
+    /// workshop's lattice and the moon buggy (WI 3241): from 4 s to 12 s it moves at most 1 mm/s, drifts
+    /// at most 1 mm and turns at most 0.005 rad/s on each axis. A locked wheel's slip law alone lets a
+    /// rover creep downhill.
     #[test]
     fn a_braked_rover_holds_on_a_gentle_slope() {
         let mut builds: Vec<(String, VoxelCraft)> = Vec::new();
@@ -1667,6 +1707,7 @@ mod coupling_audit {
             }
         }
         builds.push(("workshop lattice".to_string(), wheeled_lattice()));
+        builds.push(("moon buggy".to_string(), crate::moon_scene::build_buggy()));
         let mut failures = Vec::new();
         for (label, v) in builds {
             let (probe, _, _) = on_the_slope(&v, true);
@@ -1680,14 +1721,134 @@ mod coupling_audit {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// An unbraked rigid-strut rover still rolls down the 2 % grade (WI 3241): the 0.3 m slab moves
-    /// downhill faster than 1 mm/s on average from 4 s to 12 s, so the hold engages only under the
-    /// brake.
+    /// A free sprung rover rolls down the 2 % grade as the rigid-strut one does (WI 3262): from 4 s to
+    /// 12 s its mean downhill speed is within 1 % of the 0.3 m rigid slab's, which is above 1 mm/s, so
+    /// the hold engages only under the brake. The sweep runs from 10 kg to 1 t: the sprung 1 kg build
+    /// spins up on any slope and the 3 kg one rolls more slowly, and the 3 t and 10 t builds' wheels ring
+    /// at the substep, which speeds their creep (WI 3279).
     #[test]
-    fn a_free_rover_still_rolls_down_a_gentle_slope() {
-        let (_, z4, z12) = on_the_slope(&rover_at(0.3, true), false);
-        let speed = (z4 - z12) / 8.0;
-        assert!(speed > 1e-3, "downhill at {speed:.2e} m/s");
+    fn a_free_sprung_rover_rolls_down_a_gentle_slope_as_a_rigid_one_does() {
+        let downhill = |v: &VoxelCraft| {
+            let (_, z4, z12) = on_the_slope(v, false);
+            (z4 - z12) / 8.0
+        };
+        let rigid = downhill(&rover_at(0.3, true));
+        assert!(rigid > 1e-3, "the rigid slab downhill at {rigid:.3e} m/s");
+        let mut builds: Vec<(String, VoxelCraft)> = shipping_rovers()
+            .into_iter()
+            .map(|(label, v)| (label.to_string(), v))
+            .collect();
+        for kg in SWEEP_KG
+            .into_iter()
+            .filter(|&kg| (10.0..=1e3).contains(&kg))
+        {
+            builds.push((
+                format!("sprung {kg} kg"),
+                scaled(&|s| rover_at(s, false), 0.3, kg),
+            ));
+        }
+        let mut failures = Vec::new();
+        for (label, v) in builds {
+            let speed = downhill(&v);
+            if (speed - rigid).abs() > 0.01 * rigid {
+                failures.push(format!(
+                    "{label}: downhill at {speed:.4e} m/s against the rigid slab's {rigid:.4e}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A free sprung rover runs down a 30 % grade without tumbling (WI 3262): from 1 s on it turns at
+    /// most 0.5 rad/s on each axis, and at 12 s it moves faster than 5 m/s but no faster than the height
+    /// it lost could make it with nothing dissipated.
+    #[test]
+    fn a_free_rover_runs_down_a_steep_grade_upright() {
+        let mut failures = Vec::new();
+        for (label, v) in shipping_rovers() {
+            let (mut y0, mut spin, mut speed, mut drop) = (f64::NAN, DVec3::ZERO, 0.0, 0.0);
+            on_a_grade(&v, 0.3, ROVER_GRAVITY, Run::Free, |t, rover| {
+                let b = &rover.body;
+                if y0.is_nan() {
+                    y0 = b.position.y;
+                }
+                if t >= 1.0 {
+                    spin = spin.max(b.angular_velocity().abs());
+                }
+                speed = b.velocity.length();
+                drop = y0 - b.position.y;
+            });
+            let most = (2.0 * ROVER_GRAVITY * drop).sqrt();
+            if spin.max_element() > 0.5 || speed > most || speed <= 5.0 {
+                failures.push(format!(
+                    "{label}: spin {:.3e} rad/s, at {speed:.3} m/s against {most:.3} m/s from a \
+                     {drop:.3} m drop",
+                    spin.max_element()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A sprung rover's struts stay loaded rolling down a 30 % grade (WI 3262): from 8 s to 12 s each
+    /// axle hangs above its free length by at least a quarter of the static sag (0.25 of the rest
+    /// length). An axle drop stored against the start-of-step hub tops the struts out here.
+    #[test]
+    fn the_struts_stay_loaded_rolling_down_a_steep_grade() {
+        let mut wheels: Vec<(f64, f64)> = Vec::new();
+        on_a_grade(
+            &rover_at(0.3, false),
+            0.3,
+            ROVER_GRAVITY,
+            Run::Free,
+            |t, rover| {
+                if wheels.is_empty() {
+                    wheels = rover
+                        .wheels
+                        .iter()
+                        .map(|w| (f64::NEG_INFINITY, w.rest_length))
+                        .collect();
+                }
+                if t >= 8.0 {
+                    for (most, w) in wheels.iter_mut().zip(&rover.wheels) {
+                        most.0 = most.0.max(w.axle_drop);
+                    }
+                }
+            },
+        );
+        for (i, &(most, rest)) in wheels.iter().enumerate() {
+            let limit = rest - 0.25 * 0.25 * rest;
+            assert!(
+                most < limit,
+                "wheel {i}: axle drop up to {most:.4} m (rest {rest:.4} m, limit {limit:.4} m)"
+            );
+        }
+    }
+
+    /// A rover at full throttle climbs less far up a steeper grade (WI 3262): in 12 s each shipping
+    /// rover's distance up the grade falls strictly from flat to 10 % to 30 %.
+    #[test]
+    fn a_full_throttle_climb_slows_with_the_grade() {
+        let mut failures = Vec::new();
+        for (label, v) in shipping_rovers() {
+            let climbs = [0.0, 0.1, 0.3].map(|g| {
+                let (mut z0, mut z) = (f64::NAN, f64::NAN);
+                on_a_grade(&v, g, ROVER_GRAVITY, Run::Climb, |_, rover| {
+                    if z0.is_nan() {
+                        z0 = rover.body.position.z;
+                    }
+                    z = rover.body.position.z;
+                });
+                z - z0
+            });
+            if !(climbs[0] > climbs[1] && climbs[1] > climbs[2]) {
+                failures.push(format!(
+                    "{label}: {:.1} m flat, {:.1} m at 10 %, {:.1} m at 30 %",
+                    climbs[0], climbs[1], climbs[2]
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// The builds the ride tests read (WI 3179): the coupling sweep, each preset's slab across cell

@@ -241,6 +241,16 @@ fn softer_tire_takes_more_of_the_sag() {
             ..TireSpec::new(0.1)
         };
         let mut rover = station_assembly(SuspensionSpec::new(), tire, &terrain).rover;
+        // Set down with its tires just touching: the fixture's fixed spawn height buries a soft tire's
+        // longer strut, and the launch can tip the chassis onto its hull.
+        rover.body.position.y = rover
+            .wheels
+            .iter()
+            .map(|w| {
+                let hub = rover.body.position + w.mount;
+                terrain.height(hub.x, hub.z) + w.radius + w.rest_length - w.mount.y
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
         for _ in 0..6_000 {
             rover.step(&terrain, DT);
         }
@@ -278,6 +288,124 @@ fn softer_tire_takes_more_of_the_sag() {
     assert!(
         (a_y - b_y).abs() < 0.001,
         "below-floor tires should ride alike: {a_y:.4} vs {b_y:.4} m"
+    );
+}
+
+/// A hanging wheel stays on its droop stop while the chassis is lifted (WI 3262). The stop holds the
+/// axle in the frame it was solved in, the hub's predicted end-of-step height, and the stored drop then
+/// follows the chassis as it was integrated, so after a step the axle hangs below the stop by exactly
+/// the chassis's extra rise over the prediction, `Δv·dt` (2.7 µm at 1 g), not by `v·dt` (2.6 mm at
+/// 5 m/s) as a stop against the start-of-step hub leaves it.
+#[test]
+fn a_lifted_rover_carries_its_wheels_on_the_droop_stops() {
+    let terrain = Terrain {
+        amplitude: 0.0,
+        ..Default::default()
+    };
+    let mut rover = station_assembly(SuspensionSpec::new(), TireSpec::new(0.1), &terrain).rover;
+    rover.body.position.y += 5.0;
+    let weight = rover.gravity
+        * (rover.body.mass + rover.wheels.iter().map(|w| w.unsprung_mass).sum::<f64>());
+    let mut rise = 0.0;
+    for _ in 0..(0.5 / DT).round() as usize {
+        let v0 = rover.body.velocity.y;
+        rover.external_force = DVec3::Y * 2.0 * weight;
+        rover.step(&terrain, DT);
+        rise = (rover.body.velocity.y - v0) * DT;
+    }
+    assert!(
+        rover.body.velocity.y > 4.0 && rise > 1e-6,
+        "lifted at {:.2} m/s, {rise:.3e} m over the prediction",
+        rover.body.velocity.y
+    );
+    for (i, w) in rover.wheels.iter().enumerate() {
+        let stretch = w.axle_drop - (w.rest_length + w.suspension_travel);
+        assert!(
+            (stretch - rise).abs() < 1e-8,
+            "wheel {i} hangs {stretch:.3e} m below its droop stop, against {rise:.3e} m"
+        );
+    }
+}
+
+/// The tires carry the rover's weight across the grade, steadily, while it rolls down a 30 % grade
+/// (WI 3262). From 4 s to 8 s:
+/// - their mean total load is within 1 % of `(M + Σm_u)·g·cos θ` (the chassis mass counts the wheels,
+///   and each axle carries its own unsprung mass). Against the start-of-step hub, the axle's strut spring
+///   would drop `k·v·dt` of each tire's load on a chassis descending at `v`;
+/// - every substep's total is within 25 % of it: a tire that touches on alternate steps, or is damped
+///   on its vertical speed rather than its ground-relative one, hops;
+/// - the tire springs' compression against the ground under each hub carries the load within 2 %: a tire
+///   meeting the ground under the start-of-step hub rides `v·tan θ·dt` high.
+#[test]
+fn the_tires_carry_the_weight_rolling_down_a_steep_grade() {
+    use crate::terrain::Ramp;
+    let angle = 0.3_f64.atan();
+    let terrain = Terrain {
+        amplitude: 0.0,
+        ramp: Some(Ramp {
+            center_x: 0.0,
+            half_width: 1.0e3,
+            start_z: -1.0e3,
+            run: 2.0e3,
+            angle,
+        }),
+        ..Default::default()
+    };
+    let mut rover = station_assembly(SuspensionSpec::new(), TireSpec::new(0.1), &terrain).rover;
+    rover.body.position.y = rover
+        .wheels
+        .iter()
+        .map(|w| {
+            let hub = rover.body.position + w.mount;
+            terrain.height(hub.x, hub.z) + w.radius + w.rest_length - w.mount.y
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    let expected = rover.gravity
+        * angle.cos()
+        * (rover.body.mass + rover.wheels.iter().map(|w| w.unsprung_mass).sum::<f64>());
+    let (mut sum, mut springs, mut n) = (0.0, 0.0, 0);
+    let (mut low, mut high) = (f64::INFINITY, 0.0_f64);
+    for k in 0..(8.0 / DT).round() as usize {
+        rover.step(&terrain, DT);
+        if (k + 1) as f64 * DT < 4.0 {
+            continue;
+        }
+        let r = DMat3::from_quat(rover.body.orientation);
+        // The tire springs' load at each axle's compression against the ground under its hub.
+        springs += rover
+            .wheels
+            .iter()
+            .map(|w| {
+                let hub = rover.body.position + r * w.mount;
+                let k_t = w
+                    .tire_stiffness
+                    .min((TIRE_OMEGA_DT_MAX / DT).powi(2) * w.unsprung_mass);
+                k_t * (terrain.height(hub.x, hub.z) + w.radius - (hub.y - w.axle_drop))
+            })
+            .sum::<f64>();
+        sum += rover.last_total_normal;
+        low = low.min(rover.last_total_normal);
+        high = high.max(rover.last_total_normal);
+        n += 1;
+    }
+    assert!(
+        rover.body.velocity.y < -1.0,
+        "descending at {:.2} m/s",
+        rover.body.velocity.y
+    );
+    let load = sum / n as f64;
+    assert!(
+        (load - expected).abs() < 0.01 * expected,
+        "the tires carry {load:.1} N against {expected:.1} N"
+    );
+    assert!(
+        low > 0.75 * expected && high < 1.25 * expected,
+        "the tire load ranges {low:.1} to {high:.1} N against {expected:.1} N"
+    );
+    let springs = springs / n as f64;
+    assert!(
+        (springs - load).abs() < 0.02 * load,
+        "the tires' compression carries {springs:.1} N against their load {load:.1} N"
     );
 }
 

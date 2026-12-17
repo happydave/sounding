@@ -34,6 +34,11 @@ const ROLLING_FADE_SPEED: f64 = 0.01;
 /// The largest rolling resistance a surface material in content carries (mud, `biome.rs`): the
 /// rover audit sizes the rolling fade's slope at it.
 const AUDIT_ROLLING_RESISTANCE: f64 = 0.25;
+/// `tan θ · sin θ` at the steepest grade the rover audit holds a tire's slope transfer to (WI 3262):
+/// 45°, half again the workshop ramp's 30°. A patch moved `dx` along a grade of angle θ loads the
+/// tire by `k·tan θ·dx`, and the chassis takes `sin θ` of that. The tire damps its ground-relative
+/// rate, so its damper reaches the chassis as `c·sin²θ`, under the same factor.
+const AUDIT_SLOPE_TRANSFER: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// Aerodynamic drag coefficient (N·s²/m²): gives the rover a finite (but high)
 /// top speed of roughly 100 m/s.
 const DRAG: f64 = 0.55;
@@ -511,8 +516,8 @@ impl Rover {
             let ground = terrain.height(hub.x, hub.z);
             let normal = terrain.normal(hub.x, hub.z);
 
-            // The ground normal load `n_ground` (which scales tire grip) and the vertical `support`
-            // force the chassis receives. One contact model — the unsprung-mass quarter-car (WI 631a) —
+            // The ground normal load `n_ground` (which scales tire grip) and the `support` force the
+            // chassis receives. One contact model — the unsprung-mass quarter-car (WI 631a) —
             // for every wheel that has mass; the single series spring is its analytic **massless limit**
             // (`m_unsprung → 0`), used only by hand-built test fixtures and degenerate near-massless
             // stations.
@@ -545,22 +550,28 @@ impl Rover {
                 // stiff no-suspension strut (which simply locks the axle to the chassis, riding on the
                 // tire), and a zero-travel strut are all the *same* code, no stiffness ever launches.
                 // State is stored as a chassis-relative drop so it survives the caller repositioning
-                // the body before stepping.
+                // the body before stepping. The tire's load acts along the ground normal: its vertical
+                // share `ny·n_tire` loads the axle, and its horizontal share reaches the chassis through
+                // the strut guide, so a sprung rover feels a slope as a rigid one does (WI 3262).
                 let m_u = w.unsprung_mass.max(MIN_UNSPRUNG_MASS);
+                let ny = normal.y;
                 let axle_y = hub.y - w.axle_drop;
                 let axle_vy = hub_vel.y - w.axle_drop_vel;
-                let g_ground = ground + w.radius;
+                // The axle is solved to the end of the step, so it meets the ground under the hub's
+                // predicted end-of-step position: on a grade the ground under a moving hub shifts by
+                // `v·tan θ·dt` a step, more than a stiff tire's static compression.
+                let hub_end = hub + hub_vel * dt;
+                let hub_y = hub_end.y;
+                let g_ground = terrain.height(hub_end.x, hub_end.z) + w.radius;
+                // The axle's motion along the ground normal, less its vertical share: the tire damps the
+                // ground-relative compression rate, so rolling along a grade is not damped as a hop.
+                let h_rate = normal.x * hub_vel.x + normal.z * hub_vel.z;
 
                 // Only compliant (sprung) wheels reach the quarter-car; a no-suspension wheel is the
                 // rigid limit handled by the tire-on-body branch above. The tyre damps the unsprung hop
                 // (the strut damps the body bounce). Rate capped to a mass-relative feel ceiling.
-                let tire_contact = axle_y < g_ground;
-                let (k_tire, c_tire) = if tire_contact {
-                    let k = w.tire_stiffness.min((TIRE_OMEGA_DT_MAX / dt).powi(2) * m_u);
-                    (k, 2.0 * TIRE_DAMPING_RATIO * (k * m_u).sqrt())
-                } else {
-                    (0.0, 0.0)
-                };
+                let k_tire = w.tire_stiffness.min((TIRE_OMEGA_DT_MAX / dt).powi(2) * m_u);
+                let c_tire = 2.0 * TIRE_DAMPING_RATIO * (k_tire * m_u).sqrt();
                 // Suspension spring (push-only, preloaded coilover): active only while compressed; a
                 // kinematic droop stop (below) holds the wheel when extended, so the spring never pulls.
                 let (k_susp, c_susp) = if hub.y - axle_y < w.rest_length {
@@ -569,42 +580,65 @@ impl Rover {
                     (0.0, 0.0)
                 };
 
-                // Backward-Euler solve for the axle's vertical velocity. Up-positive axle forces:
-                //   tire    =  k_tire·(g_ground − y) − c_tire·v
-                //   susp    = −k_susp·(rest − hub.y + y) − c_susp·(v − hub_vy)
+                // Backward-Euler solve for the axle's vertical velocity, against the hub's predicted
+                // end-of-step height `hub_y`. Up-positive axle forces:
+                //   tire    =  ny·(k_tire·(g_ground − y) − c_tire·(ny·v + h_rate))
+                //   susp    = −k_susp·(rest − hub_y + y) − c_susp·(v − hub_vy)
                 //   gravity = −m_u·g
-                // ⇒ F(y,v) = A − K·y − C·v; with y_{n+1} = y + dt·v_{n+1} the solve is scalar.
-                let big_k = k_tire + k_susp;
-                let big_c = c_tire + c_susp;
-                let a_const = k_tire * g_ground - k_susp * (w.rest_length - hub.y)
-                    + c_susp * hub_vel.y
-                    - m_u * self.gravity;
+                // ⇒ F(y,v) = A − K·y − C·v; with y_{n+1} = y + dt·v_{n+1} the solve is scalar. The tire
+                // is in contact when the axle solved with it ends inside the ground; otherwise the axle
+                // is solved free. Deciding contact on the start-of-step axle instead makes a stiff tire
+                // rolling down a grade touch on alternate steps.
                 let inv_m = 1.0 / m_u;
-                let denom = 1.0 + dt * inv_m * (big_c + big_k * dt);
-                let axle_vy_new = (axle_vy + dt * inv_m * (a_const - big_k * axle_y)) / denom;
+                let solve = |big_k: f64, big_c: f64, a_const: f64| {
+                    (axle_vy + dt * inv_m * (a_const - big_k * axle_y))
+                        / (1.0 + dt * inv_m * (big_c + big_k * dt))
+                };
+                let a_susp =
+                    -k_susp * (w.rest_length - hub_y) + c_susp * hub_vel.y - m_u * self.gravity;
+                let mut axle_vy_new = solve(
+                    ny * k_tire + k_susp,
+                    ny * ny * c_tire + c_susp,
+                    a_susp + ny * (k_tire * g_ground - c_tire * h_rate),
+                );
+                let tire_contact = axle_y + axle_vy_new * dt < g_ground;
+                if !tire_contact {
+                    axle_vy_new = solve(k_susp, c_susp, a_susp);
+                }
+                let (k_tire, c_tire) = if tire_contact {
+                    (k_tire, c_tire)
+                } else {
+                    (0.0, 0.0)
+                };
                 let mut axle_y_new = axle_y + axle_vy_new * dt;
                 let mut axle_vy_fin = axle_vy_new;
                 // Travel stops bound the axle to `[mount − (rest + travel), mount]`: a droop stop (the
                 // strap takes the hanging load — no tension in free fall) and a bump stop (full
-                // compression — a violent hit can never drive the axle above the mount).
+                // compression — a violent hit can never drive the axle above the mount), against the
+                // hub's predicted end-of-step height, the frame the axle was solved in.
                 let max_drop = w.rest_length + w.suspension_travel;
-                if hub.y - axle_y_new > max_drop {
-                    axle_y_new = hub.y - max_drop;
+                if hub_y - axle_y_new > max_drop {
+                    axle_y_new = hub_y - max_drop;
                     axle_vy_fin = axle_vy_new.max(hub_vel.y); // don't drop faster than the chassis
-                } else if axle_y_new > hub.y {
-                    axle_y_new = hub.y;
+                } else if axle_y_new > hub_y {
+                    axle_y_new = hub_y;
                     axle_vy_fin = axle_vy_new.min(hub_vel.y); // don't rise faster than the chassis
                 }
-                w.axle_drop = hub.y - axle_y_new;
+                w.axle_drop = hub_y - axle_y_new;
                 w.axle_drop_vel = hub_vel.y - axle_vy_fin;
 
-                // Ground load (tyre force) and chassis support (suspension reaction), both push-only,
-                // at the resolved state.
-                let n_tire = (k_tire * (g_ground - axle_y_new) - c_tire * axle_vy_fin).max(0.0);
+                // Ground load (tyre force) and chassis support (suspension reaction plus the tire
+                // load's horizontal share), both push-only, at the resolved state. The horizontal share
+                // is capped as the strut is: a buried or landing tire's spike reaches the chassis no
+                // harder than the massless-limit branch lets it.
+                let n_tire = (k_tire * (g_ground - axle_y_new)
+                    - c_tire * (ny * axle_vy_fin + h_rate))
+                    .max(0.0);
                 let susp_comp = w.rest_length - w.axle_drop;
                 let f_susp =
                     (k_susp * susp_comp + c_susp * (-w.axle_drop_vel)).clamp(0.0, w.max_force);
-                (n_tire, DVec3::Y * f_susp)
+                let guide = (normal - DVec3::Y * ny) * n_tire.min(w.max_force);
+                (n_tire, DVec3::Y * f_susp + guide)
             };
 
             // The ground (tire) load feeds the contact-jitter signal (WI 611): it carries the bump/
@@ -797,7 +831,33 @@ impl Rover {
 
         self.contact_jitter = jitter;
         self.last_total_normal = total_normal;
+        let before = self.body;
         self.body.integrate_wrench(net_force, net_torque, dt);
+        self.rebase_axles(&before, dt);
+    }
+
+    /// Moves each quarter-car axle's drop and drop rate onto the chassis as `step` integrated it from
+    /// `before` (WI 3262). The solve leaves them against the hub's predicted end-of-step height and its
+    /// start-of-step vertical velocity; rebased, the next step reads back the axle's own height and
+    /// velocity, without the chassis's motion over the step counted into them.
+    fn rebase_axles(&mut self, before: &ActiveBody, dt: f64) {
+        let (r0, r1) = (
+            DMat3::from_quat(before.orientation),
+            DMat3::from_quat(self.body.orientation),
+        );
+        let (w0, w1) = (before.angular_velocity(), self.body.angular_velocity());
+        for w in self
+            .wheels
+            .iter_mut()
+            .filter(|w| !w.inert && w.unsprung_mass >= MIN_UNSPRUNG_MASS)
+        {
+            let (arm0, arm1) = (r0 * w.mount, r1 * w.mount);
+            let v0 = (before.velocity + w0.cross(arm0)).y;
+            let v1 = (self.body.velocity + w1.cross(arm1)).y;
+            let predicted = before.position.y + arm0.y + v0 * dt;
+            w.axle_drop += self.body.position.y + arm1.y - predicted;
+            w.axle_drop_vel += v1 - v0;
+        }
     }
 
     /// The hull–terrain contacts this sub-step (WI 634), each `(world_point, unit_normal, penetration)`:
@@ -863,8 +923,8 @@ impl Rover {
     }
 
     /// The rover's couplings at substep `dt` for the assembly-time audit (WI 3121): each live wheel's
-    /// coupling to the chassis and its quarter-car, and the hull contact's coupling (`None` without hull
-    /// points). Reads the rover's sizing; changes nothing.
+    /// coupling to the chassis, its slope transfer and its quarter-car, and the hull contact's coupling
+    /// (`None` without hull points). Reads the rover's sizing; changes nothing.
     pub fn couplings(&self, dt: f64) -> RoverCouplings {
         let body = &self.body;
         let inv = body.inertia.inverse();
@@ -873,6 +933,20 @@ impl Rover {
         // summed, as the contact audit sums a face's vertices.
         let mounts = mounts_inverse_mass(body.mass, inv, live.iter().copied());
         let corner = body.mass / live.len().max(1) as f64;
+        // A tire's load on a grade pushes the chassis sideways or along through the patches.
+        let patches = self
+            .patch_inverse_mass(DVec3::X)
+            .max(self.patch_inverse_mass(DVec3::Z));
+        let slope = |k: f64, c: f64| {
+            coupling(
+                k * AUDIT_SLOPE_TRANSFER,
+                c * AUDIT_SLOPE_TRANSFER,
+                0.0,
+                patches,
+                patches,
+                dt,
+            )
+        };
         let wheels = live
             .iter()
             .map(|w| {
@@ -881,6 +955,7 @@ impl Rover {
                     let ride = (k / corner).sqrt();
                     WheelCoupling {
                         chassis: coupling(k, w.damping, 0.0, mounts, mounts, dt),
+                        slope: slope(k, w.damping),
                         quarter_car: QuarterCar {
                             ride,
                             hop: 0.0,
@@ -893,6 +968,7 @@ impl Rover {
                     let c_t = 2.0 * TIRE_DAMPING_RATIO * (k_t * m_u).sqrt();
                     WheelCoupling {
                         chassis: coupling(w.stiffness, w.damping, 0.0, mounts, mounts, dt),
+                        slope: slope(k_t, c_t),
                         quarter_car: quarter_car(corner, m_u, w.stiffness, w.damping, k_t, c_t),
                     }
                 }
@@ -1156,6 +1232,9 @@ pub enum ContactSite {
 pub struct WheelCoupling {
     /// The strut on the chassis, on the summed inverse mass of every live wheel's mount.
     pub chassis: Coupling,
+    /// The tire's ground spring through a grade's slope to the chassis's horizontal force (WI 3262),
+    /// at the audit's 45° grade, on the larger of the patches' summed inverse masses along X and Z.
+    pub slope: Coupling,
     /// The corner's quarter-car; a strut without an axle has no hop mode (`hop` 0).
     pub quarter_car: QuarterCar,
 }
