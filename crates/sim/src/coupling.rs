@@ -6,8 +6,10 @@
 //! `(h·ω)² + 2·c·Λ·h < 4`. Friction below its knee is a damper of slope `min(slip_damping, μN/ε)` on the
 //! tangential inverse mass. The audit holds every coupling to the sized contact's margins:
 //! `h·ω ≤ CONTACT_OMEGA_DT_MAX`, `c·Λ·h ≤ DAMPING_H_MAX` and the friction's `slope·Λ_t·h ≤ SLIP_BOUND`,
-//! which keep `(h·ω)² + 2·c·Λ·h` at 2.55. Because `Λ` bounds each face's largest eigenvalue from above, a
-//! pass is a guarantee for that face; a failure is not proof of divergence.
+//! which keep `(h·ω)² + 2·c·Λ·h` at 2.55. A stuck pair's tangential spring (WI 3177) is held to the same
+//! `h·ω` on `Λ_t`, so with the friction's damper its mode matches the normal one. Because `Λ` bounds each
+//! face's largest eigenvalue from above, a pass is a guarantee for that face; a failure is not proof of
+//! divergence.
 
 use crate::contact::{
     ContactParams, FaceInverseMass, CONTACT_DAMPING_RATIO, CONTACT_OMEGA_DT_MAX, FRICTION_V_EPS,
@@ -32,6 +34,8 @@ pub struct Coupling {
     pub damping: f64,
     /// The friction's `slope·Λ_t·h`.
     pub slip: f64,
+    /// The stick's `h·√(k_t·Λ_t)`.
+    pub stick: f64,
 }
 
 impl Coupling {
@@ -45,6 +49,7 @@ impl Coupling {
         self.h_omega <= CONTACT_OMEGA_DT_MAX * (1.0 + TOLERANCE)
             && self.damping <= DAMPING_H_MAX * (1.0 + TOLERANCE)
             && self.slip <= SLIP_BOUND * (1.0 + TOLERANCE)
+            && self.stick <= CONTACT_OMEGA_DT_MAX * (1.0 + TOLERANCE)
     }
 }
 
@@ -52,13 +57,15 @@ impl std::fmt::Display for Coupling {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "h·ω {:.4} (≤ {}), c·Λ·h {:.4} (≤ {}), slip {:.4} (≤ {}), stability {:.4}",
+            "h·ω {:.4} (≤ {}), c·Λ·h {:.4} (≤ {}), slip {:.4} (≤ {}), stick {:.4} (≤ {}), stability {:.4}",
             self.h_omega,
             CONTACT_OMEGA_DT_MAX,
             self.damping,
             DAMPING_H_MAX,
             self.slip,
             SLIP_BOUND,
+            self.stick,
+            CONTACT_OMEGA_DT_MAX,
             self.stability()
         )
     }
@@ -73,13 +80,19 @@ fn slip_slope(params: &ContactParams, load: f64) -> f64 {
 }
 
 /// A spring-damper of stiffness `k` and damping `c` on inverse masses `normal` and `tangential`, with
-/// friction of slope `slope`, at substep `h`.
+/// friction of slope `slope` and no stick, at substep `h`.
 pub fn coupling(k: f64, c: f64, slope: f64, normal: f64, tangential: f64, h: f64) -> Coupling {
     Coupling {
         h_omega: h * (k * normal).sqrt(),
         damping: c * normal * h,
         slip: slope * tangential * h,
+        stick: 0.0,
     }
+}
+
+/// `h·√(k_t·Λ_t)` for a stick of stiffness `k_t` on tangential inverse mass `tangential`.
+fn stick(k_t: f64, tangential: f64, h: f64) -> f64 {
+    h * (k_t * tangential).sqrt()
 }
 
 /// A body of `mass` on a static partner (ground, an obstacle) through `params`, under `gravity`, at
@@ -92,14 +105,17 @@ pub fn body_coupling(
     h: f64,
 ) -> Coupling {
     let load = mass * gravity / inverse.points.max(1) as f64;
-    coupling(
-        params.normal_stiffness,
-        params.normal_damping,
-        slip_slope(params, load),
-        inverse.normal,
-        inverse.tangential,
-        h,
-    )
+    Coupling {
+        stick: stick(params.stick_stiffness, inverse.tangential, h),
+        ..coupling(
+            params.normal_stiffness,
+            params.normal_damping,
+            slip_slope(params, load),
+            inverse.normal,
+            inverse.tangential,
+            h,
+        )
+    }
 }
 
 /// Two movable bodies through their pair `params`: the relative motion sees both inverse masses, summed.
@@ -113,14 +129,17 @@ pub fn pair_coupling(
     h: f64,
 ) -> Coupling {
     let points = a.points.min(b.points).max(1) as f64;
-    coupling(
-        params.normal_stiffness,
-        params.normal_damping,
-        slip_slope(params, heavier_mass * gravity / points),
-        a.normal + b.normal,
-        a.tangential + b.tangential,
-        h,
-    )
+    Coupling {
+        stick: stick(params.stick_stiffness, a.tangential + b.tangential, h),
+        ..coupling(
+            params.normal_stiffness,
+            params.normal_damping,
+            slip_slope(params, heavier_mass * gravity / points),
+            a.normal + b.normal,
+            a.tangential + b.tangential,
+            h,
+        )
+    }
 }
 
 /// A quarter-car's undamped modes and its ride (heave) mode's damping ratio.

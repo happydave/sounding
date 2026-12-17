@@ -1,5 +1,5 @@
 use super::*;
-use crate::contact::face_inverse_mass;
+use crate::contact::{face_inverse_mass, pair_contact, sized_contact};
 use crate::voxel::{Material, Voxel, VoxelCraft};
 use glam::IVec3;
 
@@ -69,13 +69,14 @@ fn the_stability_group_is_the_step_maps_bound() {
     }
 }
 
-/// Each margin fails on its own, at the bound plus 1 %; the three bounds together pass; NaN fails.
+/// Each margin fails on its own, at the bound plus 1 %; the four bounds together pass; NaN fails.
 #[test]
 fn each_margin_fails_alone() {
     let at = Coupling {
         h_omega: CONTACT_OMEGA_DT_MAX,
         damping: DAMPING_H_MAX,
         slip: SLIP_BOUND,
+        stick: CONTACT_OMEGA_DT_MAX,
     };
     assert!(at.passes(), "{at}");
     let over = [
@@ -92,6 +93,10 @@ fn each_margin_fails_alone() {
             ..at
         },
         Coupling {
+            stick: 1.01 * CONTACT_OMEGA_DT_MAX,
+            ..at
+        },
+        Coupling {
             h_omega: f64::NAN,
             ..at
         },
@@ -101,6 +106,10 @@ fn each_margin_fails_alone() {
         },
         Coupling {
             slip: f64::NAN,
+            ..at
+        },
+        Coupling {
+            stick: f64::NAN,
             ..at
         },
     ];
@@ -163,4 +172,36 @@ fn the_default_contact_fails_on_a_light_cube() {
         let c = body_coupling(&ContactParams::default(), &inv, m, 9.81, h);
         assert!(!c.passes() && c.stability() > 4.0, "h {h}: {c}");
     }
+}
+
+/// A sized contact's stick (WI 3177) sits on the `h·ω` bound, on one body and as a pair of two, and a
+/// stiffer stick fails while every other margin holds.
+#[test]
+fn a_sized_stick_sits_on_the_bound_and_a_stiffer_one_fails() {
+    let v = block(2, Material::COMPOSITE, 1.0);
+    let m = v.mass_properties().expect("mass").mass;
+    let inv = face_inverse_mass(m, &v).expect("sizable");
+    let h = 0.004;
+    let own = sized_contact(&inv, h);
+    let pair = pair_contact(&own, &own);
+    for (label, c) in [
+        ("on the ground", body_coupling(&own, &inv, m, 9.81, h)),
+        ("as a pair", pair_coupling(&pair, &inv, &inv, m, 9.81, h)),
+    ] {
+        assert!(
+            (c.stick - CONTACT_OMEGA_DT_MAX).abs() <= 1e-12,
+            "{label}: stick {}",
+            c.stick
+        );
+        assert!(c.passes(), "{label}: {c}");
+    }
+    let stiffer = ContactParams {
+        stick_stiffness: 1.1 * own.stick_stiffness,
+        ..own
+    };
+    let c = body_coupling(&stiffer, &inv, m, 9.81, h);
+    assert!(
+        !c.passes() && c.h_omega <= CONTACT_OMEGA_DT_MAX * (1.0 + 1e-9),
+        "a stiffer stick: {c}"
+    );
 }

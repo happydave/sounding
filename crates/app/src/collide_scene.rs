@@ -5,9 +5,10 @@
 //! pile of **debris** fragments that fall and settle on each other. Each active substep this scene
 //! composes, for every body, gravity + the craft↔ground penalty wrench
 //! (`sounding_sim::contact::ground_contact_wrench`) + the pairwise craft↔craft wrench
-//! (`body_contact_wrench`, WI 593), then integrates each `ActiveBody` — so the same penalty
-//! response resolves resting, sliding, head-on impact, and stacking. `R` resets the scene; the
-//! HUD shows the closing speed, the projectile↔target separation, and a RESTING flag.
+//! (`body_contact_wrench_stuck`, WI 593; with static friction, WI 3177), then integrates each
+//! `ActiveBody` — so the same penalty response resolves resting, sliding, head-on impact, and
+//! stacking. `R` resets the scene; the HUD shows the closing speed, the projectile↔target
+//! separation, and a RESTING flag.
 //!
 //! Fixture loading (WI 843): `-- collide [projectile] [target]` swaps either slot's procedural
 //! 2³ cube for a saved craft (see [`crate::harness_fixture`]; `-` keeps a slot's default), so
@@ -29,10 +30,12 @@ use sounding_sim::collision::{
     craft_bounds, craft_collision_shape, ground_half_space, Bounds, CollisionShape,
 };
 use sounding_sim::contact::{
-    body_contact, body_contact_wrench, ground_contact_wrench, pair_contact, ContactParams,
+    body_contact, body_contact_wrench_stuck, ground_contact_wrench, pair_contact, Anchor,
+    ContactParams,
 };
 use sounding_sim::sim::CentralBody;
 use sounding_sim::voxel::{Material, Voxel, VoxelCraft};
+use std::collections::HashMap;
 
 use crate::floating_origin::{AnchorCamera, FloatingOriginPlugin, WorldPlacement};
 use crate::harness_fixture::{fixture_arg, rest_height, slot_name, Fixture};
@@ -96,6 +99,8 @@ struct CollideWorld {
     accumulator: f64,
     /// Whether the projectile is being accelerated this step (SPACE held).
     thrust: bool,
+    /// Each stuck pair `(i, j)`'s static-friction anchor (WI 3177).
+    anchors: HashMap<(usize, usize), Anchor>,
 }
 
 /// A solid cube of side `n` cells (1 m each) of the given material, centred-on-cell-corner like
@@ -164,6 +169,7 @@ impl CollideWorld {
             ground: ground_half_space(surface),
             accumulator: 0.0,
             thrust: false,
+            anchors: HashMap::new(),
         }
     }
 
@@ -183,6 +189,7 @@ impl CollideWorld {
         }
         self.accumulator = 0.0;
         self.thrust = false;
+        self.anchors.clear();
     }
 
     /// Body `i`'s contact with the ground.
@@ -213,15 +220,29 @@ impl CollideWorld {
         if self.thrust {
             acc[0].0 += DVec3::new(self.colliders[0].body.mass * PROJECTILE_ACCEL, 0.0, 0.0);
         }
-        // Pairwise craft↔craft (equal-and-opposite).
+        // Pairwise craft↔craft (equal-and-opposite), each pair keeping its static-friction anchor.
         for i in 0..n {
             for j in (i + 1)..n {
                 let a = &self.colliders[i];
                 let b = &self.colliders[j];
                 let pair = self.pair_contact(i, j);
-                let ((fa, ta), (fb, tb)) = body_contact_wrench(
-                    &a.body, &a.shape, a.bounds, a.com, &b.body, &b.shape, b.bounds, b.com, &pair,
+                let mut anchor = self.anchors.get(&(i, j)).copied();
+                let ((fa, ta), (fb, tb)) = body_contact_wrench_stuck(
+                    &a.body,
+                    &a.shape,
+                    a.bounds,
+                    a.com,
+                    &b.body,
+                    &b.shape,
+                    b.bounds,
+                    b.com,
+                    &pair,
+                    &mut anchor,
                 );
+                match anchor {
+                    Some(held) => self.anchors.insert((i, j), held),
+                    None => self.anchors.remove(&(i, j)),
+                };
                 acc[i].0 += fa;
                 acc[i].1 += ta;
                 acc[j].0 += fb;
@@ -656,20 +677,28 @@ mod tests {
         }
     }
 
-    /// The debris pile no longer rocks (WI 3121): from 4 s every pile cube's angular velocity stays
-    /// within 0.005 rad/s on each axis, and the bottom cube keeps still. The upper two still creep on
-    /// the stack (WI 3177), held here to a guard.
+    /// The debris pile keeps still from 4 s: its upper cubes, each resting off-centre on the one below,
+    /// hold on their pairs' static friction instead of creeping (WI 3177).
     #[test]
-    fn the_pile_does_not_rock() {
+    fn the_pile_keeps_still() {
         let mut world = CollideWorld::new(&CollideFixtures::default());
         let (probes, _) = settle(&mut world, 14.0, 4.0);
         for (i, p) in probes.iter().enumerate().skip(2) {
-            let spin = p.spin.max_element();
-            assert!(spin <= 5e-3, "pile cube {i} turning at {} rad/s", p.spin);
+            p.assert_still(&format!("pile cube {i}"));
         }
-        probes[2].assert_still("bottom pile cube");
-        for (i, p) in probes.iter().enumerate().skip(3) {
-            assert!(p.speed <= 0.03, "pile cube {i} creeping at {} m/s", p.speed);
-        }
+    }
+
+    /// The pile's resting pairs hold anchors, and a reset drops them with the bodies' state.
+    #[test]
+    fn a_reset_clears_the_piles_anchors() {
+        let mut world = CollideWorld::new(&CollideFixtures::default());
+        settle(&mut world, 4.0, 4.0);
+        assert!(
+            world.anchors.keys().any(|&(i, _)| i >= 2),
+            "no pile pair anchored: {:?}",
+            world.anchors.keys().collect::<Vec<_>>()
+        );
+        world.reset();
+        assert!(world.anchors.is_empty());
     }
 }

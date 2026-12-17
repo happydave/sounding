@@ -1415,6 +1415,7 @@ mod coupling_audit {
                         h_omega: ROVER_SUBSTEP_DT * wheel.quarter_car.hop,
                         damping: 0.0,
                         slip: 0.0,
+                        stick: 0.0,
                     };
                     audit.check(&format!("{label} wheel {i} hop"), m, hop);
                     let zeta = wheel.quarter_car.heave_zeta;

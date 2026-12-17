@@ -401,8 +401,8 @@ fn slip_damping_caps_friction_at_low_slip_only() {
 }
 
 /// The sized contact (WI 3121) puts a face's normal mode at `ω_c`, critically damped, and its friction
-/// cap at the slip bound: `k·Λ_n = ω²`, `c·Λ_n = 2ω`, `slip·Λ_t = 2ω`, for a 1 m 2³ block whose Λ
-/// `face_inverse_mass_matches_a_hand_sum` pins.
+/// cap at the slip bound: `k·Λ_n = ω²`, `c·Λ_n = 2ω`, `slip·Λ_t = 2ω`, and its stick at `k_t·Λ_t = ω²`
+/// (WI 3177), for a 1 m 2³ block whose Λ `face_inverse_mass_matches_a_hand_sum` pins.
 #[test]
 fn the_sized_contact_puts_each_face_at_the_contact_frequency() {
     let mut v = VoxelCraft::new(1.0);
@@ -424,6 +424,7 @@ fn the_sized_contact_puts_each_face_at_the_contact_frequency() {
         (p.normal_stiffness * inverse.normal, w * w, "k·Λ_n"),
         (p.normal_damping * inverse.normal, 2.0 * w, "c·Λ_n"),
         (p.slip_damping * inverse.tangential, 2.0 * w, "slip·Λ_t"),
+        (p.stick_stiffness * inverse.tangential, w * w, "k_t·Λ_t"),
     ] {
         assert!(
             (got - want).abs() < 1e-12 * want,
@@ -446,7 +447,8 @@ fn the_contact_frequency_is_capped_at_long_steps() {
     assert!((contact_omega(0.01) - 56.0).abs() < 1e-12);
 }
 
-/// A pair takes each rate's series value; an infinite side (a static partner) leaves the other's.
+/// A pair takes each rate's series value; an infinite side (a static partner) leaves the other's, and a
+/// side without a stick leaves the pair none.
 #[test]
 fn a_pair_contact_is_the_series_value_of_its_two() {
     let a = ContactParams {
@@ -454,28 +456,41 @@ fn a_pair_contact_is_the_series_value_of_its_two() {
         normal_damping: 6.0,
         friction: 0.8,
         slip_damping: 12.0,
+        stick_stiffness: 6.0,
     };
     let b = ContactParams {
         normal_stiffness: 6.0,
         normal_damping: 3.0,
         friction: 0.5,
         slip_damping: 4.0,
+        stick_stiffness: 3.0,
     };
     let p = pair_contact(&a, &b);
     assert!((p.normal_stiffness - 2.0).abs() < 1e-12, "{p:?}");
     assert!((p.normal_damping - 2.0).abs() < 1e-12, "{p:?}");
     assert!((p.slip_damping - 3.0).abs() < 1e-12, "{p:?}");
+    assert!((p.stick_stiffness - 2.0).abs() < 1e-12, "{p:?}");
     assert_eq!(p.friction, 0.5);
     let wall = ContactParams {
         normal_stiffness: f64::INFINITY,
         normal_damping: f64::INFINITY,
         friction: 0.8,
         slip_damping: f64::INFINITY,
+        stick_stiffness: f64::INFINITY,
     };
     let q = pair_contact(&a, &wall);
     assert_eq!(
-        (q.normal_stiffness, q.normal_damping, q.slip_damping),
-        (3.0, 6.0, 12.0)
+        (
+            q.normal_stiffness,
+            q.normal_damping,
+            q.slip_damping,
+            q.stick_stiffness
+        ),
+        (3.0, 6.0, 12.0, 6.0)
+    );
+    assert_eq!(
+        pair_contact(&a, &ContactParams::default()).stick_stiffness,
+        0.0
     );
 }
 
@@ -508,4 +523,206 @@ fn the_sized_contact_passes_the_audit_on_a_light_cube() {
         let c = body_coupling(&body_contact(m, &v, h), &inverse, m, 9.81, h);
         assert!(c.passes(), "h {h}: {c}");
     }
+}
+
+/// Two 1 m composite cubes on the sized pair contact: B with its CoM at (0, 0.5, 0), A on it pressed in
+/// by `d`.
+struct Stack {
+    a: ActiveBody,
+    b: ActiveBody,
+    shape: CollisionShape,
+    bounds: Option<Bounds>,
+    com: DVec3,
+    params: ContactParams,
+}
+
+impl Stack {
+    fn new(d: f64) -> Self {
+        let craft = unit_craft();
+        let mp = craft.mass_properties().unwrap();
+        let own = body_contact(mp.mass, &craft, 0.004);
+        Self {
+            a: ActiveBody::new(
+                DVec3::new(0.0, 1.5 - d, 0.0),
+                DVec3::ZERO,
+                mp.mass,
+                mp.inertia,
+            ),
+            b: ActiveBody::new(DVec3::new(0.0, 0.5, 0.0), DVec3::ZERO, mp.mass, mp.inertia),
+            shape: craft_collision_shape(&craft),
+            bounds: craft_bounds(&craft),
+            com: mp.center_of_mass,
+            params: pair_contact(&own, &own),
+        }
+    }
+
+    /// The stuck wrench with A at `a` and contact `params`, `anchor` in and out.
+    fn stuck(
+        &self,
+        a: &ActiveBody,
+        params: &ContactParams,
+        anchor: &mut Option<Anchor>,
+    ) -> (Wrench, Wrench) {
+        let (s, bd, c) = (&self.shape, self.bounds, self.com);
+        body_contact_wrench_stuck(a, s, bd, c, &self.b, s, bd, c, params, anchor)
+    }
+
+    /// `body_contact_wrench` with A at `a` and contact `params`.
+    fn plain(&self, a: &ActiveBody, params: &ContactParams) -> (Wrench, Wrench) {
+        let (s, bd, c) = (&self.shape, self.bounds, self.com);
+        body_contact_wrench(a, s, bd, c, &self.b, s, bd, c, params)
+    }
+}
+
+/// An anchor reads each point's slip: none at its own pose or when both bodies move together, `d` at
+/// every point after A translates by `d`, and the turned lever after A turns about its CoM. The two
+/// bodies are turned differently when anchored, so the anchor's relative rotation is not the identity.
+#[test]
+fn an_anchor_reads_how_far_a_point_has_slipped() {
+    let Stack { mut a, mut b, .. } = Stack::new(0.001);
+    a.orientation = DQuat::from_rotation_x(0.3);
+    b.orientation = DQuat::from_rotation_z(0.2);
+    let anchor = Anchor::new(&a, &b);
+    let points = [DVec3::new(0.5, 1.0, 0.5), DVec3::new(-0.5, 1.0, 0.2)];
+    for p in points {
+        assert!(anchor.slip(&a, &b, p).length() < 1e-12, "at its pose");
+    }
+    let d = DVec3::new(0.003, -0.001, 0.002);
+    let mut moved = a;
+    moved.position += d;
+    for p in points {
+        assert!(
+            (anchor.slip(&moved, &b, p) - d).length() < 1e-12,
+            "translated"
+        );
+    }
+    let turn = DQuat::from_rotation_y(0.01);
+    let mut turned = a;
+    turned.orientation = turn * a.orientation;
+    for p in points {
+        let lever = p - a.position;
+        let want = lever - turn.inverse() * lever;
+        let got = anchor.slip(&turned, &b, p);
+        assert!(
+            (got - want).length() < 1e-12,
+            "turned: {got} against {want}"
+        );
+    }
+    let carry = DQuat::from_rotation_z(0.2);
+    let shift = DVec3::new(4.0, -2.0, 1.0);
+    let (mut a2, mut b2) = (a, b);
+    for body in [&mut a2, &mut b2] {
+        body.position = carry * body.position + shift;
+        body.orientation = carry * body.orientation;
+    }
+    for p in points {
+        let q = carry * p + shift;
+        assert!(anchor.slip(&a2, &b2, q).length() < 1e-9, "carried together");
+    }
+}
+
+/// A stuck pair holds a tangential displacement on its springs: at rest, A moved `dx` from its anchor
+/// (and pressed `dy` deeper, which the stick leaves to the normal spring) feels `−n·k_t·dx` along x and
+/// the plain normal force, B the reaction, and the anchor is kept. A first touch anchors where the pair
+/// is, with no stored spring.
+#[test]
+fn a_stuck_pair_holds_a_load_inside_its_cone() {
+    let d = 0.001;
+    let stack = Stack::new(d);
+    let params = stack.params;
+    let held = Anchor::new(&stack.a, &stack.b);
+    let (dx, dy) = (1e-5, 2e-4);
+    let mut shifted = stack.a;
+    shifted.position += DVec3::new(dx, -dy, 0.0);
+    let mut anchor = Some(held);
+    let ((fa, _), (fb, _)) = stack.stuck(&shifted, &params, &mut anchor);
+    let ((plain, _), _) = stack.plain(&shifted, &params);
+    assert!(
+        (fa.y - plain.y).abs() <= 1e-9 * plain.y,
+        "normal force {} N, plain {} N",
+        fa.y,
+        plain.y
+    );
+    let points = (plain.y / (params.normal_stiffness * (d + dy))).round();
+    assert!(points >= 4.0, "{points} contact points");
+    let want = -points * params.stick_stiffness * dx;
+    assert!(
+        (fa.x - want).abs() <= 1e-9 * want.abs(),
+        "stick force {} N, want {want} N",
+        fa.x
+    );
+    assert!(want.abs() <= params.friction * fa.y, "inside the cone");
+    assert_eq!(fb, -fa, "equal and opposite");
+    assert_eq!(anchor, Some(held), "the anchor holds");
+
+    let mut fresh = None;
+    let ((first, _), _) = stack.stuck(&stack.a, &params, &mut fresh);
+    assert_eq!(fresh, Some(held), "a first touch anchors here");
+    assert!(
+        first.x.abs() < 1e-6,
+        "no stored spring on a first touch: {} N",
+        first.x
+    );
+}
+
+/// Past its cone the pair slips: the wrench is the regularised law's, bit for bit, and the anchor moves
+/// to where the pair is.
+#[test]
+fn a_stuck_pair_slips_past_its_cone() {
+    let d = 0.001;
+    let stack = Stack::new(d);
+    let params = stack.params;
+    let held = Anchor::new(&stack.a, &stack.b);
+    let limit = params.friction * params.normal_stiffness * d / params.stick_stiffness;
+    let mut shifted = stack.a;
+    shifted.position.x += 2.0 * limit;
+    shifted.velocity = DVec3::new(0.02, 0.0, 0.01);
+    let mut anchor = Some(held);
+    let got = stack.stuck(&shifted, &params, &mut anchor);
+    assert_eq!(
+        got,
+        stack.plain(&shifted, &params),
+        "slips on the regularised law"
+    );
+    assert_ne!(got.0 .0.x, 0.0, "friction acts");
+    assert_eq!(
+        anchor,
+        Some(Anchor::new(&shifted, &stack.b)),
+        "re-anchored where it is"
+    );
+}
+
+/// Without a stick the stuck wrench is `body_contact_wrench`, bit for bit, and holds no anchor.
+#[test]
+fn an_unanchored_pair_is_unchanged() {
+    let stack = Stack::new(0.002);
+    let mut a = stack.a;
+    a.velocity = DVec3::new(0.003, -0.01, 0.0005);
+    let held = Anchor::new(&a, &stack.b);
+    for (label, params) in [
+        (
+            "no stick",
+            ContactParams {
+                stick_stiffness: 0.0,
+                ..stack.params
+            },
+        ),
+        ("uncapped friction", ContactParams::default()),
+    ] {
+        let mut anchor = Some(held);
+        let got = stack.stuck(&a, &params, &mut anchor);
+        assert_eq!(got, stack.plain(&a, &params), "{label}");
+        assert_ne!(got.0 .0, DVec3::ZERO, "{label}: in contact");
+        assert_eq!(anchor, None, "{label}: no anchor");
+    }
+}
+
+/// A pair with no contact force drops its anchor.
+#[test]
+fn a_separated_pair_drops_its_anchor() {
+    let stack = Stack::new(-0.01);
+    let mut anchor = Some(Anchor::new(&stack.a, &stack.b));
+    let ((fa, _), _) = stack.stuck(&stack.a, &stack.params, &mut anchor);
+    assert_eq!(fa, DVec3::ZERO);
+    assert_eq!(anchor, None);
 }

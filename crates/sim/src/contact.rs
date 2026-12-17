@@ -34,6 +34,10 @@ pub struct ContactParams {
     /// an explicit substep: on a resting body it reverses every step and the body creeps (WI 3067).
     /// Uncapped (infinite) by default.
     pub slip_damping: f64,
+    /// Per-point stiffness of a stuck pair's tangential anchor, N/m (WI 3177): a pair whose friction
+    /// holds keeps its slip on this spring and `slip_damping` instead of creeping. 0 (no stick) by
+    /// default; only [`body_contact_wrench_stuck`] reads it.
+    pub stick_stiffness: f64,
 }
 
 impl Default for ContactParams {
@@ -43,6 +47,7 @@ impl Default for ContactParams {
             normal_damping: 8.0e4,
             friction: 0.8,
             slip_damping: f64::INFINITY,
+            stick_stiffness: 0.0,
         }
     }
 }
@@ -187,7 +192,8 @@ pub fn contact_omega(dt: f64) -> f64 {
 /// The contact sized to a body's `inverse` mass at substep `dt` (WI 3121): per point
 /// `k = ω²/Λ_n` and `c = 2ζω/Λ_n`, so the stiffest normal mode of a face is at most `ω` and critically
 /// damped, and friction's slope capped at `2ζω/Λ_t`, so a face corrects at most [`SLIP_BOUND`] of its
-/// slip per substep.
+/// slip per substep. A stuck pair's tangential spring is `ω²/Λ_t` (WI 3177), so with that damper the
+/// tangential mode matches the normal one.
 pub fn sized_contact(inverse: &FaceInverseMass, dt: f64) -> ContactParams {
     let omega = contact_omega(dt);
     ContactParams {
@@ -195,6 +201,7 @@ pub fn sized_contact(inverse: &FaceInverseMass, dt: f64) -> ContactParams {
         normal_damping: 2.0 * CONTACT_DAMPING_RATIO * omega / inverse.normal,
         friction: ContactParams::default().friction,
         slip_damping: 2.0 * CONTACT_DAMPING_RATIO * omega / inverse.tangential,
+        stick_stiffness: omega * omega / inverse.tangential,
     }
 }
 
@@ -208,8 +215,8 @@ pub fn body_contact(mass: f64, voxels: &VoxelCraft, dt: f64) -> ContactParams {
 
 /// The contact between two bodies with contacts `a` and `b`: each rate's series value. The pair's
 /// relative motion sees both bodies' inverse masses, so with `k_a·Λ_a = k_b·Λ_b = ω²` the series
-/// stiffness on `Λ_a + Λ_b` is `ω²` again (and the same for the damping and the friction cap). An
-/// infinite side (a static partner) leaves the other's.
+/// stiffness on `Λ_a + Λ_b` is `ω²` again (and the same for the damping, the friction cap and the
+/// stick). An infinite side (a static partner) leaves the other's; a side with no stick leaves none.
 pub fn pair_contact(a: &ContactParams, b: &ContactParams) -> ContactParams {
     let series = |x: f64, y: f64| 1.0 / (1.0 / x + 1.0 / y);
     ContactParams {
@@ -217,6 +224,7 @@ pub fn pair_contact(a: &ContactParams, b: &ContactParams) -> ContactParams {
         normal_damping: series(a.normal_damping, b.normal_damping),
         friction: a.friction.min(b.friction),
         slip_damping: series(a.slip_damping, b.slip_damping),
+        stick_stiffness: series(a.stick_stiffness, b.stick_stiffness),
     }
 }
 
@@ -231,6 +239,26 @@ fn penalty_contact_force(
     v_rel: DVec3,
     params: &ContactParams,
 ) -> Option<DVec3> {
+    point_force(normal, depth, v_rel, params).map(|p| p.normal + p.friction)
+}
+
+/// One contact point's penalty force on body A, by part: `normal` is the normal force,
+/// `friction` the regularised Coulomb friction, `pressure` the normal force's magnitude and
+/// `slip_velocity` the tangential relative velocity.
+struct PointForce {
+    normal: DVec3,
+    friction: DVec3,
+    pressure: f64,
+    slip_velocity: DVec3,
+}
+
+/// [`penalty_contact_force`] by part; `None` when the normal magnitude is non-positive.
+fn point_force(
+    normal: DVec3,
+    depth: f64,
+    v_rel: DVec3,
+    params: &ContactParams,
+) -> Option<PointForce> {
     let vn = v_rel.dot(normal);
     // Spring (penetration) plus damping (resisting approach when `vn < 0`). The damping
     // magnitude is **clamped to the spring force** so it cannot exceed `k·depth`: at first
@@ -254,7 +282,103 @@ fn penalty_contact_force(
     if f_t.length() > params.slip_damping * v_t.length() {
         f_t = -params.slip_damping * v_t;
     }
-    Some(f_normal + f_t)
+    Some(PointForce {
+        normal: f_normal,
+        friction: f_t,
+        pressure: fn_mag,
+        slip_velocity: v_t,
+    })
+}
+
+/// Where a stuck pair contact holds (WI 3177): body A's centre-of-mass frame in body B's, as it was
+/// when the pair last stuck. A contact point's slip is how far A's material point there has moved
+/// relative to B since then, so the anchor needs no identity for the manifold's points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    offset: DVec3,
+    rotation: DQuat,
+}
+
+impl Anchor {
+    /// The pair's relative pose now.
+    pub fn new(a: &ActiveBody, b: &ActiveBody) -> Self {
+        let into_b = b.orientation.inverse();
+        Self {
+            offset: into_b * (a.position - b.position),
+            rotation: into_b * a.orientation,
+        }
+    }
+
+    /// The displacement, since this anchor, of A's material point now at world `point`, relative to B.
+    pub fn slip(&self, a: &ActiveBody, b: &ActiveBody, point: DVec3) -> DVec3 {
+        let local = a.orientation.inverse() * (point - a.position);
+        point - (b.position + b.orientation * (self.offset + self.rotation * local))
+    }
+}
+
+/// [`body_contact_wrench`] with static friction (WI 3177), for a caller that keeps the pair's
+/// `anchor` between substeps. Each contact point's tangential force is the anchor's spring and the
+/// slip damper, `−k_t·slip_t − slip_damping·v_t`, while the pair's total stays inside Coulomb
+/// (`Σ|f_t| ≤ μ·ΣN`), and the anchor is kept. A pair past its cone slips on the regularised
+/// friction this substep and re-anchors where it is, so a sliding pair carries no stored spring.
+/// The anchor is dropped when the pair has no contact force. Without a stick (`stick_stiffness`
+/// 0 or an uncapped `slip_damping`) this is [`body_contact_wrench`], and holds no anchor.
+#[allow(clippy::too_many_arguments)]
+pub fn body_contact_wrench_stuck(
+    a: &ActiveBody,
+    shape_a: &CollisionShape,
+    bounds_a: Option<Bounds>,
+    dry_com_a: DVec3,
+    b: &ActiveBody,
+    shape_b: &CollisionShape,
+    bounds_b: Option<Bounds>,
+    dry_com_b: DVec3,
+    params: &ContactParams,
+    anchor: &mut Option<Anchor>,
+) -> (Wrench, Wrench) {
+    if params.stick_stiffness <= 0.0 || !params.slip_damping.is_finite() {
+        *anchor = None;
+        return body_contact_wrench(
+            a, shape_a, bounds_a, dry_com_a, b, shape_b, bounds_b, dry_com_b, params,
+        );
+    }
+    let a_pose = shape_pose(a, dry_com_a);
+    let b_pose = shape_pose(b, dry_com_b);
+    let cs: Vec<ContactPoint> = contacts(shape_a, a_pose, bounds_a, shape_b, b_pose, bounds_b, 0.0);
+    let here = Anchor::new(a, b);
+    let held = anchor.unwrap_or(here);
+    let mut points = Vec::with_capacity(cs.len());
+    let mut pressure = 0.0;
+    let mut demand = 0.0;
+    for c in &cs {
+        let v_rel = point_velocity(a, c.point) - point_velocity(b, c.point);
+        if let Some(p) = point_force(c.normal, c.depth, v_rel, params) {
+            let slip = held.slip(a, b, c.point);
+            let slip_t = slip - slip.dot(c.normal) * c.normal;
+            let stick = -params.stick_stiffness * slip_t - params.slip_damping * p.slip_velocity;
+            pressure += p.pressure;
+            demand += stick.length();
+            points.push((c.point, p, stick));
+        }
+    }
+    let stuck = demand <= params.friction * pressure;
+    *anchor = match (points.is_empty(), stuck) {
+        (true, _) => None,
+        (false, true) => Some(held),
+        (false, false) => Some(here),
+    };
+    let mut force_a = DVec3::ZERO;
+    let mut torque_a = DVec3::ZERO;
+    let mut force_b = DVec3::ZERO;
+    let mut torque_b = DVec3::ZERO;
+    for (point, p, stick) in points {
+        let f = p.normal + if stuck { stick } else { p.friction };
+        force_a += f;
+        torque_a += (point - a.position).cross(f);
+        force_b -= f;
+        torque_b += (point - b.position).cross(-f);
+    }
+    ((force_a, torque_a), (force_b, torque_b))
 }
 
 /// World pose `(position, orientation)` that places `body`'s lattice-frame collision shape so
