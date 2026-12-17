@@ -1384,6 +1384,7 @@ mod coupling_audit {
     use super::*;
     use crate::coupling_sweep::{scaled, Audit, SWEEP_KG};
     use crate::editor::WheelPreset;
+    use crate::rest_probe::RestProbe;
     use sounding_sim::contact::{face_inverse_mass, shape_vertices, vertices_inverse_mass};
     use sounding_sim::coupling::{body_coupling, pair_coupling, Coupling, HEAVE_ZETA_MIN};
     use sounding_sim::rover::tire_sag_share;
@@ -1588,13 +1589,105 @@ mod coupling_audit {
                     couplings.hull.expect("hull points"),
                 );
                 audit.check(&format!("{label} tire grip"), m, couplings.grip);
+                audit.check(&format!("{label} brake hold"), m, couplings.hold);
             }
         }
         assert!(
             lightest < 5.0 && heaviest > 9.0e3,
             "swept {lightest:.2} to {heaviest:.0} kg"
         );
-        audit.finish(2 * SWEEP_KG.len() * 11);
+        audit.finish(2 * SWEEP_KG.len() * 12);
+    }
+
+    /// A 2 % grade rising along +Z, wide and long enough for every swept build (WI 3241).
+    fn gentle_slope() -> Terrain {
+        Terrain {
+            amplitude: 0.0,
+            ramp: Some(Ramp {
+                center_x: 0.0,
+                half_width: 1.0e3,
+                start_z: -1.0e3,
+                run: 2.0e3,
+                angle: 0.02_f64.atan(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The rover `v` builds, set down on [`gentle_slope`] with its highest-standing wheel a thousandth of
+    /// a cell clear and every wheel braked at the workshop's brake if `braked`, stepped 12 s: its probe
+    /// from 4 s and its body's Z at 4 s and at 12 s.
+    fn on_the_slope(v: &VoxelCraft, braked: bool) -> (RestProbe, f64, f64) {
+        let terrain = gentle_slope();
+        let mut rover = assemble_rover(v, DVec3::ZERO, ROVER_GRAVITY)
+            .expect("a rover")
+            .rover;
+        let y = rover
+            .wheels
+            .iter()
+            .map(|w| terrain.height(w.mount.x, w.mount.z) - (w.mount.y - w.rest_length - w.radius))
+            .fold(f64::NEG_INFINITY, f64::max);
+        rover.body.position = DVec3::new(0.0, y + 1e-3 * v.cell_size, 0.0);
+        let brake = if braked {
+            rover.body.mass * ROVER_BRAKE_PER_KG
+        } else {
+            0.0
+        };
+        for w in rover.wheels.iter_mut() {
+            w.brake = brake;
+        }
+        let mut probe = RestProbe::from(4.0);
+        let mut z4 = f64::NAN;
+        for k in 0..(12.0 / ROVER_SUBSTEP_DT).round() as usize {
+            rover.step(&terrain, ROVER_SUBSTEP_DT);
+            let t = (k + 1) as f64 * ROVER_SUBSTEP_DT;
+            probe.sample(t, &rover.body);
+            if z4.is_nan() && t >= 4.0 {
+                z4 = rover.body.position.z;
+            }
+        }
+        (probe, z4, rover.body.position.z)
+    }
+
+    /// A braked rover keeps still on a 2 % grade at every swept size, sprung and rigid, and as the
+    /// workshop's lattice (WI 3241): from 4 s to 12 s it moves at most 1 mm/s, drifts at most 1 mm and
+    /// turns at most 0.005 rad/s on each axis. A locked wheel's slip law alone lets a rigid-strut rover
+    /// creep downhill; a sprung one feels no grade.
+    #[test]
+    fn a_braked_rover_holds_on_a_gentle_slope() {
+        let mut builds: Vec<(String, VoxelCraft)> = Vec::new();
+        for rigid in [false, true] {
+            let strut = if rigid { "rigid" } else { "sprung" };
+            // The sprung 1 kg build, a 4.4 kg rover on 8 µm cells, spins up on any slope, braked or not.
+            for kg in SWEEP_KG.into_iter().filter(|&kg| rigid || kg > 1.0) {
+                builds.push((
+                    format!("{strut} {kg} kg"),
+                    scaled(&|s| rover_at(s, rigid), 0.3, kg),
+                ));
+            }
+        }
+        builds.push(("workshop lattice".to_string(), wheeled_lattice()));
+        let mut failures = Vec::new();
+        for (label, v) in builds {
+            let (probe, _, _) = on_the_slope(&v, true);
+            let (speed, spin, drift) = (probe.speed, probe.spin.max_element(), probe.drift());
+            if speed > 1e-3 || spin > 5e-3 || drift > 1e-3 {
+                failures.push(format!(
+                    "{label}: speed {speed:.2e} m/s, spin {spin:.2e} rad/s, drift {drift:.2e} m"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// An unbraked rigid-strut rover still rolls down the 2 % grade (WI 3241): the 0.3 m slab moves
+    /// downhill faster than 1 mm/s on average from 4 s to 12 s, so the hold engages only under the
+    /// brake.
+    #[test]
+    fn a_free_rover_still_rolls_down_a_gentle_slope() {
+        let (_, z4, z12) = on_the_slope(&rover_at(0.3, true), false);
+        let speed = (z4 - z12) / 8.0;
+        assert!(speed > 1e-3, "downhill at {speed:.2e} m/s");
     }
 
     /// The builds the ride tests read (WI 3179): the coupling sweep, each preset's slab across cell

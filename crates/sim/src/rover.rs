@@ -295,6 +295,9 @@ pub struct Wheel {
     /// The world point the tire patch holds to sideways (WI 3178), for [`patch_grip`]. `None` while the
     /// wheel is off the ground.
     pub grip_anchor: Option<DVec3>,
+    /// The world point a braked, locked wheel's patch holds to along its rolling direction (WI 3241),
+    /// for [`brake_hold`]. `None` while the wheel is unbraked, turning or off the ground.
+    pub hold_anchor: Option<DVec3>,
     /// Whether the substep's margins held this corner's ride below its geometric frequency or its
     /// heave damping below `RIDE_DAMPING_RATIO` (WI 3179). Set by [`assemble_rover`].
     pub ride_bound: bool,
@@ -347,6 +350,7 @@ impl Wheel {
             slip_ratio: 0.0,
             max_spin: MAX_WHEEL_SPIN,
             grip_anchor: None,
+            hold_anchor: None,
             ride_bound: false,
         }
     }
@@ -487,6 +491,7 @@ impl Rover {
         let mut net_torque = DVec3::ZERO;
         let mut total_normal = 0.0;
         let (grip_k, grip_c) = self.grip_rates(dt);
+        let (hold_k, hold_c) = self.hold_rates(dt);
 
         for w in &mut self.wheels {
             // Contact observability (WI 642): reset each step; set true below once the wheel is found to
@@ -497,6 +502,7 @@ impl Rover {
             // A sheared-off wheel (WI 618) exerts nothing and does not spin.
             if w.inert {
                 w.grip_anchor = None;
+                w.hold_anchor = None;
                 continue;
             }
             let hub = self.body.position + r * w.mount;
@@ -517,6 +523,7 @@ impl Rover {
                 if compression <= 0.0 {
                     // Airborne: the wheel spins freely under drive/brake, no contact force.
                     w.grip_anchor = None;
+                    w.hold_anchor = None;
                     w.spin += motor_torque(w) / w.wheel_inertia * dt;
                     w.spin = apply_brake(w.spin, w.brake, w.wheel_inertia, dt);
                     continue;
@@ -654,11 +661,33 @@ impl Rover {
                 grip_c,
             );
             w.grip_anchor = anchor;
-            // Rolling resistance, scaled up for a damaged corner (blown tire / bent rim, WI 631b).
+            let (held, anchor) = brake_hold(
+                &HoldPatch {
+                    point: DVec3::new(hub.x, ground, hub.z),
+                    forward,
+                    lateral,
+                    v_long,
+                    spin: w.spin,
+                    brake: w.brake,
+                    radius: w.radius,
+                    grip_left: if n_ground > 0.0 {
+                        (fmax * fmax - fy * fy).max(0.0).sqrt()
+                    } else {
+                        0.0
+                    },
+                },
+                w.hold_anchor,
+                hold_k,
+                hold_c,
+            );
+            w.hold_anchor = anchor;
+            // Rolling resistance, scaled up for a damaged corner (blown tire / bent rim, WI 631b). A held
+            // wheel does not roll: its stick replaces both.
             let rolling = rolling_force(
                 material.rolling_resistance * w.rolling_scale * n_ground,
                 v_long,
             );
+            let long = held.unwrap_or(fx + rolling);
 
             // Wheel forces are **purely geometric** (WI 634): a wheel pushes and grips only when it is
             // actually touching the ground (the quarter-car / series spring already produces zero force
@@ -671,14 +700,14 @@ impl Rover {
             // suppressed by hand; with the hull contact that suppression is unnecessary and it wrongly
             // stopped a wheels-touching tumbled rover from driving.
             let contact = DVec3::new(hub.x, ground, hub.z);
-            let force = support + forward * (fx + rolling) + lateral * fy;
+            let force = support + forward * long + lateral * fy;
             net_force += force;
             net_torque += (contact - self.body.position).cross(force);
 
             // Wheel spin: motor torque accelerates (falling off near the speed limit so it never
             // burns out); ground longitudinal reaction decelerates; the brake then clamps toward zero
             // (it can lock a wheel, not reverse it — a locked wheel then brakes at the tire-grip limit).
-            let ground_torque = -fx * w.radius;
+            let ground_torque = -held.unwrap_or(fx) * w.radius;
             // Soft traction control (WI 651): roll off the drive torque once the wheel slips past the
             // grip peak, so a floored launch hooks up instead of spinning to MAX_WHEEL_SPIN.
             let drive = motor_torque(w) * traction_control(slip_ratio);
@@ -808,6 +837,17 @@ impl Rover {
         )
     }
 
+    /// Each braked tire patch's longitudinal stick stiffness and damper at substep `dt` (WI 3241):
+    /// [`Rover::grip_rates`] on the patches' summed longitudinal inverse mass.
+    pub fn hold_rates(&self, dt: f64) -> (f64, f64) {
+        let long = self.patch_inverse_mass(DVec3::Z);
+        let omega = contact_omega(dt);
+        (
+            omega * omega / long,
+            2.0 * CONTACT_DAMPING_RATIO * omega / long,
+        )
+    }
+
     /// The live tire patches' inverse mass along `axis` in the body frame (WI 3178), summed as
     /// [`Rover::couplings`] sums the strut mounts. Each patch is at its nominal place below its mount.
     pub fn patch_inverse_mass(&self, axis: DVec3) -> f64 {
@@ -888,7 +928,20 @@ impl Rover {
             slip: rolling * self.patch_inverse_mass(DVec3::Z) * dt,
             stick: dt * (k * lateral).sqrt(),
         };
-        RoverCouplings { wheels, hull, grip }
+        let (k, c) = self.hold_rates(dt);
+        let long = self.patch_inverse_mass(DVec3::Z);
+        let hold = Coupling {
+            h_omega: 0.0,
+            damping: c * long * dt,
+            slip: 0.0,
+            stick: dt * (k * long).sqrt(),
+        };
+        RoverCouplings {
+            wheels,
+            hull,
+            grip,
+            hold,
+        }
     }
 
     /// Swept obstacle-collision proxies for the **live** wheels (WI 631c): one body-frame axis-aligned
@@ -1115,6 +1168,8 @@ pub struct RoverCouplings {
     /// The tire patches (WI 3178): the sideways stick and its damper on the patches' lateral inverse
     /// mass, and the rolling fade's slope on their longitudinal inverse mass as `slip`.
     pub grip: Coupling,
+    /// A braked wheel's hold (WI 3241): its stick and damper on the patches' longitudinal inverse mass.
+    pub hold: Coupling,
 }
 
 /// What an obstacle impact did to the wheels (WI 618): which wheels sheared, plus the most-stressed
@@ -1665,6 +1720,53 @@ pub fn patch_grip(patch: &Patch, anchor: Option<DVec3>, k: f64, c: f64) -> (f64,
         (f, Some(held + patch.forward * offset.dot(patch.forward)))
     } else {
         (patch.law_fy, Some(patch.point))
+    }
+}
+
+/// A braked tire patch's state for [`brake_hold`] (WI 3241).
+#[derive(Clone, Copy, Debug)]
+pub struct HoldPatch {
+    /// The patch's world point: the hub over the ground.
+    pub point: DVec3,
+    /// The ground-tangent rolling and sideways directions.
+    pub forward: DVec3,
+    pub lateral: DVec3,
+    /// The hub's speed along `forward`.
+    pub v_long: f64,
+    /// The wheel's spin as the step starts (rad/s); 0 once its brake has locked it.
+    pub spin: f64,
+    /// The brake's torque (N·m) and the wheel's radius (m).
+    pub brake: f64,
+    pub radius: f64,
+    /// The grip the sideways force leaves, `√(fmax² − fy²)`; 0 off the ground.
+    pub grip_left: f64,
+}
+
+/// A braked wheel's longitudinal force, when it holds, and its anchor out (WI 3241). A locked wheel's
+/// slip law is too soft to stop a creep on a slope, so a braked wheel with no spin holds its patch on a
+/// stick to its anchor, `−k·s − c·v_long` with `s` the patch's offset from it along `forward`, while that
+/// force is inside both the grip left and the brake's `brake/radius`. Past either, the slip law applies
+/// (`None`) and the anchor moves to the patch. A held anchor follows the wheel sideways. An unbraked or
+/// turning wheel has no anchor.
+pub fn brake_hold(
+    patch: &HoldPatch,
+    anchor: Option<DVec3>,
+    k: f64,
+    c: f64,
+) -> (Option<f64>, Option<DVec3>) {
+    if patch.brake <= 0.0 || patch.spin != 0.0 || patch.grip_left <= 0.0 {
+        return (None, None);
+    }
+    let held = anchor.unwrap_or(patch.point);
+    let offset = patch.point - held;
+    let f = -k * offset.dot(patch.forward) - c * patch.v_long;
+    if f.abs() <= patch.grip_left.min(patch.brake / patch.radius) {
+        (
+            Some(f),
+            Some(held + patch.lateral * offset.dot(patch.lateral)),
+        )
+    } else {
+        (None, Some(patch.point))
     }
 }
 

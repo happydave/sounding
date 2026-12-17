@@ -3314,6 +3314,117 @@ fn a_patch_without_load_drops_its_anchor() {
     );
 }
 
+/// A braked, locked patch at rest at the origin, rolling along +Z with +X to its side (WI 3241): 300 N of
+/// grip left and a 4,000 N·m brake on a 0.5 m wheel.
+fn locked_patch() -> HoldPatch {
+    HoldPatch {
+        point: DVec3::ZERO,
+        forward: DVec3::Z,
+        lateral: DVec3::X,
+        v_long: 0.0,
+        spin: 0.0,
+        brake: 4.0e3,
+        radius: 0.5,
+        grip_left: 300.0,
+    }
+}
+
+#[test]
+fn an_unbraked_wheel_does_not_hold() {
+    let patch = HoldPatch {
+        brake: 0.0,
+        ..locked_patch()
+    };
+    let anchor = Some(DVec3::new(0.0, 0.0, -0.0001));
+    assert_eq!(brake_hold(&patch, anchor, GRIP_K, GRIP_C), (None, None));
+}
+
+#[test]
+fn a_braked_wheel_holds_its_patch_on_the_stick() {
+    let patch = HoldPatch {
+        point: DVec3::new(0.0005, 0.0, 0.0),
+        v_long: 0.001,
+        ..locked_patch()
+    };
+    let (f, out) = brake_hold(&patch, Some(DVec3::new(0.0, 0.0, -0.0001)), GRIP_K, GRIP_C);
+    let expected = -GRIP_K * 0.0001 - GRIP_C * 0.001;
+    let f = f.expect("held");
+    assert!((f - expected).abs() < 1e-9, "the stick pulls back: {f} N");
+    assert_eq!(
+        out,
+        Some(DVec3::new(0.0005, 0.0, -0.0001)),
+        "the anchor keeps its place along the roll and follows the patch sideways"
+    );
+    // Released, the next step has no hold and no anchor.
+    let released = HoldPatch {
+        brake: 0.0,
+        ..patch
+    };
+    assert_eq!(brake_hold(&released, out, GRIP_K, GRIP_C), (None, None));
+}
+
+#[test]
+fn a_braked_wheel_slips_past_its_grip_or_its_brake() {
+    // 1,000 N against 300 N of grip; then 1,000 N against a 200 N brake with ample grip.
+    let anchor = Some(DVec3::new(0.0, 0.0, -0.001));
+    for patch in [
+        locked_patch(),
+        HoldPatch {
+            grip_left: 1.0e4,
+            brake: 100.0,
+            ..locked_patch()
+        },
+    ] {
+        assert_eq!(
+            brake_hold(&patch, anchor, GRIP_K, GRIP_C),
+            (None, Some(DVec3::ZERO)),
+            "{patch:?}"
+        );
+    }
+    // The same offset inside both limits holds.
+    let patch = HoldPatch {
+        grip_left: 1.0e4,
+        ..locked_patch()
+    };
+    assert!(brake_hold(&patch, anchor, GRIP_K, GRIP_C).0.is_some());
+}
+
+#[test]
+fn a_turning_or_unloaded_wheel_does_not_hold() {
+    let anchor = Some(DVec3::new(0.0, 0.0, -0.0001));
+    for patch in [
+        HoldPatch {
+            spin: 0.1,
+            ..locked_patch()
+        },
+        HoldPatch {
+            grip_left: 0.0,
+            ..locked_patch()
+        },
+    ] {
+        assert_eq!(
+            brake_hold(&patch, anchor, GRIP_K, GRIP_C),
+            (None, None),
+            "{patch:?}"
+        );
+    }
+}
+
+#[test]
+fn the_hold_sits_at_the_contact_frequency() {
+    let asm = assemble_rover(&chassis_with_stations(), DVec3::ZERO, 1.62).expect("a rover");
+    let rover = &asm.rover;
+    let dt = SUBSTEP_DT;
+    let (k, c) = rover.hold_rates(dt);
+    let long = rover.patch_inverse_mass(DVec3::Z);
+    let omega = contact_omega(dt);
+    assert!((k * long - omega * omega).abs() < 1e-9 * omega * omega);
+    assert!((c * long - 2.0 * CONTACT_DAMPING_RATIO * omega).abs() < 1e-9 * omega);
+    let hold = rover.couplings(dt).hold;
+    assert!((hold.stick - dt * omega).abs() < 1e-9 * dt * omega);
+    assert!((hold.damping - 2.0 * CONTACT_DAMPING_RATIO * omega * dt).abs() < 1e-9 * omega * dt);
+}
+
 #[test]
 fn rolling_resistance_fades_in_from_rest() {
     assert_eq!(rolling_force(100.0, 0.0), 0.0, "none at rest");
@@ -3356,6 +3467,8 @@ fn an_airborne_or_inert_wheel_drops_its_anchor() {
     r.wheels[0].inert = true;
     for w in &mut r.wheels {
         w.grip_anchor = Some(DVec3::new(0.0, 0.0, 0.0));
+        w.hold_anchor = Some(DVec3::new(0.0, 0.0, 0.0));
+        w.brake = 1.0e3;
     }
     let flat = Terrain {
         amplitude: 0.0,
@@ -3364,5 +3477,6 @@ fn an_airborne_or_inert_wheel_drops_its_anchor() {
     r.step(&flat, SUBSTEP_DT);
     for (i, w) in r.wheels.iter().enumerate() {
         assert_eq!(w.grip_anchor, None, "wheel {i}");
+        assert_eq!(w.hold_anchor, None, "wheel {i}");
     }
 }
