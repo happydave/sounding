@@ -281,18 +281,18 @@
       "vbios": "98.02.2E.00.F3"
     },
     "moon@start": {
-      "approved_at": "2026-12-17T00:15:16-07:00",
+      "approved_at": "2026-12-17T21:58:13-07:00",
       "bevy": "0.20.1",
-      "code_tree_sha256": "c76c9310389a762d2dbdc0a1a658819e476dc3232afe66ae41b92c5745a1a417",
-      "commit": "845b23ef42e0bb762f6bfcbfa68cde9d5130dbea",
+      "code_tree_sha256": "7394ad50fa9c43463a3650ff9651a666d6227c733ab21d0cccdea201462f95fd",
+      "commit": "ce20c6f683c4157e23fa3cf81bd6f848a7090eed",
       "driver": "615.71.09",
       "gpu": "NVIDIA GeForce RTX 5090",
       "host": "ai3",
       "kernel": "7.0.0-42-generic",
-      "pixel_sha256": "9b42b50672ef94614d4515e8038454549f0ab168e70a780b252957a5143a2d55",
-      "png_sha256": "69f1a68c3a77c3c9731aaeac57f446ccdbfd4e17ba30321941cc43034a5d86b1",
+      "pixel_sha256": "88b4d8d19c2763fe8222d08c9542ac24fef468c9d2c328a71751825b7b3f8d3d",
+      "png_sha256": "461f2204d10000993dab832fcc66962dabcd2b5e1071b82a11cce970d3ae5e9e",
       "resolution": "1280x720",
-      "run_id": "20261216-232921-c76c9310",
+      "run_id": "20261217-041345-7394ad50",
       "size": [
         1280,
         720
@@ -381,18 +381,18 @@
       "vbios": "98.02.2E.00.F3"
     },
     "rover@start": {
-      "approved_at": "2026-12-17T00:15:16-07:00",
+      "approved_at": "2026-12-17T21:58:13-07:00",
       "bevy": "0.20.1",
-      "code_tree_sha256": "c76c9310389a762d2dbdc0a1a658819e476dc3232afe66ae41b92c5745a1a417",
-      "commit": "845b23ef42e0bb762f6bfcbfa68cde9d5130dbea",
+      "code_tree_sha256": "7394ad50fa9c43463a3650ff9651a666d6227c733ab21d0cccdea201462f95fd",
+      "commit": "ce20c6f683c4157e23fa3cf81bd6f848a7090eed",
       "driver": "615.71.09",
       "gpu": "NVIDIA GeForce RTX 5090",
       "host": "ai3",
       "kernel": "7.0.0-42-generic",
-      "pixel_sha256": "6a6c05113185885024b4209f64090dd6e00ca590ffdb21e007e6263b0546e878",
-      "png_sha256": "e9200dac06dee4ce683513e4fb8bfe0856a3255508c85905a99faeacab0166be",
+      "pixel_sha256": "08d51232abf85690e50fb90f195b7f2b88c4bc3b46b76d23c63e90216ae7c221",
+      "png_sha256": "779b53151f3da90b5f6fdf4321cc6db163be26c685706c99bea8f743b533cfd1",
       "resolution": "1280x720",
-      "run_id": "20261216-232921-c76c9310",
+      "run_id": "20261217-041345-7394ad50",
       "size": [
         1280,
         720
