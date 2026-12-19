@@ -192,8 +192,6 @@ G = TS + " ERROR gilrs_core::platform::platform::gamepad:"
 
 
 class ShippedAllowlist(unittest.TestCase):
-    """The shipped error_allowlist passes gilrs's failure to open an input node, and nothing else."""
-
     @classmethod
     def setUpClass(cls):
         doc = core.load_poses(core.read_text(os.path.join(lane.REPO, core.POSES_REL)))

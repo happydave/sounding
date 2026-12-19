@@ -219,7 +219,8 @@ python3 dev/lane/lane.py compare <run-id> --against <earlier-run-id> # the same,
   `rebaseline` (the golden was taken on another host, GPU or driver); `unstable` (the two launches
   differ); `allowance` (a pose known not to be bit-stable, smoke-checked only, naming the work item
   that removes it); `smoke-fail` (the app exited non-zero, logged `Path not found`, a panic or an
-  `ERROR`, was not ready at its shot, its bus port was not its own, reported the wrong atmosphere or an
+  `ERROR` that no pattern in the pose file's `error_allowlist` matches, was not ready at its shot, its
+  bus port was not its own, reported the wrong atmosphere or an
   atmosphere altitude outside the pose's `expect.atmosphere_altitude_m` range, or rendered one flat
   colour). A disabled pose is skipped and listed, under its work item.
 - **Outputs** go to `tmp/lane/<run-id>/`: the run's manifest (host, GPU, driver, VBIOS, kernel,

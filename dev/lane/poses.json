@@ -11,7 +11,7 @@
   "error_allowlist": [
     {
       "pattern": "^\\S+ ERROR gilrs_core::platform::platform::gamepad: Failed to open \"/dev/input/event\\d+\"$",
-      "reason": "gilrs logs this when the run's account cannot open a joystick-tagged input node, such as a keyboard interface's on ai3. The lane needs no gamepad, and the node's access is the host's, not the build's.",
+      "reason": "gilrs logs this when the account running the lane cannot open an input node udev tags as a joystick. The lane needs no gamepad; the node's permissions are the host's, not the build's.",
       "wi": "3327"
     }
   ],
