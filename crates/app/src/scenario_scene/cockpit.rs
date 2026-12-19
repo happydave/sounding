@@ -85,12 +85,7 @@ pub fn publish_cockpit(
             velocity: flight.body.velocity,
             orientation: flight.body.orientation,
             angular_velocity: flight.body.angular_velocity(),
-            throttle: flight
-                .craft
-                .propulsion
-                .commands
-                .first()
-                .map(|c| c.throttle),
+            throttle: flight.craft.propulsion.commands.first().map(|c| c.throttle),
             propellant_kg: flight.craft.propulsion.propellant(),
             sas: flight.craft.attitude.sas.mode,
         };

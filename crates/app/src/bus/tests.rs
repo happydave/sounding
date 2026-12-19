@@ -409,7 +409,10 @@ fn cockpit_fixture() -> CockpitTelemetry {
 #[test]
 fn publish_attaches_the_cockpit_block_only_when_a_scene_set_one() {
     let with = published_after(3, Some(cockpit_fixture())).expect("a snapshot after three updates");
-    assert_eq!(with["cockpit"]["position"], serde_json::json!([1.0, 2.0, 3.0]));
+    assert_eq!(
+        with["cockpit"]["position"],
+        serde_json::json!([1.0, 2.0, 3.0])
+    );
     assert_eq!(with["cockpit"]["sas"], "hold");
     let without = published_after(3, None).expect("a snapshot after three updates");
     assert!(

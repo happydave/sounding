@@ -409,7 +409,8 @@ fn cockpit_fixture() -> CockpitTelemetry {
 /// here; it round-trips, and a snapshot without it carries no `cockpit` key.
 #[test]
 fn cockpit_block_keys_are_the_contract_and_round_trip() {
-    let set = Telemetry::capture(&SimClock::default(), None, 1.0, None).with_cockpit(cockpit_fixture());
+    let set =
+        Telemetry::capture(&SimClock::default(), None, 1.0, None).with_cockpit(cockpit_fixture());
     let value = serde_json::to_value(&set).unwrap();
     let cockpit = value["cockpit"].as_object().expect("cockpit is an object");
     let mut keys: Vec<&str> = cockpit.keys().map(String::as_str).collect();
@@ -433,7 +434,15 @@ fn cockpit_block_keys_are_the_contract_and_round_trip() {
     row_keys.sort_unstable();
     assert_eq!(
         row_keys,
-        ["closing", "label", "player", "position", "range", "velocity", "vessel_id"]
+        [
+            "closing",
+            "label",
+            "player",
+            "position",
+            "range",
+            "velocity",
+            "vessel_id"
+        ]
     );
     let back: Telemetry = serde_json::from_value(value).unwrap();
     assert_eq!(back.cockpit, Some(cockpit_fixture()));
