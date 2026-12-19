@@ -1523,7 +1523,7 @@ mod coupling_audit {
     }
 
     /// The rover branch: its obstacle contact on the rover's whole collision shape, each wheel's strut
-    /// on the chassis, its slope transfer, hop and heave damping, and the hull contact — sprung and
+    /// on the chassis, its slope transfer, its spin law, hop and heave damping, and the hull contact — sprung and
     /// rigid struts. The rover's part masses floor its mass near 4 kg.
     #[test]
     fn the_rover_passes() {
@@ -1570,6 +1570,7 @@ mod coupling_audit {
                 for (i, wheel) in couplings.wheels.iter().enumerate() {
                     audit.check(&format!("{label} wheel {i} strut"), m, wheel.chassis);
                     audit.check(&format!("{label} wheel {i} slope"), m, wheel.slope);
+                    audit.check(&format!("{label} wheel {i} spin"), m, wheel.spin);
                     let hop = Coupling {
                         h_omega: ROVER_SUBSTEP_DT * wheel.quarter_car.hop,
                         damping: 0.0,
@@ -1597,7 +1598,7 @@ mod coupling_audit {
             lightest < 5.0 && heaviest > 9.0e3,
             "swept {lightest:.2} to {heaviest:.0} kg"
         );
-        audit.finish(2 * SWEEP_KG.len() * 16);
+        audit.finish(2 * SWEEP_KG.len() * 20);
     }
 
     /// A grade of `g` (rise over run) rising along +Z, wide and long enough for every swept build.
@@ -1723,9 +1724,8 @@ mod coupling_audit {
 
     /// A free sprung rover rolls down the 2 % grade as the rigid-strut one does (WI 3262): from 4 s to
     /// 12 s its mean downhill speed is within 1 % of the 0.3 m rigid slab's, which is above 1 mm/s, so
-    /// the hold engages only under the brake. The sweep runs from 10 kg to 1 t: the sprung 1 kg build
-    /// spins up on any slope and the 3 kg one rolls more slowly, and the 3 t and 10 t builds' wheels ring
-    /// at the substep, which speeds their creep (WI 3279).
+    /// the hold engages only under the brake. The sweep runs from 10 kg up: the sprung 1 kg build spins
+    /// up on any slope and the 3 kg one rolls more slowly.
     #[test]
     fn a_free_sprung_rover_rolls_down_a_gentle_slope_as_a_rigid_one_does() {
         let downhill = |v: &VoxelCraft| {
@@ -1738,10 +1738,7 @@ mod coupling_audit {
             .into_iter()
             .map(|(label, v)| (label.to_string(), v))
             .collect();
-        for kg in SWEEP_KG
-            .into_iter()
-            .filter(|&kg| (10.0..=1e3).contains(&kg))
-        {
+        for kg in SWEEP_KG.into_iter().filter(|&kg| kg >= 10.0) {
             builds.push((
                 format!("sprung {kg} kg"),
                 scaled(&|s| rover_at(s, false), 0.3, kg),
@@ -1754,6 +1751,52 @@ mod coupling_audit {
                 failures.push(format!(
                     "{label}: downhill at {speed:.4e} m/s against the rigid slab's {rigid:.4e}"
                 ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A heavy rover's wheels settle on a 2 % grade without ringing at the substep (WI 3279): the 3 t
+    /// and 10 t builds, sprung and rigid, set down free. From 11 s to 12 s each wheel's spin changes by
+    /// at most 1e-6 rad/s and its slip ratio by at most 1e-6 between consecutive substeps, and the body's
+    /// angular velocity by at most 1e-9 rad/s on each axis.
+    #[test]
+    fn a_heavy_rovers_wheels_settle_without_ringing() {
+        let mut failures = Vec::new();
+        for rigid in [false, true] {
+            for kg in [3e3, 1e4] {
+                let label = format!("{} {kg} kg", if rigid { "rigid" } else { "sprung" });
+                let v = scaled(&|s| rover_at(s, rigid), 0.3, kg);
+                let (mut spin, mut slip, mut omega) = (0.0_f64, 0.0_f64, DVec3::ZERO);
+                let mut finite = true;
+                let mut last: Option<(Vec<(f64, f64)>, DVec3)> = None;
+                on_a_grade(&v, 0.02, ROVER_GRAVITY, Run::Free, |t, rover| {
+                    let wheels: Vec<(f64, f64)> = rover
+                        .wheels
+                        .iter()
+                        .map(|w| (w.spin, w.slip_ratio))
+                        .collect();
+                    let w = rover.body.angular_velocity();
+                    finite &=
+                        w.is_finite() && wheels.iter().all(|(s, r)| s.is_finite() && r.is_finite());
+                    if t > 11.0 {
+                        if let Some((before, w0)) = &last {
+                            for ((s0, r0), (s1, r1)) in before.iter().zip(&wheels) {
+                                spin = spin.max((s1 - s0).abs());
+                                slip = slip.max((r1 - r0).abs());
+                            }
+                            omega = omega.max((w - *w0).abs());
+                        }
+                    }
+                    last = Some((wheels, w));
+                });
+                if !(finite && spin <= 1e-6 && slip <= 1e-6 && omega.max_element() <= 1e-9) {
+                    failures.push(format!(
+                        "{label}: spin {spin:.3e} rad/s, slip {slip:.3e}, body rate {:.3e} \
+                         rad/s between substeps, finite {finite}",
+                        omega.max_element()
+                    ));
+                }
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));

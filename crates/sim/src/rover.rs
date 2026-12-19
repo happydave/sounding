@@ -15,10 +15,11 @@
 
 use crate::active::ActiveBody;
 use crate::collision::BoxShape;
-use crate::contact::{contact_omega, vertices_inverse_mass, CONTACT_DAMPING_RATIO};
+use crate::contact::{contact_omega, vertices_inverse_mass, CONTACT_DAMPING_RATIO, SLIP_BOUND};
 use crate::contact_surface::ContactSurface;
 use crate::coupling::{coupling, quarter_car, Coupling, QuarterCar, DAMPING_H_MAX};
 use crate::powertrain::{build_powertrain, RoverPowertrain};
+use crate::surface::SurfaceMaterial;
 use crate::voxel::{DeviceKind, PartKind, RimSpec, SuspensionSpec, TireSpec, VoxelCraft};
 use glam::{DMat3, DQuat, DVec3, IVec3};
 
@@ -39,6 +40,12 @@ const AUDIT_ROLLING_RESISTANCE: f64 = 0.25;
 /// tire by `k·tan θ·dx`, and the chassis takes `sin θ` of that. The tire damps its ground-relative
 /// rate, so its damper reaches the chassis as `c·sin²θ`, under the same factor.
 const AUDIT_SLOPE_TRANSFER: f64 = std::f64::consts::FRAC_1_SQRT_2;
+/// The largest friction a surface material carries (bedrock): the rover audit sizes a wheel's spin
+/// law at it (WI 3279).
+const AUDIT_FRICTION: f64 = SurfaceMaterial::BEDROCK.friction;
+/// The most sub-steps a wheel's spin takes in one substep (WI 3279), which bounds a step's cost. A
+/// wheel whose spin law needs more fails its spin coupling in the rover audit.
+pub const MAX_SPIN_SUBSTEPS: usize = 64;
 /// Aerodynamic drag coefficient (N·s²/m²): gives the rover a finite (but high)
 /// top speed of roughly 100 m/s.
 const DRAG: f64 = 0.55;
@@ -675,7 +682,7 @@ impl Rover {
             let slip_ratio = (wheel_speed - v_long) / (v_long.abs() + 1.0);
             w.slip_ratio = slip_ratio; // observability (WI 650)
             let slip_angle = (-v_lat).atan2(v_long.abs() + EPS);
-            let (fx, fy_law) = tire_forces(slip_ratio, slip_angle, fmax, w.slip_long, w.slip_lat);
+            let (fx, fy_law, spun) = spin_substeps(w, v_long, slip_angle, fmax, dt);
             let (fy, anchor) = patch_grip(
                 &Patch {
                     point: DVec3::new(hub.x, ground, hub.z),
@@ -738,15 +745,19 @@ impl Rover {
             net_force += force;
             net_torque += (contact - self.body.position).cross(force);
 
-            // Wheel spin: motor torque accelerates (falling off near the speed limit so it never
-            // burns out); ground longitudinal reaction decelerates; the brake then clamps toward zero
-            // (it can lock a wheel, not reverse it — a locked wheel then brakes at the tire-grip limit).
-            let ground_torque = -held.unwrap_or(fx) * w.radius;
-            // Soft traction control (WI 651): roll off the drive torque once the wheel slips past the
-            // grip peak, so a floored launch hooks up instead of spinning to MAX_WHEEL_SPIN.
-            let drive = motor_torque(w) * traction_control(slip_ratio);
-            w.spin += (drive + ground_torque) / w.wheel_inertia * dt;
-            w.spin = apply_brake(w.spin, w.brake, w.wheel_inertia, dt);
+            // Wheel spin: a free wheel takes the spin its sub-steps left. A held wheel's patch force is
+            // the hold's, so it steps once on that: motor torque accelerates (falling off near the speed
+            // limit so it never burns out), the hold's reaction decelerates, and the brake then clamps
+            // toward zero (it can lock a wheel, not reverse it).
+            if let Some(held) = held {
+                // Soft traction control (WI 651): roll off the drive torque once the wheel slips past
+                // the grip peak, so a floored launch hooks up instead of spinning to MAX_WHEEL_SPIN.
+                let drive = motor_torque(w) * traction_control(slip_ratio);
+                w.spin += (drive + -held * w.radius) / w.wheel_inertia * dt;
+                w.spin = apply_brake(w.spin, w.brake, w.wheel_inertia, dt);
+            } else {
+                w.spin = spun;
+            }
         }
 
         // Chassis hull contact (WI 634): keep the chassis from ghosting through terrain between wheels
@@ -923,8 +934,8 @@ impl Rover {
     }
 
     /// The rover's couplings at substep `dt` for the assembly-time audit (WI 3121): each live wheel's
-    /// coupling to the chassis, its slope transfer and its quarter-car, and the hull contact's coupling
-    /// (`None` without hull points). Reads the rover's sizing; changes nothing.
+    /// coupling to the chassis, its slope transfer, its spin law and its quarter-car, and the hull
+    /// contact's coupling (`None` without hull points). Reads the rover's sizing; changes nothing.
     pub fn couplings(&self, dt: f64) -> RoverCouplings {
         let body = &self.body;
         let inv = body.inertia.inverse();
@@ -947,6 +958,23 @@ impl Rover {
                 dt,
             )
         };
+        // A wheel's spin law at rest on the grippiest surface, under the grip load's cap: one sub-step's
+        // share of `dt` times its rate, as `slip` (WI 3279). A fixture without a static load grips up to
+        // its strut's force cap.
+        let spin = |w: &Wheel| {
+            let load = if w.static_load > 0.0 {
+                GRIP_LOAD_FACTOR * w.static_load
+            } else {
+                w.max_force
+            };
+            let h_lambda = dt * spin_rate(w, AUDIT_FRICTION * w.grip_scale * load, 0.0);
+            Coupling {
+                h_omega: 0.0,
+                damping: 0.0,
+                slip: h_lambda / spin_substep_count(h_lambda) as f64,
+                stick: 0.0,
+            }
+        };
         let wheels = live
             .iter()
             .map(|w| {
@@ -956,6 +984,7 @@ impl Rover {
                     WheelCoupling {
                         chassis: coupling(k, w.damping, 0.0, mounts, mounts, dt),
                         slope: slope(k, w.damping),
+                        spin: spin(w),
                         quarter_car: QuarterCar {
                             ride,
                             hop: 0.0,
@@ -969,6 +998,7 @@ impl Rover {
                     WheelCoupling {
                         chassis: coupling(w.stiffness, w.damping, 0.0, mounts, mounts, dt),
                         slope: slope(k_t, c_t),
+                        spin: spin(w),
                         quarter_car: quarter_car(corner, m_u, w.stiffness, w.damping, k_t, c_t),
                     }
                 }
@@ -1235,6 +1265,9 @@ pub struct WheelCoupling {
     /// The tire's ground spring through a grade's slope to the chassis's horizontal force (WI 3262),
     /// at the audit's 45° grade, on the larger of the patches' summed inverse masses along X and Z.
     pub slope: Coupling,
+    /// The wheel's spin law (WI 3279): `slip` is one spin sub-step's `h·λ` at rest on bedrock, under
+    /// the grip load's cap. It fails only where [`MAX_SPIN_SUBSTEPS`] cannot bring it inside the bound.
+    pub spin: Coupling,
     /// The corner's quarter-car; a strut without an axle has no hop mode (`hop` 0).
     pub quarter_car: QuarterCar,
 }
@@ -1715,6 +1748,52 @@ fn series_stiffness(ks: f64, kt: f64) -> f64 {
     } else {
         ks * kt / sum
     }
+}
+
+/// The rate at which a wheel's slip law pulls its spin to the rolling speed (WI 3279): the derivative of
+/// the spin's acceleration `−fx·r/I` with respect to spin at zero slip, for a grip limit `fmax` and a
+/// patch speed `v_long`.
+fn spin_rate(w: &Wheel, fmax: f64, v_long: f64) -> f64 {
+    fmax * w.slip_long * w.radius * w.radius / (w.wheel_inertia * (v_long.abs() + 1.0))
+}
+
+/// How many sub-steps the spin takes in a substep whose spin law moves it `h_lambda` (`dt` times
+/// [`spin_rate`]) (WI 3279): one while that fits [`SLIP_BOUND`], else enough that each sub-step's does,
+/// up to [`MAX_SPIN_SUBSTEPS`]. One for a non-finite rate.
+pub fn spin_substep_count(h_lambda: f64) -> usize {
+    if !h_lambda.is_finite() || h_lambda <= SLIP_BOUND {
+        return 1;
+    }
+    ((h_lambda / SLIP_BOUND).ceil() as usize).min(MAX_SPIN_SUBSTEPS)
+}
+
+/// Step a loaded wheel's spin over `dt` at a fixed patch speed `v_long` and slip angle (WI 3279). An
+/// explicit step overshoots the rolling speed once `dt` times the spin law's rate passes 1, so the spin
+/// takes [`spin_substep_count`] equal sub-steps. Each re-evaluates the slip ratio, the slip law, the
+/// drive torque under traction control and the brake. Returns the sub-steps' mean law forces
+/// (longitudinal, lateral) and the spin they leave.
+fn spin_substeps(w: &Wheel, v_long: f64, slip_angle: f64, fmax: f64, dt: f64) -> (f64, f64, f64) {
+    let n = spin_substep_count(dt * spin_rate(w, fmax, v_long));
+    let h = dt / n as f64;
+    let mut wheel = *w;
+    // −0.0 is the exact additive identity, so a single sub-step returns its forces bit for bit.
+    let (mut fx, mut fy) = (-0.0, -0.0);
+    for _ in 0..n {
+        let slip_ratio = (wheel.spin * wheel.radius - v_long) / (v_long.abs() + 1.0);
+        let (fx_k, fy_k) = tire_forces(
+            slip_ratio,
+            slip_angle,
+            fmax,
+            wheel.slip_long,
+            wheel.slip_lat,
+        );
+        fx += fx_k;
+        fy += fy_k;
+        let drive = motor_torque(&wheel) * traction_control(slip_ratio);
+        wheel.spin += (drive + -fx_k * wheel.radius) / wheel.wheel_inertia * h;
+        wheel.spin = apply_brake(wheel.spin, wheel.brake, wheel.wheel_inertia, h);
+    }
+    (fx / n as f64, fy / n as f64, wheel.spin)
 }
 
 /// Drive torque after the motor's speed limit: it falls to zero as the wheel

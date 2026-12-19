@@ -3608,3 +3608,223 @@ fn an_airborne_or_inert_wheel_drops_its_anchor() {
         assert_eq!(w.hold_anchor, None, "wheel {i}");
     }
 }
+
+#[test]
+fn the_spin_takes_enough_sub_steps_to_fit_the_slip_bound() {
+    for (h_lambda, n) in [
+        (0.0, 1),
+        (1.0, 1),
+        (SLIP_BOUND, 1),
+        (SLIP_BOUND * (1.0 + 1e-12), 2),
+        (10.0, 9),
+        (1000.0, MAX_SPIN_SUBSTEPS),
+        (f64::NAN, 1),
+        (f64::INFINITY, 1),
+    ] {
+        assert_eq!(spin_substep_count(h_lambda), n, "h·λ {h_lambda}");
+    }
+}
+
+#[test]
+fn a_wheels_spin_law_is_audited_at_its_sub_step() {
+    let dt = SUBSTEP_DT;
+    let mut asm = assemble_rover(&chassis_with_stations(), DVec3::ZERO, 1.62).expect("a rover");
+    let live: Vec<Wheel> = asm
+        .rover
+        .wheels
+        .iter()
+        .filter(|w| !w.inert)
+        .copied()
+        .collect();
+    let couplings = asm.rover.couplings(dt);
+    assert_eq!(couplings.wheels.len(), live.len());
+    for (w, c) in live.iter().zip(&couplings.wheels) {
+        assert!(w.static_load > 0.0);
+        let h_lambda =
+            dt * 0.9 * w.grip_scale * 3.5 * w.static_load * w.slip_long * w.radius * w.radius
+                / w.wheel_inertia;
+        let slip = h_lambda / spin_substep_count(h_lambda) as f64;
+        assert!((c.spin.slip - slip).abs() <= 1e-12 * slip, "{}", c.spin);
+        assert_eq!(
+            (c.spin.h_omega, c.spin.damping, c.spin.stick),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(c.spin.passes(), "{}", c.spin);
+    }
+    for w in asm.rover.wheels.iter_mut() {
+        w.wheel_inertia *= 1e-4;
+    }
+    for c in asm.rover.couplings(dt).wheels {
+        assert!(c.spin.slip > SLIP_BOUND, "past the cap: {}", c.spin);
+        assert!(!c.spin.passes(), "{}", c.spin);
+    }
+}
+
+/// A light wheel's spin sub-step is the single explicit step the rover took before WI 3279, bit for bit,
+/// over a spread of spins, drive torques, brakes, patch speeds and slip angles.
+#[test]
+fn a_light_wheel_steps_its_spin_as_before() {
+    let dt = SUBSTEP_DT;
+    let fmax = 500.0;
+    let mut cases = 0;
+    let mut throttled = 0;
+    for spin in [-30.0, -4.0, -0.7, 0.0, 0.3, 2.6, 4.0, 11.3, 57.0] {
+        for drive_torque in [0.0, 50.0, 333.3] {
+            for brake in [0.0, 20.0, 1.0e4] {
+                for v_long in [0.9, -2.3, 0.0] {
+                    for slip_angle in [0.0, 0.05, 1.2] {
+                        let mut w = Wheel::new(DVec3::ZERO);
+                        w.spin = spin;
+                        w.drive_torque = drive_torque;
+                        w.brake = brake;
+                        assert!(dt * spin_rate(&w, fmax, v_long) <= SLIP_BOUND);
+                        let s = (w.spin * w.radius - v_long) / (v_long.abs() + 1.0);
+                        if drive_torque > 0.0 && traction_control(s) < 1.0 {
+                            throttled += 1;
+                        }
+                        let (fx, fy) = tire_forces(s, slip_angle, fmax, w.slip_long, w.slip_lat);
+                        let ground_torque = -fx * w.radius;
+                        let drive = motor_torque(&w) * traction_control(s);
+                        let mut stepped = w.spin + (drive + ground_torque) / w.wheel_inertia * dt;
+                        stepped = apply_brake(stepped, w.brake, w.wheel_inertia, dt);
+                        let (sfx, sfy, sspin) = spin_substeps(&w, v_long, slip_angle, fmax, dt);
+                        assert_eq!(
+                            (sfx.to_bits(), sfy.to_bits(), sspin.to_bits()),
+                            (fx.to_bits(), fy.to_bits(), stepped.to_bits()),
+                            "spin {spin}, drive {drive_torque}, brake {brake}, v {v_long}, angle {slip_angle}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 729);
+    assert!(throttled > 0, "traction control engaged in some cases");
+}
+
+/// The tire's longitudinal impulse on the chassis is the one it takes from the wheel's spin (WI 3279).
+/// The fixture's light wheels sub-step at their static load. Set down on flat ground with no rolling
+/// drag, the rover with its wheels spun up gains, over a twin set down with still wheels, the forward
+/// momentum its wheels' `I·spin/r` loses. The twin takes out what settling the fixture does to both.
+#[test]
+fn a_spun_wheel_gives_the_chassis_what_it_takes_from_its_spin() {
+    let terrain = Terrain {
+        amplitude: 0.0,
+        ..Default::default()
+    };
+    let dt = SUBSTEP_DT;
+    let set_down = |spin: f64| {
+        let mut rover = assemble_rover(&chassis_with_stations(), DVec3::ZERO, 9.81)
+            .expect("a rover")
+            .rover;
+        rover.body.position.y = rover
+            .wheels
+            .iter()
+            .map(|w| {
+                let hub = rover.body.position + w.mount;
+                terrain.height(hub.x, hub.z) + w.radius + w.rest_length - w.mount.y
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        for w in rover.wheels.iter_mut() {
+            w.wheel_inertia *= 1e-2;
+            w.rolling_scale = 0.0;
+            w.spin = spin;
+        }
+        rover
+    };
+    let (mut spun, mut still) = (set_down(5.0), set_down(0.0));
+    let w = spun.wheels[0];
+    let fmax = terrain.material_at(0.0, 0.0).friction * w.grip_scale * w.static_load;
+    assert!(
+        dt * spin_rate(&w, fmax, 0.0) > SLIP_BOUND,
+        "the wheels sub-step at their static load"
+    );
+    let wheels = |r: &Rover| {
+        r.wheels
+            .iter()
+            .map(|w| w.wheel_inertia * w.spin / w.radius)
+            .sum::<f64>()
+    };
+    let momentum = |r: &Rover| r.body.mass * r.body.velocity.z + wheels(r);
+    let given = wheels(&spun);
+    for _ in 0..480 {
+        spun.step(&terrain, dt);
+        still.step(&terrain, dt);
+    }
+    assert!(
+        wheels(&spun) - wheels(&still) < 0.5 * given,
+        "the wheels gave up their spin"
+    );
+    let gained = momentum(&spun) - momentum(&still);
+    assert!(
+        (gained - given).abs() < 1e-3 * given,
+        "the spun rover kept {gained} of its wheels' {given} N·s"
+    );
+}
+
+/// A heavy wheel's sub-steps are single steps over their share of the substep, and the forces it
+/// returns are their mean (WI 3279). The cases slip far enough that the friction ellipse moves the
+/// lateral force between sub-steps.
+#[test]
+fn a_heavy_wheels_sub_steps_are_single_steps_and_its_forces_their_mean() {
+    let dt = SUBSTEP_DT;
+    let (v_long, fmax) = (1.0, 1000.0);
+    let mut w = Wheel::new(DVec3::ZERO);
+    w.wheel_inertia = 1.0;
+    w.wheel_inertia = dt * spin_rate(&w, fmax, v_long) / 10.0;
+    w.drive_torque = 5.0;
+    w.brake = 1.0;
+    let n = spin_substep_count(dt * spin_rate(&w, fmax, v_long));
+    assert_eq!(n, 9);
+    let h = dt / n as f64;
+    for (spin, slip_angle) in [(5.0, 1.2), (0.5, 0.8), (4.0, 0.4)] {
+        w.spin = spin;
+        let (fx, fy, end) = spin_substeps(&w, v_long, slip_angle, fmax, dt);
+        let mut one = w;
+        let (mut sx, mut sy) = (0.0, 0.0);
+        let mut first = None;
+        for _ in 0..n {
+            let (x, y, s) = spin_substeps(&one, v_long, slip_angle, fmax, h);
+            first.get_or_insert(y);
+            sx += x;
+            sy += y;
+            one.spin = s;
+        }
+        let (mx, my) = (sx / n as f64, sy / n as f64);
+        assert!(
+            (first.expect("a sub-step") - my).abs() > 1e-3 * fmax,
+            "the lateral force moves between sub-steps at spin {spin}"
+        );
+        assert!(
+            (fx - mx).abs() <= 1e-12 * fmax && (fy - my).abs() <= 1e-12 * fmax,
+            "spin {spin}: forces ({fx}, {fy}) against the sub-steps' mean ({mx}, {my})"
+        );
+        assert!(
+            (end - one.spin).abs() <= 1e-12 * spin.abs().max(1.0),
+            "spin {spin}: ends at {end} against {}",
+            one.spin
+        );
+    }
+}
+
+/// A heavy wheel's spin settles on its rolling speed from either side without crossing it.
+#[test]
+fn a_heavy_wheels_spin_settles_without_crossing_its_rolling_speed() {
+    let dt = SUBSTEP_DT;
+    let (v_long, fmax) = (1.0, 1000.0);
+    let mut w = Wheel::new(DVec3::ZERO);
+    w.wheel_inertia = 1.0;
+    w.wheel_inertia = dt * spin_rate(&w, fmax, v_long) / 3.5;
+    assert!((dt * spin_rate(&w, fmax, v_long) - 3.5).abs() < 1e-9);
+    let rolling = v_long / w.radius;
+    for delta in [0.1, -0.1] {
+        w.spin = rolling + delta;
+        let (_, _, spin) = spin_substeps(&w, v_long, 0.0, fmax, dt);
+        let after = spin - rolling;
+        assert!(
+            after * delta > 0.0 && after.abs() < delta.abs(),
+            "offset {delta} became {after}"
+        );
+    }
+}
