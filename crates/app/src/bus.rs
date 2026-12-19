@@ -163,7 +163,7 @@ pub struct GroundedRover(pub Option<RoverTelemetry>);
 #[derive(Resource, Default)]
 pub struct DiveThermal(pub Option<ThermalTelemetry>);
 
-/// Bridge from a flight scene to the bus publisher (WI 3326): the latest cockpit block.
+/// Bridge from the scenario scene's flight to the bus publisher (WI 3326): the latest cockpit block.
 /// `publish_telemetry` attaches it. `None` ⇒ no cockpit block.
 #[derive(Resource, Default)]
 pub struct FlightCockpit(pub Option<CockpitTelemetry>);

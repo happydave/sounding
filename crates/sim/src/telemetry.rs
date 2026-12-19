@@ -93,8 +93,8 @@ pub struct Telemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engagement_events: Option<Vec<String>>,
     /// What the flight cockpit shows (WI 3326): the own craft's pose, throttle, SAS
-    /// and camera view, and each peer marker's numbers. Present while a flight scene
-    /// runs. Additive; absent ⇒ not serialized.
+    /// and camera view, and each peer marker's numbers. Present while the scenario
+    /// scene flies a craft (play, launch, autopilot). Additive; absent ⇒ not serialized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cockpit: Option<CockpitTelemetry>,
 }

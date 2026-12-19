@@ -35,6 +35,8 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -143,6 +145,7 @@ class Gains:
     max_hold_s: float = 0.6
     settle_omega: float = 0.01
     settle_s: float = 0.3
+    settle_max_s: float = 2.0
     # Throttle: Shift/Ctrl ramp it at 1.0 a second.
     throttle_rate: float = 1.0
     throttle_deadband: float = 0.015
@@ -157,19 +160,19 @@ class Gains:
 OPPOSITE = {"w": "s", "s": "w", "a": "d", "d": "a"}
 
 
-def attitude_key(q, axis, omega, gains):
+def attitude_key(q, axis, omega, gains, settled=False):
     """The attitude key that turns the nose toward `axis` (world) and its hold time `t`, or None.
     W/S turn about body +x/−x, A/D about body +z/−z; one axis per step, the one with the larger
     error, since a key released while another is held hands its axis back to SAS's old target. The
     turn is a doublet (`attitude_doublet`): `t` = √(θ/α). No key while the craft still turns faster
-    than the settle rate."""
+    than the settle rate, unless `settled` (the settle time has passed)."""
     n = nose(q)
     c = cross(n, axis)
     s, cs = norm(c), dot(n, axis)
     angle = math.atan2(s, cs)
     if angle < math.radians(gains.min_angle_deg) or s == 0.0:
         return None
-    if norm(omega) > gains.settle_omega:
+    if not settled and norm(omega) > gains.settle_omega:
         return None
     body = qrot(qconj(q), scale(c, angle / s))
     if abs(body[0]) >= abs(body[2]):
@@ -229,6 +232,7 @@ class Pilot:
         self.hover = self.gains.hover0
         self.last_t = None
         self.attitude_free_at = -math.inf
+        self.settled_at = -math.inf
 
     def decide(self, snap, aim, aim_vel=(0.0, 0.0, 0.0), floor=False):
         """Keys as `[(key, start, end)]` in seconds from now; `snap` is the bus's telemetry (its
@@ -248,10 +252,12 @@ class Pilot:
         if k:
             keys.append((k[0], 0.0, k[1]))
         if t >= self.attitude_free_at:
-            k = attitude_key(c["orientation"], unit(thrust), c["angular_velocity"], g)
+            k = attitude_key(c["orientation"], unit(thrust), c["angular_velocity"], g,
+                             settled=t >= self.settled_at)
             if k:
                 keys += attitude_doublet(*k)
                 self.attitude_free_at = t + 2.0 * k[1] + g.settle_s
+                self.settled_at = t + 2.0 * k[1] + g.settle_max_s
         return keys
 
 
@@ -342,11 +348,13 @@ def one_contact(seqs_a, seqs_b, relayed):
     return ok, f"seqs alpha {sorted(set(seqs_a))} bravo {sorted(set(seqs_b))}, verdicts_relayed={relayed}"
 
 
-def keys_only(requests, after):
-    """(ok, detail): every POST the run sent after `after` (wall time) went to `/input`."""
-    others = [r for r in requests
-              if r["t"] >= after and r["method"] == "POST" and r["path"] != "/input"]
-    posts = sum(1 for r in requests if r["t"] >= after and r["method"] == "POST")
+def keys_only(requests, after, bus_ports):
+    """(ok, detail): every POST the run sent to an instance's bus (`bus_ports`) after `after` (wall
+    time) went to `/input`. The server's watcher posts its own handshakes; those steer nothing."""
+    posts = [r for r in requests
+             if r["t"] >= after and r["method"] == "POST" and r["port"] in bus_ports]
+    others = [r for r in posts if r["path"] != "/input"]
+    posts = len(posts)
     if not posts:
         return False, "no POST after the pairing: nothing steered"
     if others:
@@ -407,6 +415,13 @@ def check_sim_rate(rates, minimum):
         raise Refused(f"sim slower than {minimum}x wall speed: {slow}")
 
 
+def log_present(text):
+    """(ok, detail) before `log_clean`: a missing or empty log shows nothing clean."""
+    if not text.strip():
+        return False, "the log is missing or empty"
+    return True, f"{len(text.splitlines())} lines"
+
+
 def log_clean(text):
     bad = [line for line in text.splitlines() if "Path not found" in line or "panicked" in line]
     return not bad, (bad[0][:200] if bad else "no `Path not found`, no `panicked`")
@@ -414,28 +429,54 @@ def log_clean(text):
 
 # -- the buses -----------------------------------------------------------------------------------
 
+class RequestLog:
+    """Every HTTP request this process sends between `install()` and `remove()`. It wraps urllib's
+    `urlopen`, which `Bus`, `mp_e2e`'s helpers and its watcher all call, so the launcher's pairing
+    and the watcher are logged beside the keys."""
+
+    def __init__(self):
+        self.entries, self.lock, self._orig = [], threading.Lock(), None
+
+    def install(self):
+        orig = self._orig = urllib.request.urlopen
+
+        def logged(req, *a, **kw):
+            is_req = isinstance(req, urllib.request.Request)
+            url = req.full_url if is_req else req
+            data = req.data if is_req else kw.get("data")
+            body = None
+            if data:
+                try:
+                    body = json.loads(data)
+                except ValueError:
+                    body = data.decode(errors="replace")
+            parts = urllib.parse.urlsplit(url)
+            with self.lock:
+                self.entries.append({"t": time.monotonic(), "method": "POST" if data else "GET",
+                                     "port": parts.port, "path": parts.path, "body": body})
+            return orig(req, *a, **kw)
+
+        urllib.request.urlopen = logged
+
+    def remove(self):
+        if self._orig is not None:
+            urllib.request.urlopen, self._orig = self._orig, None
+
+
 class Bus:
-    """One instance's runtime bus. Every request goes through here and into the run's request log."""
+    """One instance's runtime bus."""
 
-    def __init__(self, name, port, log, lock):
-        self.name, self.port, self.log, self.lock = name, port, log, lock
-
-    def _note(self, method, path, body):
-        with self.lock:
-            self.log.append({"t": time.monotonic(), "bus": self.name, "method": method,
-                             "path": path, "body": body})
+    def __init__(self, name, port):
+        self.name, self.port = name, port
+        self.shot_lock = threading.Lock()
 
     def telemetry(self):
-        self._note("GET", "/telemetry", None)
         return json.loads(mp_e2e.http(self.port, "/telemetry"))
 
     def key(self, key, action):
-        body = {"key": {"key": key, "action": action}}
-        self._note("POST", "/input", body)
-        mp_e2e.http(self.port, "/input", body)
+        mp_e2e.http(self.port, "/input", {"key": {"key": key, "action": action}})
 
     def screenshot_path(self):
-        self._note("GET", "/screenshot", None)
         return json.loads(mp_e2e.http(self.port, "/screenshot"))["path"]
 
     def fresh(self, after, timeout=5.0):
@@ -606,8 +647,19 @@ class FlyIn:
 
     # -- the aims (each read from its own pilot's bus) --------------------------------------------
 
+    def after_contact(self):
+        """Each craft backs off after the contact, unless its verdict says it was destroyed: a
+        destroyed craft is no longer flown. Called again as each `destroyed` answer lands."""
+        for name in ("alpha", "bravo"):
+            if self.destroyed[name] is True:
+                self.phase[name] = "destroyed"
+            elif self.phase[name] != "destroyed":
+                self.phase[name] = "retreat"
+
     def aim_alpha(self, snap):
         c = snap["cockpit"]
+        if self.phase["alpha"] == "destroyed":
+            return None
         if self.phase["alpha"] == "retreat":
             if "alpha" not in self.retreat:
                 row = own_row(snap, "bravo")
@@ -645,8 +697,9 @@ class FlyIn:
         if phase == "retreat":
             if "bravo" not in self.retreat:
                 row = own_row(snap, "alpha")
-                toward = unit(sub(row["position"], c["position"])) if row else [1.0, 0.0, 0.0]
-                self.retreat["bravo"] = sub(c["position"], scale(toward, self.plan.back_off_m))
+                away = sub(c["position"], row["position"]) if row else [1.0, 0.0, 0.0]
+                away = unit([away[0], 0.0, away[2]]) if norm([away[0], 0.0, away[2]]) > 0 else [1.0, 0.0, 0.0]
+                self.retreat["bravo"] = add(c["position"], scale(away, self.plan.back_off_m))
             return self.retreat["bravo"], (0.0, 0.0, 0.0), False
         return None
 
@@ -657,15 +710,17 @@ class FlyIn:
         for name, bus in (("alpha", self.a), ("bravo", self.b)):
             def take(name=name, bus=bus):
                 dest = self.out / f"{point}-{name}.png"
-                try:
-                    mp_e2e.copy_whole_png(bus.screenshot_path(), dest, 15.0)
-                    self.shots[(point, name)] = dest
-                except (OSError, TimeoutError, KeyError) as e:
-                    print(f"  WARNING: {point} {name} screenshot not captured ({e})")
+                # The bus writes one file per port and deletes it on each request: a second request
+                # before this copy is done would hand this point the later frame.
+                with bus.shot_lock:
+                    try:
+                        mp_e2e.copy_whole_png(bus.screenshot_path(), dest, 15.0)
+                        self.shots[(point, name)] = dest
+                    except (OSError, TimeoutError, KeyError) as e:
+                        print(f"  WARNING: {point} {name} screenshot not captured ({e})")
             th = threading.Thread(target=take, daemon=True)
             th.start()
             self.shot_threads.append(th)
-            # One shot at a time per bus: the bus writes one file per port.
         print(f"  screenshots requested: {point}")
 
     def check(self, name, ok, detail):
@@ -675,7 +730,9 @@ class FlyIn:
     def latch(self, name, snap):
         v = (snap.get("engagement") or {}).get("last_verdict")
         if v:
-            if not self.verdicts[name] or self.verdicts[name][-1]["seq"] != v.get("seq"):
+            key = (v.get("seq"), v.get("universe_time"))
+            last = self.verdicts[name][-1] if self.verdicts[name] else None
+            if last is None or (last.get("seq"), last.get("universe_time")) != key:
                 self.verdicts[name].append(dict(v))
             if self.destroyed[name] is None and v.get("destroyed") is not None:
                 self.destroyed[name] = v["destroyed"]
@@ -694,10 +751,21 @@ class FlyIn:
 
     # -- the choreography -------------------------------------------------------------------------
 
+    def ensure_sas_hold(self, bus):
+        """SAS in Hold before a launch: `T` toggles Hold and Off, so it is tapped only when the
+        cockpit reads another mode, then the run waits for `hold`."""
+        sas = self.wait(f"{bus.name}'s cockpit block", lambda: (bus.telemetry().get("cockpit") or {}).get("sas"),
+                        self.plan.view_timeout)
+        if sas != "hold":
+            bus.key("t", "tap")
+            self.wait(f"{bus.name}'s SAS in hold", lambda: bus.telemetry()["cockpit"]["sas"] == "hold",
+                      self.plan.view_timeout)
+
     def run(self):
         p = self.plan
         print("== the target goes up ==")
-        self.marks["paired"] = time.monotonic()
+        self.marks.setdefault("paired", time.monotonic())
+        self.ensure_sas_hold(self.a)
         fa = Flight(self.a, Pilot(self.gains), self.aim_alpha, p.propellant_floor)
         self.flights.append(fa)
         self.a.key("z", "tap")
@@ -710,6 +778,7 @@ class FlyIn:
                   norm(s["cockpit"]["velocity"]) < 1.0, p.settle_timeout)
 
         print("== the pilot launches and finds the craft ==")
+        self.ensure_sas_hold(self.b)
         fb = Flight(self.b, Pilot(self.gains), self.aim_bravo, p.propellant_floor)
         self.flights.append(fb)
         self.b.key("z", "tap")
@@ -724,6 +793,11 @@ class FlyIn:
                           (vb := self.b.telemetry()["cockpit"]["view"]) == "target" and (va, vb),
                           p.view_timeout)
         self.check("target view on both", views == ("target", "target"), f"views {views}")
+        stale = {n: (s.get("engagement") or {}).get("last_verdict")
+                 for n, s in (("alpha", self.a.telemetry()), ("bravo", self.b.telemetry()))}
+        stale = {n: v for n, v in stale.items() if v}
+        if stale:
+            raise FlyInFailure(f"a verdict before the approach: {stale}")
         self.marks["finding"] = time.monotonic()
         self.label_at("finding")
         self.shoot("finding")
@@ -753,9 +827,7 @@ class FlyIn:
         self.marks["impact"] = first
         self.label_at("impact", sb)
         self.shoot("impact")
-        for name in ("alpha", "bravo"):
-            if self.destroyed[name] is not True:
-                self.phase[name] = "retreat"
+        self.after_contact()
         if not approach_shot:
             self.marks["approach"] = None
 
@@ -769,6 +841,7 @@ class FlyIn:
             sa, sb = self.a.telemetry(), self.b.telemetry()
             self.latch("alpha", sa)
             self.latch("bravo", sb)
+            self.after_contact()
             if not after_shot and now >= after_at:
                 after_shot = True
                 self.marks["after"] = now
@@ -799,14 +872,15 @@ class FlyIn:
         self.marks[f"{point}_label"] = (f"{POINT_TITLES[point]}, {t:.1f} s after the pilot's launch",
                                         "bravo's marker: " + (row["label"] if row else "none"))
 
-    def assertions(self, request_log, logs):
+    def assertions(self, request_log, logs, bus_ports=None):
         p = self.plan
         va = self.verdicts["alpha"][0] if self.verdicts["alpha"] else None
         vb = self.verdicts["bravo"][0] if self.verdicts["bravo"] else None
         self.check("contact verdict on both buses", *compare_verdicts(va, vb))
         relayed = getattr(self, "relayed_count", None)
-        self.check("one contact", *one_contact([v["seq"] for v in self.verdicts["alpha"]],
-                                               [v["seq"] for v in self.verdicts["bravo"]], relayed))
+        self.check("one contact",
+                   *one_contact([(v["seq"], v["universe_time"]) for v in self.verdicts["alpha"]],
+                                [(v["seq"], v["universe_time"]) for v in self.verdicts["bravo"]], relayed))
         da, db = self.destroyed["alpha"], self.destroyed["bravo"]
         self.check("the survive/destroy answer on both buses",
                    da is not None and db is not None and da == db,
@@ -814,9 +888,11 @@ class FlyIn:
         self.check("marker agrees with telemetry", *marker_check(self.samples, dict(p.bounds)))
         self.check("the label reads the row", *label_check(self.samples))
         self.check("both instances stayed up", *getattr(self, "stayed_up", (False, "never checked")))
-        self.check("keys only", *keys_only(request_log, self.marks["paired"]))
+        ports = bus_ports or {self.a.port, self.b.port}
+        self.check("keys only", *keys_only(request_log, self.marks["paired"], ports))
         for name, text in logs.items():
-            self.check(f"logs clean: {name}", *log_clean(text))
+            ok, detail = log_present(text)
+            self.check(f"logs clean: {name}", *(log_clean(text) if ok else (ok, detail)))
         missing = [f"{pt}-{n}" for pt in POINTS for n in ("alpha", "bravo")
                    if not (self.shots.get((pt, n)) and mp_e2e.png_whole(self.shots[(pt, n)].read_bytes()))]
         self.check("four screenshot pairs", not missing,
@@ -908,10 +984,15 @@ class Launcher(mp_e2e.Harness):
         return True
 
 
-def write_fatal(out, error, fly, buses):
-    """`fatal.json`: the error, both buses' telemetry now, and the last 20 marker samples."""
-    fatal = {"error": f"{type(error).__name__}: {error}", "last_samples": fly.samples[-20:]}
+def write_fatal(out, error, fly, buses, final=None):
+    """`fatal.json`: the error (an exception, or the failed checks' names), both buses' telemetry
+    (`final` when the run already read it, else read now), and the last 20 marker samples."""
+    reason = error if isinstance(error, str) else f"{type(error).__name__}: {error}"
+    fatal = {"error": reason, "last_samples": fly.samples[-20:]}
     for name, bus in buses:
+        if final and name in final:
+            fatal[name] = final[name]
+            continue
         try:
             fatal[name] = bus.telemetry()
         except OSError as e:
@@ -954,7 +1035,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bin-dir", required=True, help="sounding, sounding_server, sounding_participant")
     ap.add_argument("--tree", required=True, help="the source tree the binaries were built from")
-    ap.add_argument("--commit", default="", help="the commit the tree holds, recorded as given")
+    ap.add_argument("--commit", required=True, help="the commit the tree holds, recorded as given")
     ap.add_argument("--server-port", type=int, default=7096)
     ap.add_argument("--push-port", type=int, default=7097)
     ap.add_argument("--bus-a", type=int, default=7098)
@@ -968,17 +1049,20 @@ def main(argv=None):
 
     launcher = Launcher(args)
     out = launcher.out
-    requests, lock = [], threading.Lock()
-    alpha = Bus("alpha", args.bus_a, requests, lock)
-    bravo = Bus("bravo", args.bus_b, requests, lock)
+    log = RequestLog()
+    requests = log.entries
+    alpha = Bus("alpha", args.bus_a)
+    bravo = Bus("bravo", args.bus_b)
     watcher = {}
     fly = FlyIn(alpha, bravo, out, alive=launcher.alive_all,
                 relayed=lambda: watcher["w"].push()["verdicts_relayed"])
     error = None
+    log.install()
     try:
         launcher.preflight()
         print("== launch and pair ==")
         launcher.launch()
+        fly.marks["paired"] = time.monotonic()
         rates = launcher.sim_rate()
         print(f"  sim rate {rates}")
         check_sim_rate(rates, args.min_sim_rate)
@@ -991,7 +1075,11 @@ def main(argv=None):
     finally:
         for f in fly.flights:
             f.stop.set()
+        for f in fly.flights:
+            f.join(timeout=10)
             f.keyboard.release_all()
+        for th in fly.shot_threads:
+            th.join(timeout=20)
         try:
             launcher.teardown()
         except Exception as e:
@@ -1000,8 +1088,13 @@ def main(argv=None):
     for name in ("server", "alpha", "bravo"):
         path = out / f"{name}.log"
         logs[name] = path.read_text(errors="replace") if path.exists() else ""
+    log.remove()
     if error is None:
-        fly.assertions(requests, logs)
+        fly.assertions(requests, logs, {args.bus_a, args.bus_b})
+        failed = [n for n, ok, _ in fly.checks if not ok]
+        if failed:
+            write_fatal(out, "failed: " + ", ".join(failed), fly, (("alpha", alpha), ("bravo", bravo)),
+                        final=getattr(fly, "final", None))
     try:
         sheet = fly.sheet()
         print(f"  sheet -> {sheet}")
@@ -1017,6 +1110,7 @@ def main(argv=None):
         "verdicts": fly.verdicts,
         "destroyed": fly.destroyed,
         "samples": fly.samples,
+        "final": getattr(fly, "final", None),
         "requests": requests,
         "marks": {k: v for k, v in fly.marks.items()},
         "plan": {k: getattr(fly.plan, k) for k in fly.plan.__dataclass_fields__},

@@ -62,6 +62,23 @@ class AttitudeKeys(unittest.TestCase):
         self.assertEqual(self.key([0, 0, 1], omega=(0.0, 0.0, 0.005)), "w")
         self.assertIsNone(self.key([0, 0, 1], omega=(0.03, 0.0, 0.0)))
 
+    def test_the_settle_time_ends_the_wait_for_a_still_craft(self):
+        def snap(t, omega):
+            return {"time": t, "cockpit": {"position": [0.0, 30.0, 0.0], "velocity": [0.0, 0.0, 0.0],
+                                           "orientation": UP, "angular_velocity": list(omega),
+                                           "throttle": 0.6}}
+        pilot = fly.Pilot(self.g)
+        aim = [40.0, 30.0, 0.0]
+        first = [k for k, _, _ in pilot.decide(snap(10.0, (0, 0, 0)), aim) if k in "wasd"]
+        self.assertTrue(first, "a still craft turns")
+        free = pilot.attitude_free_at
+        spin = (0.0, 0.03, 0.0)  # above the settle rate, and stays there
+        self.assertFalse([k for k, _, _ in pilot.decide(snap(free + 0.1, spin), aim) if k in "wasd"],
+                         "still turning, inside the settle time")
+        later = pilot.settled_at + 0.1
+        self.assertTrue([k for k, _, _ in pilot.decide(snap(later, spin), aim) if k in "wasd"],
+                        "the settle time has passed")
+
     def test_the_doublet_turns_the_angle_and_stops(self):
         k = fly.attitude_key(UP, tilted([0, 0, 1], 2.0), [0, 0, 0], self.g)
         self.assertAlmostEqual(self.g.alpha * k[1] ** 2, math.radians(2.0), delta=math.radians(0.1))
@@ -101,6 +118,68 @@ class Guidance(unittest.TestCase):
         v_floor, _ = fly.guidance(pos, [0.0] * 3, aim, [0.0] * 3, g, floor=True)
         self.assertLess(v_free[0], g.closing_floor)
         self.assertAlmostEqual(v_floor[0], g.closing_floor)
+
+
+class Aims(unittest.TestCase):
+    """The aim each pilot is handed per phase, from synthetic snapshots of its own bus."""
+
+    def snap(self, pos, vel=(0.0, 0.0, 0.0), row=None):
+        c = {"position": list(pos), "velocity": list(vel), "targets": [row] if row else []}
+        return {"cockpit": c}
+
+    def row(self, player, pos, vel=(0.0, 0.0, 0.0), rng=None):
+        return {"player": player, "position": list(pos), "velocity": list(vel),
+                "range": rng if rng is not None else 20.0}
+
+    def setUp(self):
+        self.f = fly.FlyIn(None, None, tempfile.gettempdir())
+
+    def test_the_climb_is_straight_up_from_where_bravo_started(self):
+        aim, vel, floor = self.f.aim_bravo(self.snap((1.0, 2.4, -1.0)))
+        self.assertEqual(aim, [1.0, 2.4 + self.f.plan.climb_m, -1.0])
+        aim, _, _ = self.f.aim_bravo(self.snap((1.0, 5.0, -1.0)))
+        self.assertEqual(aim, [1.0, 2.4 + self.f.plan.climb_m, -1.0], "the start is kept")
+
+    def test_steering_without_a_marker_holds_no_keys(self):
+        self.f.phase["bravo"] = "steer"
+        self.assertIsNone(self.f.aim_bravo(self.snap((0.0, 10.0, 0.0))))
+
+    def test_the_level_point_is_on_bravos_side_at_alphas_height(self):
+        self.f.phase["bravo"] = "steer"
+        alpha = self.row("alpha", (25.0, 30.0, 20.0), rng=40.0)
+        aim, vel, floor = self.f.aim_bravo(self.snap((0.0, 10.0, 20.0), row=alpha))
+        self.assertAlmostEqual(aim[1], 30.0)
+        self.assertAlmostEqual(aim[0], 25.0 - self.f.plan.standoff_m)
+        self.assertAlmostEqual(aim[2], 20.0)
+        self.assertFalse(floor)
+        self.assertFalse(self.f.levelled)
+
+    def test_levelled_latches_only_close_and_slow(self):
+        self.f.phase["bravo"] = "steer"
+        alpha = self.row("alpha", (25.0, 30.0, 20.0), rng=10.0)
+        level = (25.0 - self.f.plan.standoff_m, 30.0, 20.0)
+        self.f.aim_bravo(self.snap(level, vel=(1.0, 0.0, 0.0), row=alpha))
+        self.assertFalse(self.f.levelled, "too fast")
+        self.f.aim_bravo(self.snap((level[0] - 2.0, 30.0, 20.0), row=alpha))
+        self.assertFalse(self.f.levelled, "too far")
+        aim, _, floor = self.f.aim_bravo(self.snap(level, vel=(0.3, 0.0, 0.0), row=alpha))
+        self.assertTrue(self.f.levelled)
+        self.assertEqual(aim, [25.0, 30.0, 20.0], "then at the craft itself")
+        self.assertTrue(floor, "inside the final range")
+        far = self.row("alpha", (25.0, 30.0, 20.0), rng=self.f.gains.final_range_m + 1.0)
+        self.assertFalse(self.f.aim_bravo(self.snap(level, row=far))[2])
+
+    def test_both_retreats_back_off_horizontally_away_from_the_other(self):
+        self.f.phase.update(alpha="retreat", bravo="retreat")
+        a, _, _ = self.f.aim_alpha(self.snap((25.0, 30.0, 20.0), row=self.row("bravo", (24.0, 28.0, 20.0))))
+        b, _, _ = self.f.aim_bravo(self.snap((24.0, 28.0, 20.0), row=self.row("alpha", (25.0, 30.0, 20.0))))
+        self.assertEqual(a, [25.0 + self.f.plan.back_off_m, 30.0, 20.0])
+        self.assertEqual(b, [24.0 - self.f.plan.back_off_m, 28.0, 20.0])
+
+    def test_alpha_holds_its_point_until_the_contact(self):
+        aim, _, floor = self.f.aim_alpha(self.snap((0.0, 2.4, 0.0)))
+        self.assertEqual(aim, list(self.f.plan.hold_point))
+        self.assertFalse(floor)
 
 
 class ThrottleKeys(unittest.TestCase):
@@ -204,11 +283,11 @@ class Rocket:
             "propellant_kg": self.prop}}
 
 
-def fly_model(target, seconds=60.0, swap_pitch=False, floor_range=15.0):
+def fly_model(target, seconds=60.0, swap_pitch=False, floor_range=15.0, alpha_scale=1.0):
     """Flies the rocket at a fixed `target` as the live loop does: a snapshot every third frame, the
     pilot deciding on the last one it saw, keys applied from the next frame. Returns the closest
     approach, the closing speed then, and the time."""
-    rocket = Rocket(swap_pitch=swap_pitch)
+    rocket = Rocket(inertia=5_000.0 / (0.257 * alpha_scale), swap_pitch=swap_pitch)
     pilot = fly.Pilot()
     rocket.tap("z")
     snap = rocket.snapshot()
@@ -249,14 +328,19 @@ class ModelInTheLoop(unittest.TestCase):
         self.assertLess(d, 1.0, f"closest {d:.2f} m at {t:.1f} s")
         self.assertLessEqual(closing, 3.0, f"closing {closing:.2f} m/s at the closest point")
 
+    def test_a_wrong_alpha_estimate_still_gets_there(self):
+        for scale in (0.7, 1.4):
+            d, closing, t = fly_model(self.TARGET, alpha_scale=scale)
+            self.assertLess(d, 1.0, f"α×{scale}: closest {d:.2f} m at {t:.1f} s")
+
     def test_swapped_pitch_keys_never_get_there(self):
         d, _, t = fly_model(self.TARGET, swap_pitch=True)
         self.assertGreater(d, 5.0, f"closest {d:.2f} m at {t:.1f} s with W and S swapped")
 
-    def test_two_keys_released_apart_undo_part_of_a_turn(self):
+    def test_two_keys_released_apart_change_the_first_released_turn(self):
         """The model's own check: with W held 0.4 s and A 0.2 s together, A's axis goes back to SAS
-        on its old target once A is up while W is still held, so A's turn is not the one A alone
-        gives (½·α·t², kept by the re-capture on full release)."""
+        on its old target once A is up while W is still held, so A's turn ends far from the one A
+        alone gives (½·α·t², kept by the re-capture on full release)."""
         def lean_after(keys):
             r = Rocket()
             r.throttle = 0.0
@@ -319,6 +403,24 @@ class Verdicts(unittest.TestCase):
         f.latch("alpha", {"engagement": {"last_verdict": verdict(destroyed=False)}})
         self.assertIs(f.destroyed["alpha"], True, "the first answer stays")
 
+    def test_a_reformed_engagements_seq_1_is_a_second_verdict(self):
+        f = fly.FlyIn(None, None, tempfile.gettempdir())
+        f.latch("alpha", {"engagement": {"last_verdict": verdict()}})
+        f.latch("alpha", {"engagement": {"last_verdict": verdict(universe_time=80.5)}})
+        self.assertEqual(len(f.verdicts["alpha"]), 2)
+        keys = [(v["seq"], v["universe_time"]) for v in f.verdicts["alpha"]]
+        self.assertFalse(fly.one_contact(keys, keys[:1], 1)[0])
+
+    def test_a_destroyed_craft_is_no_longer_flown(self):
+        f = fly.FlyIn(None, None, tempfile.gettempdir())
+        f.after_contact()
+        self.assertEqual(f.phase, {"alpha": "retreat", "bravo": "retreat"})
+        f.latch("alpha", {"engagement": {"last_verdict": verdict(destroyed=True)}})
+        f.latch("bravo", {"engagement": {"last_verdict": verdict(destroyed=False)}})
+        f.after_contact()
+        self.assertEqual(f.phase, {"alpha": "destroyed", "bravo": "retreat"})
+        self.assertIsNone(f.aim_alpha({"cockpit": {"position": [0.0, 30.0, 0.0]}}))
+
 
 def sample(dpos=(0.0, 0.0, 0.0), drange=0.0, dclosing=0.0, label=None):
     tr = {"position": [10.0, 30.0, 0.0], "range": 20.0, "closing": 1.5}
@@ -376,20 +478,23 @@ class MarkerCheck(unittest.TestCase):
 
 
 class KeysOnly(unittest.TestCase):
+    PORTS = {7098, 7099}
+
     def log(self, *posts):
-        return [{"t": 5.0, "method": "POST", "path": p} for p in posts] + [
-            {"t": 1.0, "method": "POST", "path": "/debug"}]
+        return [{"t": 5.0, "method": "POST", "port": 7099, "path": p} for p in posts] + [
+            {"t": 1.0, "method": "POST", "port": 7099, "path": "/debug"},
+            {"t": 5.0, "method": "POST", "port": 7096, "path": "/handshake"}]
 
     def test_input_only_passes(self):
-        self.assertTrue(fly.keys_only(self.log("/input", "/input"), after=2.0)[0])
+        self.assertTrue(fly.keys_only(self.log("/input", "/input"), 2.0, self.PORTS)[0])
 
     def test_a_command_post_fails(self):
-        ok, detail = fly.keys_only(self.log("/input", "/command"), after=2.0)
+        ok, detail = fly.keys_only(self.log("/input", "/command"), 2.0, self.PORTS)
         self.assertFalse(ok)
         self.assertIn("/command", detail)
 
     def test_no_posts_is_vacuous(self):
-        self.assertFalse(fly.keys_only(self.log(), after=2.0)[0])
+        self.assertFalse(fly.keys_only(self.log(), 2.0, self.PORTS)[0])
 
 
 class Limits(unittest.TestCase):
@@ -440,6 +545,11 @@ class Preflight(unittest.TestCase):
         with self.assertRaises(fly.Refused) as cm:
             fly.check_sim_rate({7098: 0.99, 7099: 0.6}, 0.9)
         self.assertIn("7099", str(cm.exception))
+
+    def test_a_missing_or_empty_log_is_not_clean(self):
+        self.assertFalse(fly.log_present("")[0])
+        self.assertFalse(fly.log_present("  \n")[0])
+        self.assertTrue(fly.log_present("INFO started")[0])
 
     def test_logs_clean(self):
         self.assertTrue(fly.log_clean("INFO ok\nWARN fine")[0])
@@ -520,8 +630,7 @@ class FailurePath(unittest.TestCase):
         self.bravo.close()
 
     def buses(self):
-        return (fly.Bus("alpha", self.alpha.port, self.log, self.lock),
-                fly.Bus("bravo", self.bravo.port, self.log, self.lock))
+        return fly.Bus("alpha", self.alpha.port), fly.Bus("bravo", self.bravo.port)
 
     def run_bounded(self, f, seconds=20.0):
         """Runs `f.run()` on a thread under a deadline; returns the exception it ended with."""
@@ -609,13 +718,75 @@ class FailurePath(unittest.TestCase):
         self.assertEqual(len(f.shot_threads), 2)
 
     def test_every_request_is_logged(self):
+        """Through the bus client and through `mp_e2e`'s own helpers alike."""
         a, _ = self.buses()
-        a.key("z", "tap")
-        a.telemetry()
-        self.assertEqual([(r["method"], r["path"], r["bus"]) for r in self.log],
-                         [("POST", "/input", "alpha"), ("GET", "/telemetry", "alpha")])
+        log = fly.RequestLog()
+        log.install()
+        try:
+            a.key("z", "tap")
+            a.telemetry()
+            mp_e2e.http(self.bravo.port, "/debug", {"join_subspace": "x"})
+        finally:
+            log.remove()
+        a.telemetry()  # after `remove`: not logged
+        self.assertEqual([(r["method"], r["port"], r["path"]) for r in log.entries],
+                         [("POST", self.alpha.port, "/input"), ("GET", self.alpha.port, "/telemetry"),
+                          ("POST", self.bravo.port, "/debug")])
+        self.assertEqual(log.entries[0]["body"], {"key": {"key": "z", "action": "tap"}})
 
-    def test_main_writes_fatal_json_on_a_failed_wait(self):
+    def test_shots_on_one_bus_never_overlap(self):
+        a, b = self.buses()
+        f = fly.FlyIn(a, b, self.out, plan=plan())
+        live, worst, lock = {}, {}, threading.Lock()
+
+        def slow_copy(src, dest, timeout):
+            name = Path(dest).name.split("-")[1]
+            with lock:
+                live[name] = live.get(name, 0) + 1
+                worst[name] = max(worst.get(name, 0), live[name])
+            time.sleep(0.2)
+            with lock:
+                live[name] -= 1
+        orig = mp_e2e.copy_whole_png
+        mp_e2e.copy_whole_png = slow_copy
+        try:
+            f.shoot("approach")
+            f.shoot("impact")
+            for th in f.shot_threads:
+                th.join(5)
+        finally:
+            mp_e2e.copy_whole_png = orig
+        self.assertEqual(worst, {"alpha.png": 1, "bravo.png": 1})
+
+    def test_sas_off_is_toggled_to_hold_once(self):
+        state = {"sas": "off"}
+
+        def bus_state(t):
+            snap = cockpit_at((0.0, 2.4, 0.0), t)
+            snap["cockpit"]["sas"] = state["sas"]
+            if any(k == ("t", "tap") for k in self.alpha.keys()):
+                state["sas"] = "hold"
+            return snap
+        self.alpha.state = bus_state
+        a, b = self.buses()
+        f = fly.FlyIn(a, b, self.out, plan=plan())
+        f.ensure_sas_hold(a)
+        self.assertEqual([k for k in self.alpha.keys() if k[0] == "t"], [("t", "tap")])
+        f.ensure_sas_hold(b)
+        self.assertEqual([k for k in self.bravo.keys() if k[0] == "t"], [], "hold already")
+
+    def test_a_verdict_before_the_approach_refuses_it(self):
+        engaged = lambda pos: (lambda t: {**cockpit_at(pos, t, view="target"), "engagement": {
+            "members": [{"player": "alpha", "presence": True}], "last_verdict": verdict()}})
+        self.alpha.state = engaged((25.0, 30.0, 20.0))
+        self.bravo.state = engaged((0.0, 2.4, 0.0))
+        a, b = self.buses()
+        f = fly.FlyIn(a, b, self.out, plan=plan())
+        e = self.run_bounded(f)
+        self.assertIsInstance(e, fly.FlyInFailure)
+        self.assertIn("before the approach", str(e))
+
+    def test_write_fatal_holds_both_buses_and_the_failed_wait(self):
         """`write_fatal`, which `main` calls on any failure: the error, both buses' telemetry and
         the last marker samples."""
         a, b = self.buses()
@@ -627,6 +798,15 @@ class FailurePath(unittest.TestCase):
         self.assertIn("cockpit", fatal["alpha"])
         self.assertIn("cockpit", fatal["bravo"])
         self.assertIn("last_samples", fatal)
+
+    def test_write_fatal_takes_the_runs_final_telemetry_for_a_failed_check(self):
+        a, b = self.buses()
+        f = fly.FlyIn(a, b, self.out, plan=plan())
+        final = {"alpha": {"marker": "a"}, "bravo": {"marker": "b"}}
+        fly.write_fatal(self.out, "failed: one contact", f, (("alpha", a), ("bravo", b)), final=final)
+        fatal = json.loads((self.out / "fatal.json").read_text())
+        self.assertEqual(fatal["error"], "failed: one contact")
+        self.assertEqual((fatal["alpha"], fatal["bravo"]), (final["alpha"], final["bravo"]))
 
 
 if __name__ == "__main__":
