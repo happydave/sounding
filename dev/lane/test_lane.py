@@ -241,7 +241,7 @@ class ShippedAllowlist(unittest.TestCase):
         other = f"{TS} ERROR bevy_render: boom"
         got = self.scan(GILRS_RAW, other)
         self.assertEqual((got["errors"], got["allowed_errors"]), ([other], 1))
-        self.assertTrue(core.judge(Judge.pose, 0, 7, 7, got, SIDE_OK, False, True))
+        self.assertEqual(core.judge(Judge.pose, 0, 7, 7, got, SIDE_OK, False, True), ["1 ERROR line(s)"])
 
 
 def launch(h, failures=()):
