@@ -24,7 +24,9 @@ use serde::Serialize;
 use sounding_sim::command::Command;
 use sounding_sim::diagnostics::ENERGY_DRIFT;
 use sounding_sim::sim::{CentralBody, Craft, SimClock, SimSystems};
-use sounding_sim::telemetry::{ActiveFlightTelemetry, RoverTelemetry, Telemetry, ThermalTelemetry};
+use sounding_sim::telemetry::{
+    ActiveFlightTelemetry, CockpitTelemetry, RoverTelemetry, Telemetry, ThermalTelemetry,
+};
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -161,6 +163,15 @@ pub struct GroundedRover(pub Option<RoverTelemetry>);
 #[derive(Resource, Default)]
 pub struct DiveThermal(pub Option<ThermalTelemetry>);
 
+/// Bridge from a flight scene to the bus publisher (WI 3326): the latest cockpit block.
+/// `publish_telemetry` attaches it. `None` ⇒ no cockpit block.
+#[derive(Resource, Default)]
+pub struct FlightCockpit(pub Option<CockpitTelemetry>);
+
+/// The telemetry publish, for a bridge writer to order itself before.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PublishTelemetry;
+
 /// Serves the runtime bus on `port`.
 pub struct BusPlugin {
     pub port: u16,
@@ -235,6 +246,7 @@ impl Plugin for BusPlugin {
             .init_resource::<ActiveFlight>()
             .init_resource::<GroundedRover>()
             .init_resource::<DiveThermal>()
+            .init_resource::<FlightCockpit>()
             .init_resource::<DebugCameraState>()
             .add_systems(
                 Update,
@@ -248,7 +260,12 @@ impl Plugin for BusPlugin {
             )
             .add_systems(
                 Update,
-                (publish_telemetry, publish_camera, publish_sky).in_set(SimSystems::Report),
+                (
+                    publish_telemetry.in_set(PublishTelemetry),
+                    publish_camera,
+                    publish_sky,
+                )
+                    .in_set(SimSystems::Report),
             );
         crate::frame_order::order_frame_systems(app);
 
@@ -440,6 +457,7 @@ fn publish_telemetry(
     active: Res<ActiveFlight>,
     rover: Res<GroundedRover>,
     thermal: Res<DiveThermal>,
+    cockpit: Res<FlightCockpit>,
     scenario: Option<Res<sounding_sim::director::ScenarioFlight>>,
     peers: Option<Res<crate::net::NetPeers>>,
     net_subspaces: Option<Res<crate::net::NetSubspaces>>,
@@ -461,6 +479,9 @@ fn publish_telemetry(
     // Attach the re-entry thermal readout when the dive scene has published one (WI 691).
     if let Some(t) = thermal.0 {
         snapshot = snapshot.with_thermal(t);
+    }
+    if let Some(c) = cockpit.0.clone() {
+        snapshot = snapshot.with_cockpit(c);
     }
     // Attach the running scenario's block when the director has spawned one (WI 550/551)
     // — the same constructor the mission evaluator queries, so wire and evaluator agree.

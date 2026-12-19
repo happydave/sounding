@@ -382,3 +382,71 @@ fn engagement_events_are_additive_and_round_trip() {
     let back: Telemetry = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
     assert_eq!(back.engagement_events, Some(lines));
 }
+
+fn cockpit_fixture() -> CockpitTelemetry {
+    CockpitTelemetry {
+        position: [3.0, 10.0, -4.0],
+        velocity: [0.5, -1.0, 0.0],
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        angular_velocity: [0.01, 0.0, -0.02],
+        throttle: 0.62,
+        propellant_kg: 4400.0,
+        sas: "hold".into(),
+        view: "target".into(),
+        targets: vec![CockpitTarget {
+            vessel_id: "v-alpha".into(),
+            player: "alpha".into(),
+            position: [25.0, 30.0, 20.0],
+            velocity: [0.0, 0.0, 0.0],
+            range: 34.4,
+            closing: 1.5,
+            label: "34 m · closing 2 m/s".into(),
+        }],
+    }
+}
+
+/// WI 3326: the cockpit block's keys are the harness's contract, so a rename fails
+/// here; it round-trips, and a snapshot without it carries no `cockpit` key.
+#[test]
+fn cockpit_block_keys_are_the_contract_and_round_trip() {
+    let set = Telemetry::capture(&SimClock::default(), None, 1.0, None).with_cockpit(cockpit_fixture());
+    let value = serde_json::to_value(&set).unwrap();
+    let cockpit = value["cockpit"].as_object().expect("cockpit is an object");
+    let mut keys: Vec<&str> = cockpit.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "angular_velocity",
+            "orientation",
+            "position",
+            "propellant_kg",
+            "sas",
+            "targets",
+            "throttle",
+            "velocity",
+            "view"
+        ]
+    );
+    let row = cockpit["targets"][0].as_object().expect("a target row");
+    let mut row_keys: Vec<&str> = row.keys().map(String::as_str).collect();
+    row_keys.sort_unstable();
+    assert_eq!(
+        row_keys,
+        ["closing", "label", "player", "position", "range", "velocity", "vessel_id"]
+    );
+    let back: Telemetry = serde_json::from_value(value).unwrap();
+    assert_eq!(back.cockpit, Some(cockpit_fixture()));
+
+    let bare = Telemetry::capture(&SimClock::default(), None, 1.0, None);
+    let json = serde_json::to_value(&bare).unwrap();
+    assert!(
+        json.as_object().unwrap().get("cockpit").is_none(),
+        "no cockpit key at all, not null: {json}"
+    );
+    let old: Telemetry = serde_json::from_str(
+        r#"{"time":1.0,"warp":1.0,"paused":false,"mu":1.0,"craft":null,"energy_drift":null}"#,
+    )
+    .unwrap();
+    assert!(old.cockpit.is_none());
+}

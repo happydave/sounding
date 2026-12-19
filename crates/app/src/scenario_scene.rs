@@ -24,6 +24,7 @@
 //! (pad: right-stick click), Home reset.
 
 mod camera;
+mod cockpit;
 
 use bevy::camera::Exposure;
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -40,7 +41,7 @@ use sounding_sim::director::{DirectorPlugin, PendingSpawn, ScenarioFlight, Scena
 use sounding_sim::fluid::MediumKind;
 use sounding_sim::scenario::{load_scenario, ScenarioRoots};
 use sounding_sim::session::{Outcome, Phase};
-use sounding_sim::sim::SimClock;
+use sounding_sim::sim::{SimClock, SimSystems};
 use sounding_sim::surface_mesh::AtmosphereParams;
 use sounding_sim::telemetry::ActiveFlightTelemetry;
 
@@ -148,6 +149,13 @@ impl Plugin for ScenarioScenePlugin {
                 )
                     .chain()
                     .in_set(FrameSystems::Scene),
+            )
+            // After the step, the camera and the markers (`FrameSystems::Follow`), before the publish.
+            .add_systems(
+                Update,
+                cockpit::publish_cockpit
+                    .in_set(SimSystems::Report)
+                    .before(crate::bus::PublishTelemetry),
             );
         crate::frame_order::order_frame_systems(app);
     }

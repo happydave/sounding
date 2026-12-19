@@ -47,6 +47,8 @@ gate test       cargo test --workspace
 gate lane-py    env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev/lane
 # The multiplayer e2e harness's screenshot copy (WI 3068).
 gate mp-e2e-py  env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev -p test_mp_e2e.py
+# The scripted fly-in's pilot and checks (WI 3326); the fly-in itself runs on ai3 (README).
+gate mp-flyin-py env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev -p test_mp_flyin.py
 # The dev MCP bridge's screenshot wait (WI 3069).
 gate mcp-py     env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev/mcp -p test_screenshot.py
 # The bridge's stdio self-test; bounded, since a hung bridge blocks its reads.

@@ -368,3 +368,52 @@ fn shot_filename_suffixes_only_off_default() {
     assert_eq!(shot_filename(DEFAULT_PORT), "sounding-screenshot.png");
     assert_eq!(shot_filename(8788), "sounding-screenshot-8788.png");
 }
+
+/// Runs `publish_telemetry` for `frames` updates in a minimal world holding `cockpit` and returns the
+/// newest published snapshot.
+fn published_after(frames: u32, cockpit: Option<CockpitTelemetry>) -> Option<serde_json::Value> {
+    let ring = Arc::new(Mutex::new(VecDeque::new()));
+    let mut world = World::new();
+    world.insert_resource(BusTelemetry(ring.clone()));
+    world.insert_resource(SimClock::default());
+    world.insert_resource(CentralBody::EARTHLIKE);
+    world.insert_resource(DiagnosticsStore::default());
+    world.insert_resource(ActiveFlight::default());
+    world.insert_resource(GroundedRover::default());
+    world.insert_resource(DiveThermal::default());
+    world.insert_resource(FlightCockpit(cockpit));
+    let publish = world.register_system(publish_telemetry);
+    for _ in 0..frames {
+        world.run_system(publish).expect("publish runs");
+    }
+    let newest = ring.lock().unwrap().back().cloned();
+    newest.map(|json| serde_json::from_str(&json).unwrap())
+}
+
+fn cockpit_fixture() -> CockpitTelemetry {
+    CockpitTelemetry {
+        position: [1.0, 2.0, 3.0],
+        velocity: [0.0; 3],
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        angular_velocity: [0.0; 3],
+        throttle: 0.5,
+        propellant_kg: 10.0,
+        sas: "hold".into(),
+        view: "chase".into(),
+        targets: vec![],
+    }
+}
+
+/// WI 3326: the bridge's cockpit block reaches the published snapshot, and an empty bridge publishes
+/// no `cockpit` key. The ring takes every third update, so both cases first see a snapshot exist.
+#[test]
+fn publish_attaches_the_cockpit_block_only_when_a_scene_set_one() {
+    let with = published_after(3, Some(cockpit_fixture())).expect("a snapshot after three updates");
+    assert_eq!(with["cockpit"]["position"], serde_json::json!([1.0, 2.0, 3.0]));
+    assert_eq!(with["cockpit"]["sas"], "hold");
+    let without = published_after(3, None).expect("a snapshot after three updates");
+    assert!(
+        without.get("cockpit").is_none(),
+        "an empty bridge attaches nothing: {without}"
+    );
+}

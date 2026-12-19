@@ -92,6 +92,52 @@ pub struct Telemetry {
     /// serialized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engagement_events: Option<Vec<String>>,
+    /// What the flight cockpit shows (WI 3326): the own craft's pose, throttle, SAS
+    /// and camera view, and each peer marker's numbers. Present while a flight scene
+    /// runs. Additive; absent ⇒ not serialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cockpit: Option<CockpitTelemetry>,
+}
+
+/// The flight cockpit on the bus (WI 3326). Positions are pad-local metres (the
+/// central-body position less `(0, surface_radius, 0)`), the frame the markers use.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct CockpitTelemetry {
+    /// The own craft's centre of mass.
+    pub position: [f64; 3],
+    /// m/s.
+    pub velocity: [f64; 3],
+    /// Body → world, `[x, y, z, w]`.
+    pub orientation: [f64; 4],
+    /// rad/s, world frame.
+    pub angular_velocity: [f64; 3],
+    /// The first engine's throttle command, 0 with no engine.
+    pub throttle: f64,
+    /// kg.
+    pub propellant_kg: f64,
+    /// `off`, `hold`, `kill_rotation` or `point`.
+    pub sas: String,
+    /// `chase` or `target`.
+    pub view: String,
+    /// One row per peer marker, in the markers' order.
+    pub targets: Vec<CockpitTarget>,
+}
+
+/// One peer marker's numbers (WI 3326).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct CockpitTarget {
+    pub vessel_id: String,
+    pub player: String,
+    /// Where the ghost is drawn, pad-local metres.
+    pub position: [f64; 3],
+    /// m/s.
+    pub velocity: [f64; 3],
+    /// Metres from the own craft.
+    pub range: f64,
+    /// m/s, positive while the gap shrinks.
+    pub closing: f64,
+    /// The marker's range line as drawn.
+    pub label: String,
 }
 
 /// One materialized remote vessel on the bus (WI 857): the data-side view of a
@@ -578,6 +624,7 @@ impl Telemetry {
             subspaces: None,
             engagement: None,
             engagement_events: None,
+            cockpit: None,
         }
     }
 
@@ -661,6 +708,13 @@ impl Telemetry {
     /// the other additive blocks.
     pub fn with_engagement_events(mut self, events: Vec<String>) -> Self {
         self.engagement_events = Some(events);
+        self
+    }
+
+    /// Attach the flight cockpit block (WI 3326). Builder-style, mirroring the
+    /// other additive blocks.
+    pub fn with_cockpit(mut self, cockpit: CockpitTelemetry) -> Self {
+        self.cockpit = Some(cockpit);
         self
     }
 }
