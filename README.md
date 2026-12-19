@@ -61,7 +61,8 @@ live in the project's `tickets` repository under `docs/projects/sounding/`.
 - Quality gates: `dev/gates.sh [tag]` runs the full chain as discrete steps — `cargo fmt --all
   --check`, `cargo build` (plain and `--features dev`), `cargo clippy --all-targets` (plain and
   `dev`, warnings denied), `cargo test --workspace`, the Python unit tests of `dev/lane`,
-  `dev/mp_e2e.py` (`dev/test_mp_e2e.py`), the dev MCP bridge's screenshot wait
+  `dev/mp_e2e.py` (`dev/test_mp_e2e.py`), the scripted fly-in (`dev/test_mp_flyin.py`), the dev
+  MCP bridge's screenshot wait
   (`dev/mcp/test_screenshot.py`) and its stdio self-test (`dev/mcp/test_bridge.py`), the
   headless `cargo tree` checks below, and
   unchanged goldens — logging each to `tmp/gate_<tag>_<step>.log` and stopping at the first failure
@@ -137,7 +138,12 @@ actual path from the `GET /screenshot` response either way). Defaults unchanged.
   `thermal` blocks when a scene publishes them — e.g. `thermal.max_skin_temp` in the dive;
   the multiplayer `peers` / `subspaces` blocks while connected, and `engagement`
   (WI 1331) while engaged — carrying `last_verdict` after a contact verdict,
-  with `applied_to_us` / `delta_v_mps` / `destroyed` for this craft (WI 1332)).
+  with `applied_to_us` / `delta_v_mps` / `destroyed` for this craft (WI 1332));
+  and a `cockpit` block while the scenario scene flies a craft (WI 3326): the
+  craft's pad-local position, velocity, orientation `[x, y, z, w]`, angular
+  velocity, throttle, propellant, SAS mode and camera view, plus one row per peer
+  marker (position, velocity, range, closing speed, and the range line it draws)
+  — what the screen shows, as data).
 - `POST /command` — inject a JSON command into the flight-control executor;
   malformed input returns HTTP 400.
 - `POST /input` — **dev builds only** (`--features dev`; 404 otherwise, WI 830):
@@ -193,6 +199,18 @@ taken. `--keep` leaves the windows running so a human can take over (`F9` panel,
 after the M4 legs both instances are relaunched fresh on the pad in one subspace, ready to
 fly one craft into the other) — the milestone gate's setup tool, not its replacement.
 Without a display, run it under a virtual one (`Xvfb :93 &`, then `DISPLAY=:93`).
+
+A **scripted fly-in** lives at [`dev/mp_flyin.py`](dev/mp_flyin.py) (WI 3326): one command
+(`python3 dev/mp_flyin.py --bin-dir <dir> --tree <dir> --commit <sha>`) launches the server and
+two `play` instances in capture mode (off-screen, 60 fps; it needs a GPU host) and flies one craft
+into the other with keys alone — each pilot reads its own bus's `cockpit` block and steers through
+`POST /input`, so a dev build is required. It passes when one contact verdict lands identically on
+both buses and the pilot's marker agrees with both craft's own telemetry, writes `verdict.json`
+(every check, the marker samples, every request the run sent, the binaries' and tree's digests)
+and a labelled sheet of both windows at finding the craft, approach, impact and after into
+`tmp/flyin/<stamp>/`, and exits 0 on a pass, 1 on a failed check, 2 when a precondition (a taken
+port, a missing or non-dev binary, another process on a bus port, a slow sim) refuses the run. Its
+ports are 7096 (server), 7097 (push) and 7098/7099 (the two buses).
 
 ## Visual-test lane
 

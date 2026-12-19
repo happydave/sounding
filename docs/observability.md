@@ -22,13 +22,20 @@ metrics; `crates/sim/src/{telemetry,diagnostics}.rs`; the `Telemetry` snapshot i
 
 ## The Glass Cockpit (sub-initiative `sounding-observability`, 642–648 done)
 
-The dev-MCP thread became its own [design + sub-initiative](../../../tickets/docs/projects/sounding-observability/project.md)
+The dev-MCP thread became its own [design + sub-initiative](../../../tickets/docs/projects/sounding/observability/project.md)
 ("Glass Cockpit"): make the running sim legible to a human and to the assistant, on the always-on bus.
 Shipped (crate ≥ 0.1.78), four layers:
 
 - **Data** — `Telemetry.rover` block (WI 640) with per-wheel **contact** (`tire_contact`, rover
   `grounded`, WI 642) and **slip ratio** (WI 650); a bounded **history ring** served at
   `GET /telemetry/history` (WI 644).
+- **Flight cockpit data** — `Telemetry.cockpit` (WI 3326), published while the scenario scene flies a
+  craft: the craft's pad-local position and velocity (the frame the peer markers use), orientation
+  `[x, y, z, w]`, angular velocity, throttle, propellant, SAS mode and camera view, and one row per
+  peer marker with its position, velocity, range, closing speed and the range line drawn on screen.
+  Built by a pure function (`crates/app/src/scenario_scene/cockpit.rs`) after the camera and markers
+  update and handed to the publisher through the `FlightCockpit` bridge; `dev/mp_flyin.py` flies from
+  it.
 - **Control** — `Command::Step { seconds }` advances a **paused** scene a known beat (`.` key + bus),
   on top of WI 638 pause (WI 643).
 - **Presentation** — a reusable autoscaled **sparkline** (WI 645) hosted in a toggleable (`G`)
