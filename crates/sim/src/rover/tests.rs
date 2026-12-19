@@ -3454,6 +3454,7 @@ fn locked_patch() -> HoldPatch {
         brake: 4.0e3,
         radius: 0.5,
         grip_left: 300.0,
+        law: 0.0,
     }
 }
 
@@ -3493,10 +3494,14 @@ fn a_braked_wheel_holds_its_patch_on_the_stick() {
 
 #[test]
 fn a_braked_wheel_slips_past_its_grip_or_its_brake() {
-    // 1,000 N against 300 N of grip; then 1,000 N against a 200 N brake with ample grip.
+    // 1,000 N against 300 N of grip, where the slip law gives 350 N; then 1,000 N against a 200 N
+    // brake with ample grip, where the slip law gives nothing.
     let anchor = Some(DVec3::new(0.0, 0.0, -0.001));
     for patch in [
-        locked_patch(),
+        HoldPatch {
+            law: -350.0,
+            ..locked_patch()
+        },
         HoldPatch {
             grip_left: 1.0e4,
             brake: 100.0,
@@ -3515,6 +3520,48 @@ fn a_braked_wheel_slips_past_its_grip_or_its_brake() {
         ..locked_patch()
     };
     assert!(brake_hold(&patch, anchor, GRIP_K, GRIP_C).0.is_some());
+}
+
+/// Past its grip, a locked wheel whose slip law gives less than the grip slides at the grip (WI 3288),
+/// opposing its offset, with the anchor at the patch.
+#[test]
+fn a_braked_wheel_slides_at_its_grip_where_the_slip_law_gives_less() {
+    let patch = HoldPatch {
+        law: -50.0,
+        ..locked_patch()
+    };
+    for (anchor_z, force) in [(-0.001, -300.0), (0.001, 300.0)] {
+        assert_eq!(
+            brake_hold(&patch, Some(DVec3::new(0.0, 0.0, anchor_z)), GRIP_K, GRIP_C),
+            (Some(force), Some(DVec3::ZERO)),
+            "anchor at z {anchor_z}"
+        );
+    }
+}
+
+/// A strut's force cap is six times its corner's sprung weight at the rover's gravity or standard
+/// gravity, whichever is greater (WI 3288).
+#[test]
+fn a_struts_force_cap_holds_its_weight_at_standard_gravity_or_more() {
+    let corner = |g: f64| {
+        let rover = assemble_rover(&chassis_with_stations(), DVec3::ZERO, g)
+            .expect("a rover")
+            .rover;
+        (
+            rover.body.mass / rover.wheels.len() as f64,
+            rover.wheels[0].max_force,
+        )
+    };
+    let (m, _) = corner(1.62);
+    assert!(6.0 * m * 1.62 > 1.0e3, "above the floor at 1.62 m/s²");
+    for (g, weight) in [(1.62, 9.80665), (9.81, 9.81), (20.0, 20.0)] {
+        let (m, cap) = corner(g);
+        let expected = 6.0 * m * weight;
+        assert!(
+            (cap - expected).abs() <= 1e-12 * expected,
+            "at {g} m/s²: {cap} N against {expected} N"
+        );
+    }
 }
 
 #[test]

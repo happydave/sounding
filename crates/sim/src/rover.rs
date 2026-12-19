@@ -43,6 +43,8 @@ const AUDIT_SLOPE_TRANSFER: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// The largest friction a surface material carries (bedrock): the rover audit sizes a wheel's spin
 /// law at it (WI 3279).
 const AUDIT_FRICTION: f64 = SurfaceMaterial::BEDROCK.friction;
+/// Standard gravity (m/s²): the strut force cap holds a corner's weight at no less than this (WI 3288).
+const STANDARD_GRAVITY: f64 = 9.80665;
 /// The most sub-steps a wheel's spin takes in one substep (WI 3279), which bounds a step's cost. A
 /// wheel whose spin law needs more fails its spin coupling in the rover audit.
 pub const MAX_SPIN_SUBSTEPS: usize = 64;
@@ -222,7 +224,9 @@ pub struct Wheel {
     pub stiffness: f64,
     /// Suspension damping (N·s/m).
     pub damping: f64,
-    /// Maximum normal force (N) — clamps the stiff response to a hard landing.
+    /// Maximum normal force (N) — clamps the stiff response to a hard landing. Assembled as six times the
+    /// corner's sprung weight at the rover's gravity or standard gravity, whichever is greater, at least
+    /// 1000 N.
     pub max_force: f64,
     /// Steering angle about the body up axis (rad).
     pub steer: f64,
@@ -702,6 +706,11 @@ impl Rover {
                 grip_c,
             );
             w.grip_anchor = anchor;
+            // Rolling resistance, scaled up for a damaged corner (blown tire / bent rim, WI 631b).
+            let rolling = rolling_force(
+                material.rolling_resistance * w.rolling_scale * n_ground,
+                v_long,
+            );
             let (held, anchor) = brake_hold(
                 &HoldPatch {
                     point: DVec3::new(hub.x, ground, hub.z),
@@ -716,18 +725,15 @@ impl Rover {
                     } else {
                         0.0
                     },
+                    law: fx + rolling,
                 },
                 w.hold_anchor,
                 hold_k,
                 hold_c,
             );
             w.hold_anchor = anchor;
-            // Rolling resistance, scaled up for a damaged corner (blown tire / bent rim, WI 631b). A held
-            // wheel does not roll: its stick replaces both.
-            let rolling = rolling_force(
-                material.rolling_resistance * w.rolling_scale * n_ground,
-                v_long,
-            );
+            // A held or sliding locked wheel does not roll: the hold's force replaces the slip law and
+            // the rolling resistance both (WI 3288).
             let long = held.unwrap_or(fx + rolling);
 
             // Wheel forces are **purely geometric** (WI 634): a wheel pushes and grips only when it is
@@ -1511,8 +1517,10 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
     let corner_static = (mp.mass * gravity / n).max(1.0);
     // The chassis's inverse mass at the wheel mounts, which the couplings audit reads.
     let mounts = mounts_inverse_mass(sprung_mass, sprung_inertia.inverse(), wheels.iter());
+    // Standard gravity at least, so a rigid strut's damper keeps its range at low gravity (WI 3288).
+    let cap_load = (sprung_mass * gravity.max(STANDARD_GRAVITY) / n).max(1.0);
     for w in &mut wheels {
-        w.max_force = (load * 6.0).max(1.0e3);
+        w.max_force = (cap_load * 6.0).max(1.0e3);
         if w.unsprung_mass < MIN_UNSPRUNG_MASS && !w.rigid_suspension {
             w.stiffness = RIGID_STRUT_STIFFNESS;
             let k_eff = series_stiffness(w.stiffness, w.tire_stiffness);
@@ -1898,14 +1906,18 @@ pub struct HoldPatch {
     pub radius: f64,
     /// The grip the sideways force leaves, `√(fmax² − fy²)`; 0 off the ground.
     pub grip_left: f64,
+    /// The slip law's longitudinal force with the rolling resistance (N), what the patch gets unheld.
+    pub law: f64,
 }
 
 /// A braked wheel's longitudinal force, when it holds, and its anchor out (WI 3241). A locked wheel's
 /// slip law is too soft to stop a creep on a slope, so a braked wheel with no spin holds its patch on a
 /// stick to its anchor, `−k·s − c·v_long` with `s` the patch's offset from it along `forward`, while that
-/// force is inside both the grip left and the brake's `brake/radius`. Past either, the slip law applies
-/// (`None`) and the anchor moves to the patch. A held anchor follows the wheel sideways. An unbraked or
-/// turning wheel has no anchor.
+/// force is inside both the grip left and the brake's `brake/radius`. Past the grip, while the grip binds
+/// before the brake and the slip law gives less than the grip, the patch slides at the grip (WI 3288): at
+/// low gravity the grip falls below `c` times a locked wheel's slide speed, so the stick alone never
+/// catches it again. Otherwise the slip law applies (`None`). Past either, the anchor moves to the patch.
+/// A held anchor follows the wheel sideways. An unbraked or turning wheel has no anchor.
 pub fn brake_hold(
     patch: &HoldPatch,
     anchor: Option<DVec3>,
@@ -1922,6 +1934,11 @@ pub fn brake_hold(
         (
             Some(f),
             Some(held + patch.lateral * offset.dot(patch.lateral)),
+        )
+    } else if patch.grip_left <= patch.brake / patch.radius && patch.law.abs() < patch.grip_left {
+        (
+            Some(f.clamp(-patch.grip_left, patch.grip_left)),
+            Some(patch.point),
         )
     } else {
         (None, Some(patch.point))

@@ -1385,6 +1385,7 @@ mod coupling_audit {
     use crate::coupling_sweep::{scaled, Audit, SWEEP_KG};
     use crate::editor::WheelPreset;
     use crate::rest_probe::RestProbe;
+    use sounding_sim::bodygen::{generate, Archetype};
     use sounding_sim::contact::{face_inverse_mass, shape_vertices, vertices_inverse_mass};
     use sounding_sim::coupling::{body_coupling, pair_coupling, Coupling, HEAVE_ZETA_MIN};
     use sounding_sim::rover::tire_sag_share;
@@ -1717,6 +1718,56 @@ mod coupling_audit {
                 failures.push(format!(
                     "{label}: speed {speed:.2e} m/s, spin {spin:.2e} rad/s, drift {drift:.2e} m"
                 ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The moon buggy with its struts made rigid.
+    fn rigid_buggy() -> VoxelCraft {
+        let mut v = crate::moon_scene::build_buggy();
+        for p in v.parts.iter_mut() {
+            if let PartKind::Suspension(s) = &mut p.kind {
+                *s = SuspensionSpec::rigid(s.rest_length);
+            }
+        }
+        v
+    }
+
+    /// A braked rover keeps still on 20 % and 30 % grades at moon gravity, as at Earth gravity (WI 3288):
+    /// the moon buggy sprung and rigid at the moon scene's gravity, and the slab, the workshop lattice and
+    /// both buggies at Earth gravity. From 4 s to 12 s it moves at most 1 mm/s, drifts at most 1 mm and
+    /// turns at most 0.005 rad/s on each axis.
+    #[test]
+    fn a_braked_rover_holds_on_a_steep_grade_at_moon_gravity() {
+        let asset = generate(918_273_645, Archetype::Moon);
+        let moon = (asset.mu / (asset.radius * asset.radius)).max(0.5);
+        let rows: Vec<(&str, VoxelCraft, f64)> = vec![
+            ("moon buggy, moon", crate::moon_scene::build_buggy(), moon),
+            ("rigid buggy, moon", rigid_buggy(), moon),
+            ("sprung slab, Earth", rover_at(0.3, false), ROVER_GRAVITY),
+            ("workshop lattice, Earth", wheeled_lattice(), ROVER_GRAVITY),
+            (
+                "moon buggy, Earth",
+                crate::moon_scene::build_buggy(),
+                ROVER_GRAVITY,
+            ),
+            ("rigid buggy, Earth", rigid_buggy(), ROVER_GRAVITY),
+        ];
+        let mut failures = Vec::new();
+        for (label, v, gravity) in &rows {
+            for g in [0.2, 0.3] {
+                let mut probe = RestProbe::from(4.0);
+                on_a_grade(v, g, *gravity, Run::Braked, |t, rover| {
+                    probe.sample(t, &rover.body)
+                });
+                let (speed, spin, drift) = (probe.speed, probe.spin.max_element(), probe.drift());
+                if !(speed <= 1e-3 && spin <= 5e-3 && drift <= 1e-3) {
+                    failures.push(format!(
+                        "{label} on {g}: speed {speed:.2e} m/s, spin {spin:.2e} rad/s, drift \
+                         {drift:.2e} m"
+                    ));
+                }
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
