@@ -15,9 +15,9 @@ bravo's marker agrees with both craft's own telemetry. Screenshots of both windo
 craft, approach, impact and after go into a labelled sheet. One line per assertion; exit 0 on a
 pass, 1 on a failed assertion or wait, 2 when a precondition refused the run.
 
-Runs on a host with a GPU the instances can render on (ai3's RTX 5090; the runbook says how), from
-built binaries: `--bin-dir` holds `sounding` (built with `--features dev`, for `/input`),
-`sounding_server` and `sounding_participant`; `--tree` is the source tree they were built from.
+Runs on a host with a GPU the instances can render on, from built binaries: `--bin-dir` holds
+`sounding` (built with `--features dev`, for `/input`), `sounding_server` and
+`sounding_participant`; `--tree` is the source tree they were built from.
 
 Stdlib only, apart from Pillow for the sheet. Processes are signalled by their recorded pids.
 """
@@ -138,7 +138,7 @@ class Gains:
     kv: float = 0.5
     a_max_v: float = 3.0
     tilt_max_deg: float = 8.0
-    # Attitude: the angular acceleration a held W/S/A/D key gives (rad/s², research 2), the
+    # Attitude: the angular acceleration a held W/S/A/D key gives (rad/s², measured live), the
     # smallest error worth a key, the longest hold per step, and the settle a key waits for.
     alpha: float = 0.257
     min_angle_deg: float = 0.15
@@ -584,8 +584,9 @@ class Plan:
     destroyed_timeout: float = 10.0
     sample_max_range: float = 200.0
     propellant_floor: float = 300.0
-    # Three times the worst error over nominal runs 2-4 (2026-12-19), rounded up to 0.1; the position
-    # bound is a tenth of the dry centre of mass's 1.94 m above the lattice's bottom cell.
+    # Three times the worst error measured live, rounded up to 0.1. The position bound is a tenth of
+    # the 1.94 m the dry centre of mass sits above the lattice's bottom cell, so a marker drawn at the
+    # lattice origin fails.
     bounds: tuple = (("position", 0.2), ("range", 0.1), ("closing", 0.3))
 
 
