@@ -185,6 +185,65 @@ class Judge(unittest.TestCase):
         self.assertTrue(self.j(log=LOG_OK + "\x1b[2mt\x1b[0m \x1b[31mERROR\x1b[0m boom\n"))
 
 
+GILRS_RAW = ('\x1b[2m2026-12-19T08:48:56.834006Z\x1b[0m \x1b[31mERROR\x1b[0m '
+             '\x1b[2mgilrs_core::platform::platform::gamepad\x1b[0m\x1b[2m:\x1b[0m Failed to open "/dev/input/event8"')
+TS = "2026-12-19T08:48:56.834006Z"
+G = TS + " ERROR gilrs_core::platform::platform::gamepad:"
+
+
+class ShippedAllowlist(unittest.TestCase):
+    """The shipped error_allowlist passes gilrs's failure to open an input node, and nothing else."""
+
+    @classmethod
+    def setUpClass(cls):
+        doc = core.load_poses(core.read_text(os.path.join(lane.REPO, core.POSES_REL)))
+        cls.allow = doc["error_allowlist"]
+
+    def scan(self, *extra):
+        return core.scan_log(LOG_OK + "".join(l + "\n" for l in extra), self.allow)
+
+    def test_each_entry_gives_its_reason_and_work_item(self):
+        self.assertTrue(self.allow)
+        for a in self.allow:
+            self.assertTrue(str(a.get("reason", "")).strip(), a)
+            self.assertTrue(str(a.get("wi", "")).strip(), a)
+
+    def test_the_line_as_logged_passes_smoke(self):
+        got = self.scan(GILRS_RAW)
+        self.assertEqual((got["errors"], got["allowed_errors"]), ([], 1))
+        self.assertEqual(core.judge(Judge.pose, 0, 7, 7, got, SIDE_OK, False, True), [])
+
+    def test_any_event_node_number_passes(self):
+        for n in ("0", "12"):
+            got = self.scan(f'{G} Failed to open "/dev/input/event{n}"')
+            self.assertEqual((got["errors"], got["allowed_errors"]), ([], 1), n)
+
+    def test_other_error_lines_still_fail(self):
+        lines = [
+            f'{G} Failed to get id of device "/dev/input/event8"',
+            f'{G} Failed to get name of device "/dev/input/event8"',
+            f'{TS} ERROR some_crate::input: Failed to open "/dev/input/event8"',
+            f'{G} Failed to open "/dev/sda"',
+            f'{G} Failed to open "/dev/input/mouse0"',
+            f'{G} Failed to open "/dev/input/event"',
+            f'{G} Failed to open "/dev/input/event8" and the swapchain was lost',
+            f'{TS} ERROR wgpu: device lost; ERROR gilrs_core::platform::platform::gamepad: '
+            'Failed to open "/dev/input/event8"',
+        ]
+        passed = []
+        for line in lines:
+            got = self.scan(line)
+            if (got["errors"], got["allowed_errors"]) != ([line], 0):
+                passed.append(line)
+        self.assertEqual(passed, [])
+
+    def test_another_error_beside_the_allowed_line_still_fails(self):
+        other = f"{TS} ERROR bevy_render: boom"
+        got = self.scan(GILRS_RAW, other)
+        self.assertEqual((got["errors"], got["allowed_errors"]), ([other], 1))
+        self.assertTrue(core.judge(Judge.pose, 0, 7, 7, got, SIDE_OK, False, True))
+
+
 def launch(h, failures=()):
     return {"hash": h, "failures": list(failures)}
 
