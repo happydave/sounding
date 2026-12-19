@@ -556,6 +556,22 @@ class Preflight(unittest.TestCase):
         self.assertFalse(fly.log_clean("ERROR Path not found: assets/x.glb")[0])
         self.assertFalse(fly.log_clean("thread 'main' panicked at src/x.rs:1")[0])
 
+    def test_the_tree_digest_ignores_where_the_tree_is_checked_out(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            for root in (a, b):
+                (Path(root) / "crates").mkdir()
+                (Path(root) / "crates" / "lib.rs").write_text("fn main() {}")
+                (Path(root) / "tmp").mkdir()
+                (Path(root) / "tmp" / "run.log").write_text(root)
+            (Path(a) / ".git").write_text("gitdir: /elsewhere")  # a worktree
+            (Path(b) / ".git").mkdir()  # a clone
+            (Path(b) / ".git" / "HEAD").write_text("ref: refs/heads/main")
+            (Path(b) / "sounding-screenshot-7098.png").write_bytes(b"png")
+            self.assertEqual(fly.tree_digest(a), fly.tree_digest(b))
+            self.assertEqual(fly.tree_digest(a)[0], 1)
+            (Path(a) / "crates" / "lib.rs").write_text("fn main() { }")
+            self.assertNotEqual(fly.tree_digest(a), fly.tree_digest(b), "content still counts")
+
     def test_exit_codes(self):
         self.assertEqual(fly.exit_code(None), 0)
         self.assertEqual(fly.exit_code(fly.FlyInFailure("x")), 1)

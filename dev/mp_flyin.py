@@ -1010,8 +1010,8 @@ def sha256(path):
 
 def tree_digest(tree):
     """(file count, sha256 over `<sha256>  <path>` lines in path order) of the tree's files, `tmp/`,
-    build output and the instances' screenshot files left out: what identifies a tree copied by
-    content, with no `.git`."""
+    build output, the instances' screenshot files and `.git` left out (a worktree's `.git` is a
+    file): what identifies a tree copied by content, wherever it is checked out."""
     lines = []
     root = Path(tree)
     for dirpath, dirnames, filenames in os.walk(root):
@@ -1019,7 +1019,7 @@ def tree_digest(tree):
         if rel == Path("."):
             dirnames[:] = [d for d in dirnames if d not in ("tmp", "target", ".git", ".worktrees")]
         for f in filenames:
-            if rel == Path(".") and f.startswith("sounding-screenshot"):
+            if rel == Path(".") and (f.startswith("sounding-screenshot") or f == ".git"):
                 continue
             path = Path(dirpath) / f
             lines.append(f"{sha256(path)}  {path.relative_to(root)}")
