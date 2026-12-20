@@ -79,6 +79,25 @@ class AttitudeKeys(unittest.TestCase):
         self.assertTrue([k for k, _, _ in pilot.decide(snap(later, spin), aim) if k in "wasd"],
                         "the settle time has passed")
 
+    def test_no_doublet_while_the_craft_spins(self):
+        """Past the settle time a doublet still waits for the spin rate (WI 3343)."""
+        def key(omega, settled):
+            k = fly.attitude_key(UP, tilted([0, 0, 1], 2.0), list(omega), self.g, settled=settled)
+            return k[0] if k else None
+        self.assertIsNone(key((0.2, 0.0, 0.0), True), "spinning at 0.2 rad/s, settle time passed")
+        self.assertEqual(key((0.03, 0.0, 0.0), True), "w", "under the spin rate, settle time passed")
+        self.assertIsNone(key((0.03, 0.0, 0.0), False), "over the settle rate, inside the settle time")
+
+    def test_one_doublet_can_undo_a_large_lean(self):
+        """Recovering from the contact; otherwise the 0.6 s cap holds."""
+        long = self.g.recover_hold_s
+        k = fly.attitude_key(UP, tilted([0, 0, 1], 15.0), [0, 0, 0], self.g, max_hold=long)
+        self.assertEqual(k[0], "w")
+        self.assertAlmostEqual(k[1], 61 * fly.FRAME_S, msg="√(15°/α) = 1.009 s, in whole frames")
+        self.assertAlmostEqual(fly.attitude_key(UP, tilted([0, 0, 1], 25.0), [0, 0, 0], self.g, max_hold=long)[1],
+                               72 * fly.FRAME_S, msg="√(25°/α) = 1.303 s, held to the 1.2 s cap")
+        self.assertAlmostEqual(fly.attitude_key(UP, tilted([0, 0, 1], 15.0), [0, 0, 0], self.g)[1], 0.6)
+
     def test_the_doublet_turns_the_angle_and_stops(self):
         k = fly.attitude_key(UP, tilted([0, 0, 1], 2.0), [0, 0, 0], self.g)
         self.assertAlmostEqual(self.g.alpha * k[1] ** 2, math.radians(2.0), delta=math.radians(0.1))
@@ -100,6 +119,35 @@ class AttitudeKeys(unittest.TestCase):
         # about world +x, is a turn about body +z (A), where an unyawed craft would press W.
         q = qaxis([0, 1, 0], 90.0)
         self.assertEqual(fly.attitude_key(q, tilted([0, 0, 1], 2.0), [0, 0, 0], self.g)[0], "a")
+
+
+class SpinAbort(unittest.TestCase):
+    """A turn the doublet did not make, measured against the doublet's own rate (WI 3343)."""
+
+    def test_a_turn_beside_the_doublets_own(self):
+        g = fly.Gains()
+        own = g.alpha * 0.3  # W at τ 0.3 of a 0.6 s doublet: +0.0771 about x; threshold 0.1386
+
+        def hit(omega, tau=0.3, hold=0.6):
+            return fly.spin_abort(list(omega), UP, "w", tau, hold, g)
+        self.assertFalse(hit((own + 0.13, 0.0, 0.0)))
+        self.assertTrue(hit((own + 0.15, 0.0, 0.0)))
+        self.assertTrue(hit((own - 0.15, 0.0, 0.0)), "a turn against the doublet; |ω| alone is 0.073")
+        self.assertFalse(hit((0.0, 0.0, 0.09), tau=1.3), "past 2·hold the threshold is the margin")
+        self.assertTrue(hit((0.0, 0.0, 0.11), tau=1.3))
+
+    def test_the_rate_is_the_doublets_own_in_the_world_frame(self):
+        g = fly.Gains()
+        for got, want in zip(fly.doublet_rate("s", 0.9, 0.6, g), (-g.alpha * 0.3, 0.0, 0.0)):
+            self.assertAlmostEqual(got, want, msg="S, falling: α·(2·hold − τ) about −x")
+        self.assertEqual(fly.doublet_rate("a", 1.3, 0.6, g), [0.0, 0.0, 0.0])
+        # Yawed 90°, body +x lies along a world horizontal other than +x. At the doublet's peak (τ 0.6,
+        # own rate 0.154, threshold 0.177) the own turn left unrotated would be 0.218 away.
+        yawed = qaxis([0.0, 1.0, 0.0], 90.0)
+        own = fly.qrot(yawed, fly.doublet_rate("w", 0.6, 0.6, g))
+        self.assertGreater(abs(own[2]), 0.15, "body +x lies along world z")
+        self.assertFalse(fly.spin_abort(own, yawed, "w", 0.6, 0.6, g), "the doublet's own turn, in the world frame")
+        self.assertTrue(fly.spin_abort([own[0] + 0.2, own[1], own[2]], yawed, "w", 0.6, 0.6, g))
 
 
 class Guidance(unittest.TestCase):
@@ -320,6 +368,75 @@ def fly_model(target, seconds=60.0, swap_pitch=False, floor_range=15.0, alpha_sc
     return best
 
 
+def fly_model_hit(spin, key_at_hit=None, hold_point=(25.0, 30.0, 20.0), hit_at=40.0, after=25.0,
+                  dv=(0.0, 0.0, 1.5), back=8.0, alpha_scale=1.0):
+    """Flies the rocket to `hold_point`, hits it at `hit_at` (adds `dv` and a turn of `spin` rad/s
+    about world +x), then flies the retreat `back` m along the hit, with `Flight`'s abort checked on
+    each snapshot while an attitude key is held or due. `key_at_hit` is a doublet `(key, hold)` begun
+    0.1 s before the hit. Returns the hit-relative time from which the craft stayed settled
+    (`fly.settled`, default plan) to the end, or None; the peak speed after the hit; and the aborts
+    before and after it."""
+    rocket = Rocket(inertia=5_000.0 / (0.257 * alpha_scale))
+    pilot = fly.Pilot()
+    plan = fly.Plan()
+    rocket.tap("z")
+    snap = rocket.snapshot()
+    events, frame, free_from, aim = [], 0, 0, list(hold_point)
+    hit_frame = round(hit_at / fly.FRAME_S)
+    hold, doublet = None, None  # the doublet being checked: its half-length, its first key and frame
+    settled_from, peak, aborts = None, 0.0, [0, 0]
+    while rocket.t < hit_at + after:
+        if frame == hit_frame:
+            pilot.recovering = True
+            rocket.v = fly.add(rocket.v, list(dv))
+            rocket.w = fly.add(rocket.w, fly.qrot(fly.qconj(rocket.q), [spin, 0.0, 0.0]))
+            aim = fly.add(rocket.p, fly.scale(fly.unit([dv[0], 0.0, dv[2]]), back))
+        if key_at_hit and frame == hit_frame - 6:
+            k, hold = key_at_hit
+            doublet = (k, frame)
+            for kk, start, stop in fly.attitude_doublet(k, hold):
+                events += [(frame + round(start / fly.FRAME_S), kk, "press"),
+                           (frame + round(stop / fly.FRAME_S), kk, "release")]
+            free_from = frame + round(2 * hold / fly.FRAME_S) + 3
+        due = sorted((e for e in events if e[0] == frame), key=lambda e: e[2] == "press")
+        for ev in due:
+            (rocket.held.add if ev[2] == "press" else rocket.held.discard)(ev[1])
+        events = [e for e in events if e[0] > frame]
+        rocket.step()
+        frame += 1
+        if frame % 3 == 0:
+            snap = rocket.snapshot()
+            c = snap["cockpit"]
+            attitude = [e for e in events if e[1] in fly.ATTITUDE_KEYS]
+            if attitude and doublet and fly.spin_abort(c["angular_velocity"], c["orientation"], doublet[0],
+                                                       (frame - doublet[1]) * fly.FRAME_S, hold, pilot.gains):
+                aborts[frame > hit_frame] += 1
+                events = [e for e in events if e[1] not in fly.ATTITUDE_KEYS]
+                rocket.held -= fly.ATTITUDE_KEYS
+                pilot.on_abort(snap["time"])
+                free_from = frame + 1
+        if frame >= free_from and not (key_at_hit and hit_frame - 6 <= frame < hit_frame):
+            keys = pilot.decide(snap, list(aim), (0.0, 0.0, 0.0), False)
+            if pilot.hold:
+                hold = pilot.hold
+                doublet = (next(k for k, start, _ in keys if k in fly.ATTITUDE_KEYS and start == 0.0), frame + 1)
+            end = frame + 1
+            for k, start, stop in keys:
+                a = frame + 1 + round(start / fly.FRAME_S)
+                b = max(a + 1, frame + 1 + round(stop / fly.FRAME_S))
+                events += [(a, k, "press"), (b, k, "release")]
+                end = max(end, b)
+            free_from = end + 3
+        if frame > hit_frame:
+            t = rocket.t - hit_at
+            peak = max(peak, fly.norm(rocket.v))
+            if fly.settled({"position": rocket.p, "velocity": rocket.v}, aim, plan):
+                settled_from = t if settled_from is None else settled_from
+            else:
+                settled_from = None
+    return settled_from, peak, aborts
+
+
 class ModelInTheLoop(unittest.TestCase):
     TARGET = (25.0, 32.4, 20.0)
 
@@ -336,6 +453,24 @@ class ModelInTheLoop(unittest.TestCase):
     def test_swapped_pitch_keys_never_get_there(self):
         d, _, t = fly_model(self.TARGET, swap_pitch=True)
         self.assertGreater(d, 5.0, f"closest {d:.2f} m at {t:.1f} s with W and S swapped")
+
+    def test_the_retreat_settles_after_a_hit_that_turns_the_craft(self):
+        """A contact's Δv and turn, with no key held and with a doublet held through it (WI 3343's
+        two live shapes): the craft settles at its retreat point and holds it for 2 s or more."""
+        for key_at_hit in (None, ("s", 0.6), ("w", 0.6), ("a", 1.2)):
+            with self.subTest(key_at_hit=key_at_hit):
+                settled_from, peak, aborts = fly_model_hit(0.4, key_at_hit)
+                self.assertIsNotNone(settled_from, f"never settled; peak {peak:.1f} m/s")
+                self.assertLessEqual(settled_from, 23.0, f"settled from {settled_from:.1f} s; peak {peak:.1f} m/s")
+                self.assertEqual(aborts[0], 0, "a release before the hit, of the pilot's own doublet")
+
+    def test_the_pilots_own_doublets_are_not_released_with_alpha_off(self):
+        """The tolerance covers an α off by half: with the craft turning 1.4 times faster than the
+        pilot expects, a 0.2 rad/s hit still settles and no doublet is released before it."""
+        settled_from, peak, aborts = fly_model_hit(0.2, None, alpha_scale=1.4)
+        self.assertIsNotNone(settled_from, f"never settled; peak {peak:.1f} m/s")
+        self.assertLessEqual(settled_from, 23.0)
+        self.assertEqual(aborts[0], 0)
 
     def test_two_keys_released_apart_change_the_first_released_turn(self):
         """The model's own check: with W held 0.4 s and A 0.2 s together, A's axis goes back to SAS
@@ -497,6 +632,74 @@ class KeysOnly(unittest.TestCase):
         self.assertFalse(fly.keys_only(self.log(), 2.0, self.PORTS)[0])
 
 
+class AfterPhase(unittest.TestCase):
+    """The after phase's end and the retreat assertion (WI 3343)."""
+
+    def test_the_phase_ends_on_a_held_settle_or_the_timeout(self):
+        p = fly.Plan()  # after_s 4, destroyed_timeout 10, after_timeout_s 40, settle_hold_s 2
+        cases = [  # elapsed, answered, settled_from, ends
+            (3.9, True, 0.0, False),
+            (4.1, True, 2.0, True),
+            (4.1, True, 3.0, False),   # settled for only 1.1 s
+            (4.1, True, None, False),
+            (10.1, True, None, False),  # the destroyed timeout does not end an unsettled phase
+            (39.9, True, None, False),
+            (40.1, True, None, True),
+            (4.1, False, 2.0, False),
+            (10.1, False, 2.0, True),
+            (10.1, False, None, False),
+        ]
+        for elapsed, answered, settled_from, ends in cases:
+            with self.subTest(elapsed=elapsed, answered=answered, settled_from=settled_from):
+                self.assertEqual(fly.after_done(elapsed, p, answered, settled_from), ends)
+
+    def test_the_retreat_settles_within_the_cap_at_its_point(self):
+        points = {"alpha": [0.0, 30.0, 0.0], "bravo": [20.0, 30.0, 0.0]}
+        flown = {"alpha": False, "bravo": False}
+        both = {"alpha": True, "bravo": True}
+
+        def last(speed_a, dist_a):
+            return {"alpha": {"cockpit": {"velocity": [speed_a, 0.0, 0.0], "position": [dist_a, 30.0, 0.0]}},
+                    "bravo": {"cockpit": {"velocity": [0.0, 0.0, 0.0], "position": [20.0, 30.0, 0.0]}}}
+        ok, detail = fly.retreat_check(last(2.9, 2.5), points, flown, both, 3.0, 3.0)
+        self.assertTrue(ok, detail)
+        # Within the cap and the radius at the end, but the phase ended on its timeout with alpha not
+        # held at its point.
+        ok, detail = fly.retreat_check(last(2.0, 1.0), points, flown, {"alpha": False, "bravo": True}, 3.0, 3.0)
+        self.assertFalse(ok)
+        self.assertIn("alpha 2.00 m/s, 1.0 m — not held at its point", detail)
+        self.assertNotIn("bravo 0.00 m/s, 0.0 m —", detail)
+        ok, detail = fly.retreat_check(last(3.1, 2.5), points, flown, both, 3.0, 3.0)
+        self.assertFalse(ok)
+        self.assertIn("speed 3.10", detail)
+        ok, detail = fly.retreat_check(last(0.5, 3.5), points, flown, both, 3.0, 3.0)
+        self.assertFalse(ok)
+        self.assertIn("3.5 m from its point", detail)
+        ok, detail = fly.retreat_check(last(9.0, 50.0), {"alpha": None, "bravo": points["bravo"]},
+                                       {"alpha": True, "bravo": False}, {"alpha": False, "bravo": True}, 3.0, 3.0)
+        self.assertTrue(ok, detail)
+        self.assertIn("alpha destroyed, not flown", detail)
+        ok, detail = fly.retreat_check(last(0.0, 0.0), {"alpha": None, "bravo": points["bravo"]},
+                                       flown, both, 3.0, 3.0)
+        self.assertFalse(ok)
+        self.assertIn("alpha: no retreat point", detail)
+        ok, detail = fly.retreat_check({}, {}, {"alpha": True, "bravo": True}, {}, 3.0, 3.0)
+        self.assertTrue(ok, detail)
+        self.assertIn("no craft flown", detail)
+
+
+class Settled(unittest.TestCase):
+    def test_settled_needs_both_slow_and_close(self):
+        p = fly.Plan()
+        point = [0.0, 30.0, 0.0]
+
+        def c(speed, dist):
+            return {"velocity": [speed, 0.0, 0.0], "position": [dist, 30.0, 0.0]}
+        self.assertTrue(fly.settled(c(0.9, 2.9), point, p))
+        self.assertFalse(fly.settled(c(1.1, 2.9), point, p))
+        self.assertFalse(fly.settled(c(0.9, 3.1), point, p))
+
+
 class Limits(unittest.TestCase):
     def test_propellant_and_power(self):
         self.assertIsNone(fly.limit_reason({"cockpit": {"propellant_kg": 900.0}}, 300.0))
@@ -581,10 +784,12 @@ class Preflight(unittest.TestCase):
 # -- the failure path against stub buses ---------------------------------------------------------
 
 class StubBus:
-    """A bus on loopback serving telemetry from `state(t)` and recording every POST."""
+    """A bus on loopback serving telemetry from `state(t)`, recording every POST with its time and
+    counting the telemetry reads."""
 
     def __init__(self, state):
         self.state, self.posts, self.t0 = state, [], time.monotonic()
+        self.post_times, self.reads = [], 0
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -595,6 +800,7 @@ class StubBus:
                 if self.path == "/screenshot":  # a capture that never arrives
                     body = json.dumps({"ok": True, "path": "/nonexistent/shot.png"}).encode()
                 else:
+                    stub.reads += 1
                     body = json.dumps(stub.state(time.monotonic() - stub.t0)).encode()
                 self.send_response(200)
                 self.end_headers()
@@ -603,6 +809,7 @@ class StubBus:
             def do_POST(self):
                 n = int(self.headers.get("content-length", 0))
                 stub.posts.append((self.path, json.loads(self.rfile.read(n) or b"{}")))
+                stub.post_times.append(time.monotonic())
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b'{"ok":true}')
@@ -624,6 +831,10 @@ def cockpit_at(pos, t, propellant=4000.0, view="chase", targets=()):
         "position": list(pos), "velocity": [0.0, 0.0, 0.0], "orientation": [0.0, 0.0, 0.0, 1.0],
         "angular_velocity": [0.0, 0.0, 0.0], "throttle": 0.3, "propellant_kg": propellant,
         "sas": "hold", "view": view, "targets": list(targets)}}
+
+
+def norm3(v):
+    return math.sqrt(sum(c * c for c in v))
 
 
 def plan(**kw):
@@ -690,8 +901,13 @@ class FailurePath(unittest.TestCase):
     def test_a_target_that_never_settles_fails_naming_the_wait(self):
         self.alpha.state = lambda t: cockpit_at((0.0, 2.4, 0.0), t)
         a, b = self.buses()
-        e = self.run_bounded(fly.FlyIn(a, b, self.out, plan=plan()))
+        f = fly.FlyIn(a, b, self.out, plan=plan())
+        e = self.run_bounded(f)
         self.assertIn("alpha holding its point", str(e))
+        # Alpha's steps carry alpha's phase, not bravo's ("climb").
+        trace = f.flights[0].trace
+        self.assertTrue(trace)
+        self.assertEqual({x["phase"] for x in trace}, {"hold"})
 
     def test_propellant_under_the_floor_fails_naming_it(self):
         self.alpha.state = lambda t: cockpit_at((0.0, 2.4, 0.0), t, propellant=100.0)
@@ -724,6 +940,344 @@ class FailurePath(unittest.TestCase):
         self.assertIn(("w", "release"), calls)
         self.assertIn(("shift", "release"), calls)
         self.assert_every_press_released(self.alpha)
+
+    def presses(self, stub):
+        return [k for k, action in stub.keys() if action == "press"]
+
+    def post_at(self, stub, key, action):
+        """The monotonic time at which `(key, action)` first reached the stub."""
+        return stub.post_times[stub.keys().index((key, action))]
+
+    def test_an_abort_drops_the_doublet_and_plays_the_throttle_out(self):
+        a, _ = self.buses()
+        kb = fly.Keyboard(a)
+        keys = [("shift", 0.0, 0.25), ("w", 0.0, 0.3), ("s", 0.3, 0.6)]
+        t0 = time.monotonic()
+        reading = kb.hold(keys, abort=lambda tau: {"time": 1.0} if tau > 0.1 else None)
+        self.assertEqual(reading, {"time": 1.0})
+        self.assertEqual(sorted(self.presses(self.alpha)), ["shift", "w"], "the doublet's second half was dropped")
+        self.assertLess(self.post_at(self.alpha, "w", "release") - t0, 0.16, "W released at the abort")
+        self.assertGreaterEqual(self.post_at(self.alpha, "shift", "release") - t0, 0.2, "the throttle played out")
+        self.assert_every_press_released(self.alpha)
+
+    def test_without_an_abort_the_doublet_runs(self):
+        a, _ = self.buses()
+        self.assertIsNone(fly.Keyboard(a).hold([("shift", 0.0, 0.25), ("w", 0.0, 0.3), ("s", 0.3, 0.6)]))
+        self.assertEqual(self.presses(self.alpha), ["shift", "w", "s"])
+
+    def test_throttle_keys_alone_are_never_checked(self):
+        a, _ = self.buses()
+        calls = []
+
+        def abort(tau):
+            calls.append(tau)
+            return {"time": 1.0}
+        self.assertIsNone(fly.Keyboard(a).hold([("shift", 0.0, 0.2)], abort=abort))
+        self.assertEqual(calls, [])
+        self.assertEqual(self.presses(self.alpha), ["shift"])
+        self.assert_every_press_released(self.alpha)
+
+    def test_a_failed_abort_read_releases_every_key(self):
+        a, _ = self.buses()
+
+        def abort(tau):
+            if tau > 0.1:
+                raise OSError("the bus went away mid-hold")
+            return None
+        with self.assertRaises(OSError):
+            fly.Keyboard(a).hold([("shift", 0.0, 0.25), ("w", 0.0, 0.3), ("s", 0.3, 0.6)], abort=abort)
+        self.assert_every_press_released(self.alpha)
+
+    def test_a_due_key_goes_before_the_next_check(self):
+        """No abort check starts while a key event is due and unsent. The check answers at once, so
+        the last wait before each event is shorter than the poll and ends on its due time."""
+        a, _ = self.buses()
+        calls = []
+
+        def abort(tau):
+            calls.append(time.monotonic())
+            return None
+        t0 = time.monotonic()
+        fly.Keyboard(a).hold([("w", 0.0, 0.3), ("s", 0.3, 0.6)], abort=abort)
+        for key, action, due in (("w", "release", 0.3), ("s", "press", 0.3), ("s", "release", 0.6)):
+            sent = self.post_at(self.alpha, key, action)
+            late = [c - t0 for c in calls if t0 + due <= c < sent]
+            self.assertEqual(late, [], f"checks started while {key} {action} was due at {due} s")
+        self.assertTrue(calls, "the check ran")
+
+    def test_a_slow_abort_read_fails_within_its_timeout(self):
+        """The abort's telemetry read gives up after `ABORT_READ_S`, so it cannot hold a key for
+        the bus's own 5 s timeout."""
+        state = self.alpha.state
+        slow = {}
+
+        def stalled(t):
+            if any((b.get("key") or {}).get("key") in fly.ATTITUDE_KEYS for _, b in self.alpha.posts):
+                slow.setdefault("t", time.monotonic())
+                time.sleep(2.0)
+            return state(t)
+        self.alpha.state = stalled
+        a, _ = self.buses()
+        f = fly.Flight(a, fly.Pilot(), lambda snap: ([35.0, 30.0, 20.0], (0.0, 0.0, 0.0), False), 300.0)
+        f.start()
+        f.join(6)
+        self.assertFalse(f.is_alive(), "the pilot loop did not end")
+        self.assertIsInstance(f.error, OSError, f"error {f.error!r}")
+        released = self.post_at(self.alpha, next(k for k, act in self.alpha.keys()
+                                                if act == "press" and k in fly.ATTITUDE_KEYS), "release")
+        self.assertLess(released - slow["t"], fly.ABORT_READ_S + 0.4, "the stalled read held the key")
+        self.assert_every_press_released(self.alpha)
+
+    def test_a_turn_the_pilot_did_not_make_releases_its_doublet(self):
+        """Read from the flying craft's own bus only; the wait restarts at the abort reading. The
+        craft is 10 m from its aim, so the guidance leans it with a doublet, whose half-length the
+        step's trace entry gives."""
+        pressed = {}
+
+        def state(t):
+            snap = cockpit_at((0.0, 30.0, 0.0), t)
+            if "t" not in pressed:
+                for (path, body), at in zip(self.alpha.posts, self.alpha.post_times):
+                    if (body.get("key") or {}).get("key") in fly.ATTITUDE_KEYS:
+                        pressed["t"] = at - self.alpha.t0
+                        break
+            if "t" in pressed and t > pressed["t"] + 0.15:
+                snap["cockpit"]["angular_velocity"] = [1.0, 0.0, 0.0]
+            return snap
+        self.alpha.state = state
+        a, _ = self.buses()
+        pilot = fly.Pilot()
+        aborted = []
+        on_abort = pilot.on_abort
+
+        def record(t):
+            aborted.append(t)
+            on_abort(t)
+        pilot.on_abort = record
+        f = fly.Flight(a, pilot, lambda snap: ([10.0, 30.0, 0.0], (0.0, 0.0, 0.0), False), 300.0)
+        reads_b = self.bravo.reads
+        f.start()
+        deadline = time.monotonic() + 5.0
+        while not aborted and time.monotonic() < deadline:
+            time.sleep(0.02)
+        after = time.monotonic() + 3.0  # the next step, which a broken t_after puts past the doublet's end
+        while aborted and time.monotonic() < after and not any(e["abort"] for e in f.trace[:-1]):
+            time.sleep(0.02)
+        f.stop.set()
+        f.join(5)
+        self.assertIsNone(f.error)
+        self.assertTrue(aborted, "no abort within 5 s")
+        keys = self.alpha.keys()
+        key = next(k for k, action in keys if action == "press" and k in fly.ATTITUDE_KEYS)
+        i, j = keys.index((key, "press")), keys.index((key, "release"))
+        n = next(i for i, e in enumerate(f.trace) if e["abort"])
+        hold = next(end for k, start, end in f.trace[n]["keys"] if k == key and start == 0.0)
+        self.assertLess(self.alpha.post_times[j] - self.alpha.post_times[i], hold - 0.2, "released before its end")
+        self.assertNotIn((fly.OPPOSITE[key], "press"), keys[i:j + 1], "the second half never pressed")
+        self.assertAlmostEqual(pilot.attitude_free_at, aborted[0] + pilot.gains.settle_s)
+        self.assertAlmostEqual(pilot.settled_at, aborted[0] + pilot.gains.settle_max_s)
+        self.assertEqual(self.bravo.reads, reads_b, "the other craft's bus was never read")
+        self.assert_every_press_released(self.alpha)
+        self.assertEqual(f.trace[n]["abort"]["time"], aborted[0])
+        self.assertEqual(f.trace[n]["abort"]["angular_velocity"], [1.0, 0.0, 0.0])
+        self.assertGreater(len(f.trace), n + 1, "no step after the abort")
+        # The next step takes the first snapshot past the reading; the doublet's own end is later.
+        end = f.trace[n]["time"] + max(e for _, _, e in f.trace[n]["keys"])
+        self.assertGreater(end, aborted[0] + 0.5)
+        self.assertLess(f.trace[n + 1]["time"], aborted[0] + 0.25,
+                        "the next step waited for the doublet's end")
+
+    def test_each_step_goes_into_the_trace(self):
+        # The scenario clock runs 100 s ahead of the sim time, so the two fields cannot stand in for
+        # each other.
+        self.alpha.state = lambda t: {**cockpit_at((25.0, 30.0, 20.0), t), "scenario": {"elapsed": t + 100.0}}
+        a, _ = self.buses()
+        aim, aim_vel = [35.0, 35.0, 20.0], [0.5, 0.0, 0.0]
+        f = fly.Flight(a, fly.Pilot(), lambda snap: (aim, tuple(aim_vel), False), 300.0,
+                       phase=lambda: "retreat")
+        f.start()
+        deadline = time.monotonic() + 8.0
+        while len(f.trace) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        f.stop.set()
+        f.join(5)
+        self.assertIsNone(f.error)
+        self.assertGreaterEqual(len(f.trace), 2, "fewer than two steps recorded")
+        e = f.trace[0]
+        for k in ("time", "elapsed", "wall", "phase", "cockpit", "aim", "aim_vel", "floor", "v_des",
+                  "thrust", "hover", "keys", "abort"):
+            self.assertIn(k, e)
+        self.assertEqual(e["phase"], "retreat")
+        self.assertEqual(set(e["cockpit"]),
+                         {"position", "velocity", "orientation", "angular_velocity", "throttle", "sas"})
+        self.assertEqual(e["cockpit"]["throttle"], 0.3)
+        self.assertAlmostEqual(e["elapsed"], e["time"] + 100.0)
+        self.assertEqual((e["aim"], e["aim_vel"], e["floor"]), (aim, aim_vel, False))
+        self.assertIsNone(e["abort"])
+        c = e["cockpit"]
+        v_des, thrust = fly.guidance(c["position"], c["velocity"], aim, aim_vel, fly.Gains())
+        self.assertEqual(e["v_des"], v_des)
+        self.assertEqual(e["thrust"], thrust)
+        # The hover estimate is the one this step's guidance left: the gain's start on the first
+        # step, then moved by the climb the second step asked for.
+        g, e1 = fly.Gains(), f.trace[1]
+        self.assertEqual(e["hover"], g.hover0)
+        dt = max(0.0, min(1.0, e1["time"] - e["time"]))
+        want = max(0.3, min(0.95, g.hover0 + g.hover_ki * (e1["v_des"][1] - e1["cockpit"]["velocity"][1]) * dt))
+        self.assertNotEqual(want, g.hover0, "the second step leaves the estimate unmoved")
+        self.assertAlmostEqual(e1["hover"], want)
+        self.assertTrue(e["keys"], "a craft 10 m off its aim presses keys")
+        # `Keyboard.hold` presses in (start, key) order.
+        self.assertEqual(self.presses(self.alpha)[:len(e["keys"])],
+                         [k for _, k in sorted((k[1], k[0]) for k in e["keys"])])
+
+    def test_only_the_retreat_holds_a_doublet_past_the_approach_cap(self):
+        """A craft 10 m from its aim leans by one doublet of more than 0.6 s: held whole while the
+        craft retreats, and to the 0.6 s cap in any other phase."""
+        def first_hold(phase):
+            a, _ = self.buses()
+            f = fly.Flight(a, fly.Pilot(), lambda snap: ([10.0, 30.0, 0.0], (0.0, 0.0, 0.0), False), 300.0,
+                           phase=lambda: phase)
+            f.start()
+            deadline = time.monotonic() + 3.0
+            while not f.trace and time.monotonic() < deadline:
+                time.sleep(0.02)
+            f.stop.set()
+            f.join(5)
+            self.assertIsNone(f.error)
+            return next(end for k, start, end in f.trace[0]["keys"] if k in fly.ATTITUDE_KEYS and start == 0.0)
+        self.assertGreater(first_hold("retreat"), 0.6)
+        self.assertLessEqual(first_hold("steer"), 0.6)
+        self.assertLessEqual(first_hold("hold"), 0.6)
+
+    def test_a_step_with_no_aim_is_recorded_without_keys(self):
+        a, _ = self.buses()
+        f = fly.Flight(a, fly.Pilot(), lambda snap: None, 300.0, phase=lambda: "destroyed")
+        f.start()
+        time.sleep(0.2)
+        f.stop.set()
+        f.join(5)
+        self.assertIsNone(f.error)
+        self.assertTrue(f.trace)
+        e = f.trace[0]
+        self.assertEqual((e["phase"], e["keys"]), ("destroyed", []))
+        self.assertNotIn("v_des", e)
+        self.assertEqual(set(e["cockpit"]), set(fly.TRACE_COCKPIT))
+
+    def after_phase(self, bravo_at, bravo_destroyed=False):
+        """Runs `after_phase` against the stubs: alpha still on its point from the start, bravo at
+        `bravo_at(seconds since the verdict)` (a position and a velocity). Returns the run, the
+        verdict's wall time and the phase's length."""
+        start = {}
+
+        def alpha_state(t):
+            return cockpit_at((0.0, 30.0, 0.0), t)
+
+        def bravo_state(t):
+            pos, vel = bravo_at(time.monotonic() - start["first"])
+            snap = cockpit_at(pos, t)
+            snap["cockpit"]["velocity"] = list(vel)
+            return snap
+        self.alpha.state, self.bravo.state = alpha_state, bravo_state
+        a, b = self.buses()
+        f = fly.FlyIn(a, b, self.out, plan=plan(after_s=0.5, settle_hold_s=0.5, after_timeout_s=3.0))
+        f.retreat = {"alpha": [0.0, 30.0, 0.0], "bravo": [20.0, 30.0, 0.0]}
+        f.destroyed = {"alpha": False, "bravo": bravo_destroyed}
+        start["first"] = time.monotonic()
+        box = {}
+
+        def go():
+            try:
+                f.after_phase(start["first"])
+            except Exception as e:
+                box["e"] = e
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        th.join(10.0)
+        self.assertFalse(th.is_alive(), "the after phase did not end within 10 s")
+        self.assertNotIn("e", box)
+        return f, start["first"], time.monotonic() - start["first"]
+
+    def test_the_after_phase_waits_for_both_craft_to_hold_their_points(self):
+        def bravo_at(t):
+            return ((20.0, 30.0, 0.0), (0.0, 0.0, 0.0)) if t >= 1.5 else ((30.0, 30.0, 0.0), (2.0, 0.0, 0.0))
+        f, first, length = self.after_phase(bravo_at)
+        self.assertGreaterEqual(length, 2.0, "it ended before bravo held its point for settle_hold_s")
+        self.assertLess(length, 2.6)
+        self.assertAlmostEqual(f.marks["settled"], first + 1.5, delta=0.15)
+        self.assertAlmostEqual(f.settled_after["bravo"], 1.5, delta=0.15)
+        self.assertAlmostEqual(f.settled_after["alpha"], 0.0, delta=0.15)
+        self.assertEqual(f.after_held, {"alpha": True, "bravo": True})
+        self.assertEqual(f.after_peak["bravo"], 2.0)
+        self.assertEqual(f.after_speed["bravo"], 2.0, "the speed at the after shot (0.5 s)")
+        self.assertIn("after_end", f.marks)
+        self.assertGreaterEqual(f.marks["after"] - first, 0.5, "the after shot waits for after_s")
+        self.assertEqual(norm3(f.after_last["bravo"]["cockpit"]["velocity"]), 0.0, "the last poll")
+
+    def test_a_craft_that_leaves_its_point_starts_the_hold_again(self):
+        def bravo_at(t):
+            if 0.6 <= t < 0.8 or t >= 1.5:
+                return (20.0, 30.0, 0.0), (0.0, 0.0, 0.0)
+            return (30.0, 30.0, 0.0), (2.0, 0.0, 0.0)
+        f, first, length = self.after_phase(bravo_at)
+        self.assertAlmostEqual(f.settled_after["bravo"], 1.5, delta=0.15)
+        self.assertGreaterEqual(length, 2.0)
+
+    def test_a_craft_with_no_retreat_point_is_not_settled(self):
+        a, b = self.buses()
+        f = fly.FlyIn(a, b, self.out, plan=plan())
+        f.destroyed = {"alpha": False, "bravo": False}
+        f.retreat = {"alpha": None}
+        self.assertFalse(f.craft_settled("alpha", cockpit_at((0.0, 30.0, 0.0), 1.0)))
+        f.retreat = {"alpha": [0.0, 30.0, 0.0]}
+        self.assertTrue(f.craft_settled("alpha", cockpit_at((0.0, 30.0, 0.0), 1.0)))
+
+    def test_the_after_phase_ends_at_its_timeout(self):
+        f, first, length = self.after_phase(lambda t: ((30.0, 30.0, 0.0), (2.0, 0.0, 0.0)))
+        self.assertAlmostEqual(length, 3.0, delta=0.3)
+        self.assertIsNone(f.marks["settled"])
+        self.assertIsNone(f.settled_after["bravo"])
+        self.assertAlmostEqual(f.settled_after["alpha"], 0.0, delta=0.15)
+        self.assertEqual(f.after_held, {"alpha": True, "bravo": False})
+
+    def test_a_craft_settled_too_late_to_hold_is_not_held(self):
+        def bravo_at(t):
+            return ((20.0, 30.0, 0.0), (0.0, 0.0, 0.0)) if t >= 2.7 else ((30.0, 30.0, 0.0), (2.0, 0.0, 0.0))
+        f, first, length = self.after_phase(bravo_at)
+        self.assertAlmostEqual(length, 3.0, delta=0.3, msg="the timeout, 0.3 s into bravo's 0.5 s hold")
+        self.assertAlmostEqual(f.settled_after["bravo"], 2.7, delta=0.15)
+        self.assertEqual(f.after_held, {"alpha": True, "bravo": False})
+
+    def test_a_destroyed_craft_counts_as_settled(self):
+        f, first, length = self.after_phase(lambda t: ((30.0, 30.0, 0.0), (2.0, 0.0, 0.0)), bravo_destroyed=True)
+        self.assertLess(length, 1.5, "alpha held from the start; bravo is not flown")
+        self.assertAlmostEqual(f.settled_after["alpha"], 0.0, delta=0.15)
+
+    def test_the_retreat_assertion_reads_the_last_poll(self):
+        a, b = self.buses()
+        f = fly.FlyIn(a, b, self.out, plan=plan())
+        f.marks["paired"] = 0.0
+        f.retreat = {"alpha": [0.0, 30.0, 0.0], "bravo": [20.0, 30.0, 0.0]}
+        f.destroyed = {"alpha": False, "bravo": False}
+        f.after_last = {"alpha": cockpit_at((0.0, 30.0, 0.0), 1.0), "bravo": cockpit_at((20.0, 30.0, 4.0), 1.0)}
+        f.after_last["alpha"]["cockpit"]["velocity"] = [3.2, 0.0, 0.0]
+        f.after_peak = {"alpha": 1.0, "bravo": 5.0}
+        f.after_speed = {"alpha": 0.5, "bravo": 3.2}
+        f.settled_after = {"alpha": 0.5, "bravo": None}
+        f.after_held = {"alpha": True, "bravo": False}
+        f.assertions([], {})
+        check = next(c for c in f.checks if c[0] == "the retreat settles")
+        self.assertFalse(check[1], "bravo 4 m from its point")
+        self.assertIn("4.0 m from its point", check[2])
+        self.assertIn("alpha 3.20 m/s, 0.0 m — speed 3.20 m/s over 3.0", check[2])
+        self.assertIn("3.20 m/s at the after shot", check[2])
+        self.assertIn("peak 5.00 m/s", check[2])
+        self.assertIn("4.0 m from its point, over 3.0, not held at its point", check[2])
+        self.assertIn("settled 0.5 s after the verdict", check[2], "alpha's own settle time")
+        self.assertIn("3.20 m/s at the after shot, not settled", check[2], "bravo's")
+        names = [c[0] for c in f.checks]
+        self.assertEqual(names.index("the retreat settles"),
+                         names.index("the survive/destroy answer on both buses") + 1)
 
     def test_screenshots_never_hold_up_the_caller(self):
         a, b = self.buses()

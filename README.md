@@ -204,13 +204,16 @@ A **scripted fly-in** lives at [`dev/mp_flyin.py`](dev/mp_flyin.py) (WI 3326): o
 (`python3 dev/mp_flyin.py --bin-dir <dir> --tree <dir> --commit <sha>`) launches the server and
 two `play` instances in capture mode (off-screen, 60 fps; it needs a GPU host) and flies one craft
 into the other with keys alone — each pilot reads its own bus's `cockpit` block and steers through
-`POST /input`, so a dev build is required. It passes when one contact verdict lands identically on
-both buses and the pilot's marker agrees with both craft's own telemetry, writes `verdict.json`
-(every check, the marker samples, every request the run sent, the binaries' and tree's digests)
-and a labelled sheet of both windows at finding the craft, approach, impact and after into
-`tmp/flyin/<stamp>/`, and exits 0 on a pass, 1 on a failed check, 2 when a precondition (a taken
-port, a missing or non-dev binary, another process on a bus port, a slow sim) refuses the run. Its
-ports are 7096 (server), 7097 (push) and 7098/7099 (the two buses).
+`POST /input`, so a dev build is required. After the contact both craft back off and the run waits
+until each has held its retreat point (within 3 m, under 1 m/s) for 2 s, or for at most 40 s. It
+passes when one contact verdict lands identically on both buses, the pilot's marker agrees with both
+craft's own telemetry, and each flown craft has held its retreat point when the phase ends, within
+3 m of it and under the guidance's 3 m/s cap. It writes `verdict.json` (every check, the marker
+samples, every request the run sent, each pilot's step-by-step trace, the binaries' and tree's
+digests) and a labelled sheet of both windows at finding the craft, approach, impact and after (4 s
+after the impact) into `tmp/flyin/<stamp>/`, and exits 0 on a pass, 1 on a failed check, 2 when a
+precondition (a taken port, a missing or non-dev binary, another process on a bus port, a slow sim)
+refuses the run. Its ports are 7096 (server), 7097 (push) and 7098/7099 (the two buses).
 
 ## Visual-test lane
 

@@ -10,8 +10,9 @@ through each instance's `POST /input`, the keys a player presses:
   flies into it using what its cockpit block shows: its own pose and the marker's position, range
   and closing speed.
 
-It passes when one contact verdict lands on both buses, identical and applied by each holder, and
-bravo's marker agrees with both craft's own telemetry. Screenshots of both windows at finding the
+It passes when one contact verdict lands on both buses, identical and applied by each holder,
+bravo's marker agrees with both craft's own telemetry, and each flown craft holds its retreat point
+under the guidance's cap at the end of the after phase. Screenshots of both windows at finding the
 craft, approach, impact and after go into a labelled sheet. One line per assertion; exit 0 on a
 pass, 1 on a failed assertion or wait, 2 when a precondition refused the run.
 
@@ -139,13 +140,21 @@ class Gains:
     a_max_v: float = 3.0
     tilt_max_deg: float = 8.0
     # Attitude: the angular acceleration a held W/S/A/D key gives (rad/s², measured live), the
-    # smallest error worth a key, the longest hold per step, and the settle a key waits for.
+    # smallest error worth a key, the longest hold per step (recover_hold_s while the craft
+    # recovers from the contact, max_hold_s otherwise), and the settle a key waits for: under
+    # settle_omega, or settle_max_s after the last doublet, but never while faster than spin_omega.
+    # A doublet is released when the craft's turn differs from the doublet's own by more than
+    # abort_tolerance of the doublet's rate plus abort_margin.
     alpha: float = 0.257
     min_angle_deg: float = 0.15
     max_hold_s: float = 0.6
+    recover_hold_s: float = 1.2
     settle_omega: float = 0.01
     settle_s: float = 0.3
     settle_max_s: float = 2.0
+    spin_omega: float = 0.05
+    abort_tolerance: float = 0.5
+    abort_margin: float = 0.1
     # Throttle: Shift/Ctrl ramp it at 1.0 a second.
     throttle_rate: float = 1.0
     throttle_deadband: float = 0.015
@@ -158,21 +167,26 @@ class Gains:
 
 
 OPPOSITE = {"w": "s", "s": "w", "a": "d", "d": "a"}
+ATTITUDE_KEYS = frozenset(OPPOSITE)
+# The body axis each attitude key turns the craft about.
+KEY_AXIS = {"w": (1.0, 0.0, 0.0), "s": (-1.0, 0.0, 0.0), "a": (0.0, 0.0, 1.0), "d": (0.0, 0.0, -1.0)}
 
 
-def attitude_key(q, axis, omega, gains, settled=False):
+def attitude_key(q, axis, omega, gains, settled=False, max_hold=None):
     """The attitude key that turns the nose toward `axis` (world) and its hold time `t`, or None.
     W/S turn about body +x/−x, A/D about body +z/−z; one axis per step, the one with the larger
     error, since a key released while another is held hands its axis back to SAS's old target. The
     turn is a doublet (`attitude_doublet`): `t` = √(θ/α). No key while the craft still turns faster
-    than the settle rate, unless `settled` (the settle time has passed)."""
+    than the settle rate, unless `settled` (the settle time has passed), and none while it turns
+    faster than the spin rate: a doublet pressed into a swing leaves SAS a leaning target. `t` is
+    capped at `max_hold`, `gains.max_hold_s` when it is None."""
     n = nose(q)
     c = cross(n, axis)
     s, cs = norm(c), dot(n, axis)
     angle = math.atan2(s, cs)
     if angle < math.radians(gains.min_angle_deg) or s == 0.0:
         return None
-    if not settled and norm(omega) > gains.settle_omega:
+    if norm(omega) > gains.spin_omega or (not settled and norm(omega) > gains.settle_omega):
         return None
     body = qrot(qconj(q), scale(c, angle / s))
     if abs(body[0]) >= abs(body[2]):
@@ -181,8 +195,24 @@ def attitude_key(q, axis, omega, gains, settled=False):
         key, theta = ("a" if body[2] > 0 else "d"), abs(body[2])
     if theta < math.radians(gains.min_angle_deg):
         return None
-    hold = min(math.sqrt(theta / gains.alpha), gains.max_hold_s)
+    hold = min(math.sqrt(theta / gains.alpha), gains.max_hold_s if max_hold is None else max_hold)
     return key, max(1, round(hold / FRAME_S)) * FRAME_S
+
+
+def doublet_rate(key, tau, hold, gains):
+    """The body-frame turn rate a doublet `(key, hold)` gives `tau` seconds after it began: α·τ up to
+    `hold`, α·(2·hold − τ) down to zero at `2·hold`."""
+    rate = gains.alpha * (tau if tau < hold else max(0.0, 2.0 * hold - tau))
+    return scale(KEY_AXIS[key], rate)
+
+
+def spin_abort(omega, q, key, tau, hold, gains):
+    """True when the craft's turn `omega` (world) differs from the doublet's own by more than
+    `abort_tolerance` of the doublet's rate plus `abort_margin`: something else turns it, and a key
+    held now keeps SAS off that axis until its release re-captures whatever attitude the turn has
+    reached. The tolerance covers an α off by half."""
+    own = doublet_rate(key, tau, hold, gains)
+    return norm(sub(omega, qrot(q, own))) > gains.abort_tolerance * norm(own) + gains.abort_margin
 
 
 def attitude_doublet(key, hold):
@@ -225,7 +255,8 @@ def guidance(pos, vel, aim, aim_vel, gains, floor=False):
 
 
 class Pilot:
-    """Decides, from one snapshot of its own bus, which keys to hold this step and for how long."""
+    """Decides, from one snapshot of its own bus, which keys to hold this step and for how long.
+    While `recovering` (after the contact) a doublet may be held to `recover_hold_s`."""
 
     def __init__(self, gains=None):
         self.gains = gains or Gains()
@@ -233,10 +264,14 @@ class Pilot:
         self.last_t = None
         self.attitude_free_at = -math.inf
         self.settled_at = -math.inf
+        self.hold = None
+        self.last = None
+        self.recovering = False
 
     def decide(self, snap, aim, aim_vel=(0.0, 0.0, 0.0), floor=False):
         """Keys as `[(key, start, end)]` in seconds from now; `snap` is the bus's telemetry (its
-        `time` and `cockpit`)."""
+        `time` and `cockpit`). Keeps this step's guidance in `last`, and a doublet's half-length in
+        `hold` (None when the step has none)."""
         g = self.gains
         c = snap["cockpit"]
         t = snap["time"]
@@ -246,6 +281,8 @@ class Pilot:
             dt = max(0.0, min(1.0, t - self.last_t))
             self.hover = max(0.3, min(0.95, self.hover + g.hover_ki * (v_des[1] - vel[1]) * dt))
         self.last_t = t
+        self.last = {"v_des": v_des, "thrust": thrust, "hover": self.hover}
+        self.hold = None
         keys = []
         wanted = max(0.0, min(1.0, self.hover * norm(thrust) / G))
         k = throttle_key(c["throttle"], wanted, g)
@@ -253,12 +290,19 @@ class Pilot:
             keys.append((k[0], 0.0, k[1]))
         if t >= self.attitude_free_at:
             k = attitude_key(c["orientation"], unit(thrust), c["angular_velocity"], g,
-                             settled=t >= self.settled_at)
+                             settled=t >= self.settled_at,
+                             max_hold=g.recover_hold_s if self.recovering else None)
             if k:
                 keys += attitude_doublet(*k)
+                self.hold = k[1]
                 self.attitude_free_at = t + 2.0 * k[1] + g.settle_s
                 self.settled_at = t + 2.0 * k[1] + g.settle_max_s
         return keys
+
+    def on_abort(self, t):
+        """A doublet released at sim time `t`: the attitude wait starts again from there."""
+        self.attitude_free_at = t + self.gains.settle_s
+        self.settled_at = t + self.gains.settle_max_s
 
 
 # -- checks (pure) -------------------------------------------------------------------------------
@@ -470,8 +514,8 @@ class Bus:
         self.name, self.port = name, port
         self.shot_lock = threading.Lock()
 
-    def telemetry(self):
-        return json.loads(mp_e2e.http(self.port, "/telemetry"))
+    def telemetry(self, timeout=5.0):
+        return json.loads(mp_e2e.http(self.port, "/telemetry", timeout=timeout))
 
     def key(self, key, action):
         mp_e2e.http(self.port, "/input", {"key": {"key": key, "action": action}})
@@ -488,6 +532,8 @@ class Bus:
 
 class Keyboard:
     """The keys held on one bus; every key pressed is released, whatever ends the hold."""
+
+    ABORT_POLL_S = 0.02
 
     def __init__(self, bus):
         self.bus = bus
@@ -507,19 +553,37 @@ class Keyboard:
     def tap(self, key):
         self.bus.key(key, "tap")
 
-    def hold(self, keys):
+    def hold(self, keys, abort=None):
         """Holds each `(key, start, end)` (seconds from now): presses and releases in time order, a
-        release before a press at the same moment."""
+        release before a press at the same moment. While an attitude key is held or still due,
+        `abort(τ)` (τ the seconds since the hold began) is asked again `ABORT_POLL_S` after each
+        answer, a due event going first; when it returns a reading, the attitude keys are released
+        at once, those still due are dropped, and the throttle keys play out. Returns that reading,
+        or None."""
         t0 = time.monotonic()
         events = sorted([(start, 1, k) for k, start, _ in keys] + [(end, 0, k) for k, _, end in keys])
+        reading = None
         try:
-            for at, is_press, k in events:
+            while events:
+                at, is_press, k = events[0]
+                watch = abort is not None and reading is None and any(e[2] in ATTITUDE_KEYS for e in events)
                 delay = t0 + at - time.monotonic()
                 if delay > 0:
-                    time.sleep(delay)
+                    time.sleep(min(delay, self.ABORT_POLL_S) if watch else delay)
+                    if watch and t0 + at > time.monotonic():
+                        reading = abort(time.monotonic() - t0)
+                        if reading is not None:
+                            with self.lock:
+                                held = sorted(self.held & ATTITUDE_KEYS)
+                            for key in held:
+                                self.release(key)
+                            events = [e for e in events if e[2] not in ATTITUDE_KEYS]
+                    continue
+                events.pop(0)
                 (self.press if is_press else self.release)(k)
         finally:
             self.release_all()
+        return reading
 
     def release_all(self):
         with self.lock:
@@ -531,19 +595,41 @@ class Keyboard:
                 pass
 
 
+# The abort's telemetry read holds up the doublet's next key event, so it gets a short timeout.
+ABORT_READ_S = 0.5
+# The cockpit fields each pilot step records.
+TRACE_COCKPIT = ("position", "velocity", "orientation", "angular_velocity", "throttle", "sas")
+
+
 class Flight(threading.Thread):
     """One craft's pilot loop: a fresh snapshot of its own bus, a decision, the keys, repeat.
-    `aim(snap)` returns `(aim, aim_velocity, floor)`, or None to hold no keys this step."""
+    `aim(snap)` returns `(aim, aim_velocity, floor)`, or None to hold no keys this step. A doublet
+    is released early when the own bus shows a turn it did not make (`spin_abort`). Each step goes
+    into `trace`, with the craft's phase from `phase()`."""
 
-    def __init__(self, bus, pilot, aim, propellant_floor):
+    def __init__(self, bus, pilot, aim, propellant_floor, phase=lambda: None):
         super().__init__(daemon=True, name=f"flight-{bus.name}")
         self.bus, self.pilot, self.aim = bus, pilot, aim
+        self.phase = phase
         self.keyboard = Keyboard(bus)
         self.floor = propellant_floor
         self.stop = threading.Event()
         self.error = None
         self.last = None
         self.steps = 0
+        self.trace = []
+
+    def spin_check(self, key, hold):
+        """The abort for a doublet `(key, hold)`: a fresh reading of the own bus when it shows a turn
+        the doublet did not make (`spin_abort`), else None."""
+        def check(tau):
+            snap = self.bus.telemetry(timeout=ABORT_READ_S)
+            c = snap.get("cockpit") or {}
+            if c.get("angular_velocity") is None or c.get("orientation") is None:
+                return None
+            hit = spin_abort(c["angular_velocity"], c["orientation"], key, tau, hold, self.pilot.gains)
+            return snap if hit else None
+        return check
 
     def run(self):
         try:
@@ -558,13 +644,38 @@ class Flight(threading.Thread):
                 if reason:
                     raise FlyInFailure(f"{self.bus.name}: {reason}")
                 target = self.aim(snap)
+                self.pilot.recovering = self.phase() == "retreat"
                 keys = self.pilot.decide(snap, *target) if target else []
+                hold = self.pilot.hold if target else None
+                first = next((k for k, start, _ in keys if k in ATTITUDE_KEYS and start == 0.0), None)
+                entry = self.entry(snap, target, keys)
+                self.trace.append(entry)
                 self.steps += 1
+                reading = None
                 if keys:
-                    self.keyboard.hold(keys)
-                t_after = snap["time"] + (max(end for _, _, end in keys) if keys else 0.0) + FRAME_S
+                    reading = self.keyboard.hold(keys, self.spin_check(first, hold) if hold and first else None)
+                if reading is not None:
+                    self.pilot.on_abort(reading["time"])
+                    entry["abort"] = {"time": reading["time"],
+                                      "angular_velocity": reading["cockpit"]["angular_velocity"]}
+                    t_after = reading["time"]
+                else:
+                    t_after = snap["time"] + (max(end for _, _, end in keys) if keys else 0.0) + FRAME_S
         except Exception as e:  # handed to the main thread, which fails the run with it
             self.error = e
+
+    def entry(self, snap, target, keys):
+        """One step's record: what the pilot saw, aimed at and pressed."""
+        c = snap["cockpit"]
+        e = {"time": snap["time"], "elapsed": (snap.get("scenario") or {}).get("elapsed"),
+             "wall": time.monotonic(), "phase": self.phase(),
+             "cockpit": {k: c.get(k) for k in TRACE_COCKPIT},
+             "keys": [list(k) for k in keys], "abort": None}
+        if target:
+            last = self.pilot.last
+            e.update(aim=list(target[0]), aim_vel=list(target[1]), floor=target[2],
+                     v_des=last["v_des"], thrust=last["thrust"], hover=last["hover"])
+        return e
 
 
 # -- the run -------------------------------------------------------------------------------------
@@ -582,12 +693,67 @@ class Plan:
     contact_timeout: float = 60.0
     after_s: float = 4.0
     destroyed_timeout: float = 10.0
+    # The after phase lasts until every flown craft has stayed within settle_radius_m of its retreat
+    # point, slower than settle_speed, for settle_hold_s, or until after_timeout_s.
+    after_timeout_s: float = 40.0
+    settle_radius_m: float = 3.0
+    settle_speed: float = 1.0
+    settle_hold_s: float = 2.0
     sample_max_range: float = 200.0
     propellant_floor: float = 300.0
     # Three times the worst error measured live, rounded up to 0.1. The position bound is a tenth of
     # the 1.94 m the dry centre of mass sits above the lattice's bottom cell, so a marker drawn at the
     # lattice origin fails.
     bounds: tuple = (("position", 0.2), ("range", 0.1), ("closing", 0.3))
+
+
+def settled(cockpit, point, plan):
+    """True when the craft is within the settle radius of `point` and slower than the settle speed."""
+    return (norm(cockpit["velocity"]) <= plan.settle_speed and
+            norm(sub(point, cockpit["position"])) <= plan.settle_radius_m)
+
+
+def after_done(elapsed, plan, answered, settled_from):
+    """Whether the after phase ends, `elapsed` seconds after the first verdict: past `after_s`, the
+    destroyed answers in (or `destroyed_timeout` passed), and every craft settled since
+    `settled_from` for `settle_hold_s` (or `after_timeout_s` passed)."""
+    if elapsed < plan.after_s or not (answered or elapsed >= plan.destroyed_timeout):
+        return False
+    held = settled_from is not None and elapsed - settled_from >= plan.settle_hold_s
+    return held or elapsed >= plan.after_timeout_s
+
+
+def retreat_check(last, retreats, destroyed, held, cap, radius, notes=None):
+    """(ok, detail): each flown craft ends, on the after phase's `last` poll, within `cap` m/s and
+    `radius` m of its retreat point, having held it (`held`) when the phase ended. A destroyed craft
+    is not flown and is skipped; `notes` adds a line per craft."""
+    notes = notes or {}
+    ok, parts, flown = True, [], 0
+    for name in ("alpha", "bravo"):
+        extra = f" ({notes[name]})" if notes.get(name) else ""
+        if destroyed.get(name) is True:
+            parts.append(f"{name} destroyed, not flown{extra}")
+            continue
+        flown += 1
+        c = (last.get(name) or {}).get("cockpit")
+        point = retreats.get(name)
+        if not c or point is None:
+            ok = False
+            parts.append(f"{name}: no {'retreat point' if point is None else 'cockpit'}{extra}")
+            continue
+        speed, dist = norm(c["velocity"]), norm(sub(point, c["position"]))
+        bad = []
+        if speed > cap:
+            bad.append(f"speed {speed:.2f} m/s over {cap:.1f}")
+        if dist > radius:
+            bad.append(f"{dist:.1f} m from its point, over {radius:.1f}")
+        if not held.get(name):
+            bad.append("not held at its point when the phase ended")
+        ok = ok and not bad
+        parts.append(f"{name} {speed:.2f} m/s, {dist:.1f} m" + (" — " + ", ".join(bad) if bad else "") + extra)
+    if not flown:
+        parts.append("no craft flown")
+    return ok, "; ".join(parts)
 
 
 def own_row(snap, player):
@@ -628,6 +794,11 @@ class FlyIn:
         self.retreat = {}
         self.start = {}
         self.levelled = False
+        self.after_peak = {"alpha": None, "bravo": None}
+        self.after_speed = {"alpha": None, "bravo": None}
+        self.after_last = {}
+        self.settled_after = {"alpha": None, "bravo": None}
+        self.after_held = {"alpha": False, "bravo": False}
 
     # -- waits that watch the children and the pilots ---------------------------------------------
 
@@ -767,7 +938,8 @@ class FlyIn:
         print("== the target goes up ==")
         self.marks.setdefault("paired", time.monotonic())
         self.ensure_sas_hold(self.a)
-        fa = Flight(self.a, Pilot(self.gains), self.aim_alpha, p.propellant_floor)
+        fa = Flight(self.a, Pilot(self.gains), self.aim_alpha, p.propellant_floor,
+                    phase=lambda: self.phase["alpha"])
         self.flights.append(fa)
         self.a.key("z", "tap")
         self.marks["alpha_launch"] = time.monotonic()
@@ -780,7 +952,8 @@ class FlyIn:
 
         print("== the pilot launches and finds the craft ==")
         self.ensure_sas_hold(self.b)
-        fb = Flight(self.b, Pilot(self.gains), self.aim_bravo, p.propellant_floor)
+        fb = Flight(self.b, Pilot(self.gains), self.aim_bravo, p.propellant_floor,
+                    phase=lambda: self.phase["bravo"])
         self.flights.append(fb)
         self.b.key("z", "tap")
         self.marks["bravo_launch"] = time.monotonic()
@@ -832,26 +1005,7 @@ class FlyIn:
         if not approach_shot:
             self.marks["approach"] = None
 
-        print("== after ==")
-        after_at = first + p.after_s
-        settle_at = first + p.destroyed_timeout
-        after_shot = False
-        while True:
-            self.guard()
-            now = time.monotonic()
-            sa, sb = self.a.telemetry(), self.b.telemetry()
-            self.latch("alpha", sa)
-            self.latch("bravo", sb)
-            self.after_contact()
-            if not after_shot and now >= after_at:
-                after_shot = True
-                self.marks["after"] = now
-                self.label_at("after", sb)
-                self.shoot("after")
-            answered = all(self.destroyed[n] is not None for n in ("alpha", "bravo"))
-            if after_shot and (answered or now >= settle_at):
-                break
-            time.sleep(0.05)
+        self.after_phase(first)
         for f in self.flights:
             f.stop.set()
         for f in self.flights:
@@ -865,6 +1019,61 @@ class FlyIn:
             self.stayed_up = True, "every child running; both buses answered"
         except mp_e2e.ChildExited as e:
             self.stayed_up = False, str(e)
+
+    def after_phase(self, first):
+        """Polls both buses from the first verdict (wall time `first`) until `after_done`: the after
+        screenshots at `after_s`, then until every flown craft has held its retreat point for
+        `settle_hold_s`, or `after_timeout_s` has passed."""
+        p = self.plan
+        print("== after ==")
+        after_shot = False
+        since = {"alpha": None, "bravo": None}
+        while True:
+            self.guard()
+            now = time.monotonic()
+            elapsed = now - first
+            sa, sb = self.a.telemetry(), self.b.telemetry()
+            self.latch("alpha", sa)
+            self.latch("bravo", sb)
+            self.after_contact()
+            snaps = {"alpha": sa, "bravo": sb}
+            self.after_last = snaps
+            for name, s in snaps.items():
+                if s.get("cockpit"):
+                    speed = norm(s["cockpit"]["velocity"])
+                    self.after_peak[name] = max(self.after_peak[name] or 0.0, speed)
+            if not after_shot and elapsed >= p.after_s:
+                after_shot = True
+                self.marks["after"] = now
+                for name, s in snaps.items():
+                    if s.get("cockpit"):
+                        self.after_speed[name] = norm(s["cockpit"]["velocity"])
+                self.label_at("after", sb)
+                self.shoot("after")
+            for n in since:
+                if not self.craft_settled(n, snaps[n]):
+                    since[n] = None
+                elif since[n] is None:
+                    since[n] = elapsed
+            settled_from = None if None in since.values() else max(since.values())
+            answered = all(self.destroyed[n] is not None for n in ("alpha", "bravo"))
+            if after_shot and after_done(elapsed, p, answered, settled_from):
+                break
+            time.sleep(0.05)
+        self.settled_after = dict(since)
+        self.after_held = {n: t is not None and elapsed - t >= p.settle_hold_s for n, t in since.items()}
+        self.marks["settled"] = None if settled_from is None else first + settled_from
+        self.marks["after_end"] = now
+        print(f"  after phase ended {elapsed:.1f} s after the verdict; "
+              + (f"settled from {settled_from:.1f} s" if settled_from is not None else "not settled"))
+
+    def craft_settled(self, name, snap):
+        """A destroyed craft is not flown and counts as settled; a flown one once it holds its
+        retreat point. One whose point is not set yet is not settled."""
+        if self.destroyed[name] is True:
+            return True
+        point, c = self.retreat.get(name), snap.get("cockpit")
+        return point is not None and c is not None and settled(c, point, self.plan)
 
     def label_at(self, point, sb=None):
         sb = sb or self.b.telemetry()
@@ -886,6 +1095,17 @@ class FlyIn:
         self.check("the survive/destroy answer on both buses",
                    da is not None and db is not None and da == db,
                    f"destroyed alpha={da} bravo={db}")
+        notes = {}
+        for n in ("alpha", "bravo"):
+            peak, at_shot = self.after_peak.get(n), self.after_speed.get(n)
+            held = self.settled_after.get(n)
+            notes[n] = ", ".join([
+                f"peak {peak:.2f} m/s" if peak is not None else "peak unread",
+                f"{at_shot:.2f} m/s at the after shot" if at_shot is not None else "after-shot speed unread",
+                f"settled {held:.1f} s after the verdict" if held is not None else "not settled"])
+        self.check("the retreat settles",
+                   *retreat_check(self.after_last, self.retreat, self.destroyed, self.after_held,
+                                  self.gains.v_max_h, p.settle_radius_m, notes))
         self.check("marker agrees with telemetry", *marker_check(self.samples, dict(p.bounds)))
         self.check("the label reads the row", *label_check(self.samples))
         self.check("both instances stayed up", *getattr(self, "stayed_up", (False, "never checked")))
@@ -1112,6 +1332,12 @@ def main(argv=None):
         "destroyed": fly.destroyed,
         "samples": fly.samples,
         "final": getattr(fly, "final", None),
+        "retreats": {n: fly.retreat.get(n) for n in ("alpha", "bravo")},
+        "after_peak": fly.after_peak,
+        "after_speed": fly.after_speed,
+        "settled_after": fly.settled_after,
+        "after_held": fly.after_held,
+        "pilot_trace": {f.bus.name: f.trace for f in fly.flights},
         "requests": requests,
         "marks": {k: v for k, v in fly.marks.items()},
         "plan": {k: getattr(fly.plan, k) for k in fly.plan.__dataclass_fields__},
