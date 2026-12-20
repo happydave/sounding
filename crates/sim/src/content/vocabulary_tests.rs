@@ -1,5 +1,8 @@
 //! WI 948: the vocabulary constants are the one source; every weld here
 //! fails naming the name a consumer does not cover.
+use super::fields::*;
+use super::raw::*;
+use super::vocabulary::*;
 use super::*;
 use std::collections::BTreeSet;
 

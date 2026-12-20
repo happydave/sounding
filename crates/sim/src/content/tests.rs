@@ -1,5 +1,9 @@
+use super::catalog::*;
 use super::*;
 use crate::biome::OCEAN_FREEZE_THRESHOLD_K;
+use crate::body_asset::{BodyAsset, Rotation};
+use crate::body_derive;
+use crate::bodygen::{self, Archetype};
 use crate::fluid::FluidMedium;
 
 /// A minimal valid pack around the given records list (RON snippet).
