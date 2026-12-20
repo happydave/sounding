@@ -1,4 +1,37 @@
-use super::*;
+use bevy::math::{DMat3, DVec3};
+use bevy::prelude::*;
+
+use sounding_sim::active::ActiveBody;
+use sounding_sim::breakage::{fracture_on_impact, step_debris, StaticCollider};
+use sounding_sim::collision::{craft_bounding_radius, craft_collision_shape, CollisionShape};
+use sounding_sim::command::Command;
+use sounding_sim::contact::{body_contact, shape_vertices, ContactParams};
+use sounding_sim::contact_surface::ContactSurface;
+use sounding_sim::frame::{FrameId, WorldPos};
+use sounding_sim::rover::{assemble_rover, Rover, SUBSTEP_DT as ROVER_SUBSTEP_DT};
+use sounding_sim::terrain::{Ramp, Terrain};
+use sounding_sim::voxel::{device_mass, DeviceKind, Material, Voxel, VoxelCraft};
+
+use crate::build::BuildHud;
+use crate::floating_origin::{AnchorCamera, WorldPlacement};
+use crate::gamepad::ChaseLook;
+
+use super::build_mode::enter_build;
+use super::camera::{chase_distance, follow_camera, rover_chase_camera};
+use super::controls::ROVER_BRAKE_PER_KG;
+use super::ground::{TestGround, ROVER_GRAVITY};
+use super::lattice::{
+    assemble_from_lattice, default_lattice, BODY, FRAME, MANUAL_ANGULAR_ACCEL, WHEEL_ANGULAR_ACCEL,
+};
+use super::markers::RoverTestCam;
+use super::mode::{start_mode, WorkshopMode};
+use super::obstacles::{
+    chassis_parts, obstacle_push, rover_collision_shape, OBSTACLE_CONTACT_DAMP,
+};
+use super::step::FRACTURE_MOMENTUM_KEEP;
+use super::world::{
+    fragment_contact, fragment_pair, CraftState, RoverState, WorkshopWorld, SUBSTEP_DT,
+};
 
 /// The default lattice assembles into a flyable craft: controllable, with an engine and
 /// propellant, mass/inertia from the voxels.
