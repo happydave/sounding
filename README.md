@@ -206,11 +206,11 @@ two `play` instances in capture mode (off-screen, 60 fps; it needs a GPU host) a
 into the other with keys alone — each pilot reads its own bus's `cockpit` block and steers through
 `POST /input`, so a dev build is required. After the contact both craft back off, braking at a 10°
 tilt, and while the contact leans a craft past 20° it throttles back to the vertical component of
-its thrust, unless it is sinking faster than 3 m/s. The run waits until each has held its retreat point (within 3 m, under
-1 m/s) for 2 s, or for at most 40 s. It
-passes when one contact verdict lands identically on both buses, the pilot's marker agrees with both
-craft's own telemetry, and each flown craft has held its retreat point when the phase ends, within
-3 m of it and under the guidance's 3 m/s cap. It writes `verdict.json` (every check, the marker
+its thrust, unless it is sinking faster than 3 m/s. The run waits until each has held its retreat
+point (within 3 m, under 1 m/s) for 2 s, or for at most 40 s. It passes when one contact verdict
+lands identically on both buses, the pilot's marker agrees with both craft's own telemetry, and
+each flown craft has held its retreat point when the phase ends, within 3 m of it and under the
+guidance's 3 m/s cap. It writes `verdict.json` (every check, the marker
 samples, every request the run sent, each pilot's step-by-step trace, the binaries' and tree's
 digests) and a labelled sheet of both windows at finding the craft, approach, impact and after (4 s
 after the impact) into `tmp/flyin/<stamp>/`, and exits 0 on a pass, 1 on a failed check, 2 when a
