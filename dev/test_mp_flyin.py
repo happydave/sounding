@@ -243,13 +243,18 @@ class RecoveryThrottle(unittest.TestCase):
     """While recovering, a lean past `cut_lean_deg` cuts the throttle to the vertical component of
     the thrust the guidance wants; a craft sinking faster than `v_max_v` is not cut."""
 
-    def decide(self, lean_deg, throttle=0.6, vy=0.0, recovering=True, pilot=None, t=0.0):
+    def decide(self, lean_deg, throttle=0.6, vy=0.0, recovering=True, pilot=None, t=0.0, doublet_due=False):
+        """One decide for a still craft at its aim. No doublet is due unless `doublet_due`, as during
+        the spin wait."""
         pilot = pilot or fly.Pilot()
         pilot.recovering = recovering
+        if not doublet_due:
+            pilot.attitude_free_at = math.inf
         snap = {"time": t, "cockpit": {
             "position": [0.0, 30.0, 0.0], "velocity": [0.0, vy, 0.0], "orientation": qaxis([1, 0, 0], lean_deg),
             "angular_velocity": [0.0, 0.0, 0.0], "throttle": throttle}}
         keys = pilot.decide(snap, [0.0, 30.0, 0.0])
+        self.attitude = [k for k in keys if k[0] in fly.ATTITUDE_KEYS]
         return [k for k in keys if k[0] in ("shift", "ctrl")], pilot
 
     def test_a_lean_past_the_cut_throttles_back_to_the_vertical_component(self):
@@ -301,6 +306,28 @@ class RecoveryThrottle(unittest.TestCase):
                 self.decide(30.0, vy=-2.5, recovering=recovering, pilot=pilot, t=10.5)
                 self.assertAlmostEqual(pilot.hover, want)
                 self.assertEqual(pilot.last_t, 10.5)
+
+    def test_the_step_after_a_cut_does_not_integrate_the_hover_estimate(self):
+        pilot = fly.Pilot()
+        self.decide(30.0, vy=-2.5, pilot=pilot, t=10.0)
+        self.assertTrue(pilot.last["cut"])
+        keys, _ = self.decide(19.0, vy=-2.5, pilot=pilot, t=10.5)
+        self.assertFalse(pilot.last["cut"])
+        self.assertAlmostEqual(pilot.hover, 0.62, msg="the sink flown under the cut is not integrated")
+        # Its throttle comes from the estimate before any integration: 0.62 · 11.1042 / G = 0.6986.
+        self.assertEqual([k[0] for k in keys], ["shift"])
+        self.assertAlmostEqual(keys[0][2], 0.62 * fly.norm(pilot.last["thrust"]) / fly.G - 0.6, places=6)
+        self.assertAlmostEqual(keys[0][2], 0.0986, places=3)
+        self.decide(19.0, vy=-2.5, pilot=pilot, t=11.0)
+        self.assertAlmostEqual(pilot.hover, 0.62 + 0.03 * 2.5 * 0.5, msg="the next step integrates its own interval")
+        self.assertEqual(pilot.last_t, 11.0)
+
+    def test_a_step_that_presses_a_doublet_is_not_cut(self):
+        keys, pilot = self.decide(30.0, doublet_due=True)
+        self.assertTrue(self.attitude, "a doublet is due for a still craft 30° off its thrust")
+        self.assertFalse(pilot.last["cut"])
+        self.assertEqual([k[0] for k in keys], ["shift"], "today's law: 0.62, above the throttle")
+        self.assertIsNotNone(pilot.hold)
 
 
 class RecoveryBraking(unittest.TestCase):
@@ -1229,7 +1256,9 @@ class FailurePath(unittest.TestCase):
             return snap
         self.alpha.state = leaning
         a, _ = self.buses()
-        f = fly.Flight(a, fly.Pilot(), lambda snap: ([25.0, 30.0, 20.0], (0.0, 0.0, 0.0), False), 300.0,
+        pilot = fly.Pilot()
+        pilot.attitude_free_at = math.inf
+        f = fly.Flight(a, pilot, lambda snap: ([25.0, 30.0, 20.0], (0.0, 0.0, 0.0), False), 300.0,
                        phase=lambda: "retreat")
         f.start()
         deadline = time.monotonic() + 8.0
@@ -1324,6 +1353,16 @@ class FailurePath(unittest.TestCase):
         self.assertIn("after_end", f.marks)
         self.assertGreaterEqual(f.marks["after"] - first, 0.5, "the after shot waits for after_s")
         self.assertEqual(norm3(f.after_last["bravo"]["cockpit"]["velocity"]), 0.0, "the last poll")
+
+    def test_the_after_phase_keeps_each_craft_s_lowest_height(self):
+        def bravo_at(t):
+            if 0.2 <= t < 0.4:
+                return (20.0, 12.0, 0.0), (0.0, -2.0, 0.0)
+            if t < 0.5:
+                return (20.0, 20.0, 0.0), (0.0, 2.0, 0.0)
+            return (20.0, 30.0, 0.0), (0.0, 0.0, 0.0)
+        f, _, _ = self.after_phase(bravo_at)  # after_s 0.5, settle_hold_s 0.5, after_timeout_s 3.0
+        self.assertEqual(f.after_low, {"alpha": 30.0, "bravo": 12.0})
 
     def test_a_craft_that_leaves_its_point_starts_the_hold_again(self):
         def bravo_at(t):

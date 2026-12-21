@@ -141,7 +141,8 @@ class Gains:
     tilt_max_deg: float = 8.0
     # While recovering from the contact: the braking tilt, and the lean past which the throttle is
     # cut to the vertical component of the thrust the guidance wants (no cut while descending faster
-    # than v_max_v, so the cut does not keep throttling back a craft that is already sinking).
+    # than v_max_v, so the cut does not keep throttling back a craft that is already sinking, nor on
+    # a step that presses a doublet, which can last 2.4 s).
     recover_tilt_deg: float = 10.0
     cut_lean_deg: float = 20.0
     # Attitude: the angular acceleration a held W/S/A/D key gives (rad/s², measured live), the
@@ -279,7 +280,9 @@ class Pilot:
         """Keys as `[(key, start, end)]` in seconds from now; `snap` is the bus's telemetry (its
         `time` and `cockpit`). Keeps this step's guidance in `last`, and a doublet's half-length in
         `hold` (None when the step has none). The throttle is set once per step, so a cut holds
-        until the step's keys are played out."""
+        until the step's keys are played out; a step that presses a doublet is not cut. The hover
+        estimate is not integrated on a cut step or the step after it, whose snapshot shows the sink
+        flown under the cut."""
         g = self.gains
         c = snap["cockpit"]
         t = snap["time"]
@@ -288,8 +291,15 @@ class Pilot:
         v_des, thrust = guidance(pos, vel, aim, list(aim_vel), g, floor, tilt)
         cos_lean = max(-1.0, min(1.0, nose(c["orientation"])[1]))
         lean = math.degrees(math.acos(cos_lean))
-        cut = self.recovering and lean > g.cut_lean_deg and vel[1] >= -g.v_max_v
-        if self.last_t is not None and not cut:
+        attitude = None
+        if t >= self.attitude_free_at:
+            attitude = attitude_key(c["orientation"], unit(thrust), c["angular_velocity"], g,
+                                    settled=t >= self.settled_at,
+                                    max_hold=g.recover_hold_s if self.recovering else None)
+        cut = (self.recovering and lean > g.cut_lean_deg and vel[1] >= -g.v_max_v
+               and attitude is None)
+        after_cut = bool(self.last and self.last["cut"])
+        if self.last_t is not None and not cut and not after_cut:
             dt = max(0.0, min(1.0, t - self.last_t))
             self.hover = max(0.3, min(0.95, self.hover + g.hover_ki * (v_des[1] - vel[1]) * dt))
         self.last_t = t
@@ -301,15 +311,11 @@ class Pilot:
         k = throttle_key(c["throttle"], wanted, g)
         if k:
             keys.append((k[0], 0.0, k[1]))
-        if t >= self.attitude_free_at:
-            k = attitude_key(c["orientation"], unit(thrust), c["angular_velocity"], g,
-                             settled=t >= self.settled_at,
-                             max_hold=g.recover_hold_s if self.recovering else None)
-            if k:
-                keys += attitude_doublet(*k)
-                self.hold = k[1]
-                self.attitude_free_at = t + 2.0 * k[1] + g.settle_s
-                self.settled_at = t + 2.0 * k[1] + g.settle_max_s
+        if attitude is not None:
+            keys += attitude_doublet(*attitude)
+            self.hold = attitude[1]
+            self.attitude_free_at = t + 2.0 * attitude[1] + g.settle_s
+            self.settled_at = t + 2.0 * attitude[1] + g.settle_max_s
         return keys
 
     def on_abort(self, t):
@@ -809,6 +815,7 @@ class FlyIn:
         self.start = {}
         self.levelled = False
         self.after_peak = {"alpha": None, "bravo": None}
+        self.after_low = {"alpha": None, "bravo": None}
         self.after_speed = {"alpha": None, "bravo": None}
         self.after_last = {}
         self.settled_after = {"alpha": None, "bravo": None}
@@ -1056,6 +1063,8 @@ class FlyIn:
                 if s.get("cockpit"):
                     speed = norm(s["cockpit"]["velocity"])
                     self.after_peak[name] = max(self.after_peak[name] or 0.0, speed)
+                    y = s["cockpit"]["position"][1]
+                    self.after_low[name] = y if self.after_low[name] is None else min(self.after_low[name], y)
             if not after_shot and elapsed >= p.after_s:
                 after_shot = True
                 self.marks["after"] = now
@@ -1347,6 +1356,7 @@ def main(argv=None):
         "samples": fly.samples,
         "final": getattr(fly, "final", None),
         "retreats": {n: fly.retreat.get(n) for n in ("alpha", "bravo")},
+        "after_low": fly.after_low,
         "after_peak": fly.after_peak,
         "after_speed": fly.after_speed,
         "settled_after": fly.settled_after,
