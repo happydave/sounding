@@ -139,6 +139,11 @@ class Gains:
     kv: float = 0.5
     a_max_v: float = 3.0
     tilt_max_deg: float = 8.0
+    # While recovering from the contact: the braking tilt, and the lean past which the throttle is
+    # cut to the vertical component of the thrust the guidance wants (no cut while descending faster
+    # than v_max_v, so a long lean cannot sink the craft without bound).
+    recover_tilt_deg: float = 10.0
+    cut_lean_deg: float = 20.0
     # Attitude: the angular acceleration a held W/S/A/D key gives (rad/s², measured live), the
     # smallest error worth a key, the longest hold per step (recover_hold_s while the craft
     # recovers from the contact, max_hold_s otherwise), and the settle a key waits for: under
@@ -231,8 +236,9 @@ def throttle_key(current, wanted, gains):
     return ("shift" if d > 0 else "ctrl"), max(hold, FRAME_S)
 
 
-def guidance(pos, vel, aim, aim_vel, gains, floor=False):
-    """The desired velocity and the thrust acceleration (gravity included) that flies toward `aim`."""
+def guidance(pos, vel, aim, aim_vel, gains, floor=False, tilt_deg=None):
+    """The desired velocity and the thrust acceleration (gravity included) that flies toward `aim`,
+    its horizontal part capped at `tilt_deg` (`gains.tilt_max_deg` when None)."""
     e = sub(aim, pos)
     eh = [e[0], 0.0, e[2]]
     vh = scale(eh, gains.kp)
@@ -247,7 +253,7 @@ def guidance(pos, vel, aim, aim_vel, gains, floor=False):
             v_des = add(v_des, scale(u, gains.closing_floor - closing))
     a = scale(sub(v_des, vel), gains.kv)
     ah = [a[0], 0.0, a[2]]
-    a_max_h = G * math.tan(math.radians(gains.tilt_max_deg))
+    a_max_h = G * math.tan(math.radians(gains.tilt_max_deg if tilt_deg is None else tilt_deg))
     if norm(ah) > a_max_h:
         ah = scale(unit(ah), a_max_h)
     ay = max(-gains.a_max_v, min(gains.a_max_v, a[1]))
@@ -256,7 +262,8 @@ def guidance(pos, vel, aim, aim_vel, gains, floor=False):
 
 class Pilot:
     """Decides, from one snapshot of its own bus, which keys to hold this step and for how long.
-    While `recovering` (after the contact) a doublet may be held to `recover_hold_s`."""
+    While `recovering` (after the contact) a doublet may be held to `recover_hold_s`, the craft
+    brakes at `recover_tilt_deg`, and a lean past `cut_lean_deg` cuts the throttle (`decide`)."""
 
     def __init__(self, gains=None):
         self.gains = gains or Gains()
@@ -271,20 +278,26 @@ class Pilot:
     def decide(self, snap, aim, aim_vel=(0.0, 0.0, 0.0), floor=False):
         """Keys as `[(key, start, end)]` in seconds from now; `snap` is the bus's telemetry (its
         `time` and `cockpit`). Keeps this step's guidance in `last`, and a doublet's half-length in
-        `hold` (None when the step has none)."""
+        `hold` (None when the step has none). The throttle is set once per step, so a cut holds
+        until the step's keys are played out."""
         g = self.gains
         c = snap["cockpit"]
         t = snap["time"]
         pos, vel = c["position"], c["velocity"]
-        v_des, thrust = guidance(pos, vel, aim, list(aim_vel), g, floor)
-        if self.last_t is not None:
+        tilt = g.recover_tilt_deg if self.recovering else None
+        v_des, thrust = guidance(pos, vel, aim, list(aim_vel), g, floor, tilt)
+        cos_lean = max(-1.0, min(1.0, nose(c["orientation"])[1]))
+        lean = math.degrees(math.acos(cos_lean))
+        cut = self.recovering and lean > g.cut_lean_deg and vel[1] >= -g.v_max_v
+        if self.last_t is not None and not cut:
             dt = max(0.0, min(1.0, t - self.last_t))
             self.hover = max(0.3, min(0.95, self.hover + g.hover_ki * (v_des[1] - vel[1]) * dt))
         self.last_t = t
-        self.last = {"v_des": v_des, "thrust": thrust, "hover": self.hover}
+        self.last = {"v_des": v_des, "thrust": thrust, "hover": self.hover, "lean": lean, "cut": cut}
         self.hold = None
         keys = []
-        wanted = max(0.0, min(1.0, self.hover * norm(thrust) / G))
+        wanted = self.hover * norm(thrust) / G * (cos_lean if cut else 1.0)
+        wanted = max(0.0, min(1.0, wanted))
         k = throttle_key(c["throttle"], wanted, g)
         if k:
             keys.append((k[0], 0.0, k[1]))
@@ -674,7 +687,8 @@ class Flight(threading.Thread):
         if target:
             last = self.pilot.last
             e.update(aim=list(target[0]), aim_vel=list(target[1]), floor=target[2],
-                     v_des=last["v_des"], thrust=last["thrust"], hover=last["hover"])
+                     v_des=last["v_des"], thrust=last["thrust"], hover=last["hover"],
+                     lean=last["lean"], cut=last["cut"])
         return e
 
 

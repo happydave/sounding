@@ -204,8 +204,10 @@ A **scripted fly-in** lives at [`dev/mp_flyin.py`](dev/mp_flyin.py) (WI 3326): o
 (`python3 dev/mp_flyin.py --bin-dir <dir> --tree <dir> --commit <sha>`) launches the server and
 two `play` instances in capture mode (off-screen, 60 fps; it needs a GPU host) and flies one craft
 into the other with keys alone — each pilot reads its own bus's `cockpit` block and steers through
-`POST /input`, so a dev build is required. After the contact both craft back off and the run waits
-until each has held its retreat point (within 3 m, under 1 m/s) for 2 s, or for at most 40 s. It
+`POST /input`, so a dev build is required. After the contact both craft back off, braking at a 10°
+tilt, and while the contact leans a craft past 20° it throttles back to the vertical component of
+its thrust, unless it is sinking faster than 3 m/s. The run waits until each has held its retreat point (within 3 m, under
+1 m/s) for 2 s, or for at most 40 s. It
 passes when one contact verdict lands identically on both buses, the pilot's marker agrees with both
 craft's own telemetry, and each flown craft has held its retreat point when the phase ends, within
 3 m of it and under the guidance's 3 m/s cap. It writes `verdict.json` (every check, the marker

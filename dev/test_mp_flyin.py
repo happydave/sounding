@@ -239,6 +239,87 @@ class ThrottleKeys(unittest.TestCase):
         self.assertEqual(fly.throttle_key(0.0, 1.0, g)[1], g.max_throttle_hold_s)
 
 
+class RecoveryThrottle(unittest.TestCase):
+    """While recovering, a lean past `cut_lean_deg` cuts the throttle to the vertical component of
+    the thrust the guidance wants; a craft sinking faster than `v_max_v` is not cut."""
+
+    def decide(self, lean_deg, throttle=0.6, vy=0.0, recovering=True, pilot=None, t=0.0):
+        pilot = pilot or fly.Pilot()
+        pilot.recovering = recovering
+        snap = {"time": t, "cockpit": {
+            "position": [0.0, 30.0, 0.0], "velocity": [0.0, vy, 0.0], "orientation": qaxis([1, 0, 0], lean_deg),
+            "angular_velocity": [0.0, 0.0, 0.0], "throttle": throttle}}
+        keys = pilot.decide(snap, [0.0, 30.0, 0.0])
+        return [k for k in keys if k[0] in ("shift", "ctrl")], pilot
+
+    def test_a_lean_past_the_cut_throttles_back_to_the_vertical_component(self):
+        keys, pilot = self.decide(30.0)
+        # 0.62 · cos 30° = 0.5369; today's law asks 0.62, which is Shift.
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0][0], "ctrl")
+        self.assertAlmostEqual(keys[0][2], 0.6 - 0.62 * math.cos(math.radians(30.0)), places=6)
+        self.assertAlmostEqual(pilot.last["lean"], 30.0, places=2)
+        self.assertTrue(pilot.last["cut"])
+
+    def test_no_cut_under_the_lean_or_outside_the_recovery(self):
+        for lean, recovering in ((19.0, True), (30.0, False)):
+            with self.subTest(lean=lean, recovering=recovering):
+                keys, pilot = self.decide(lean, recovering=recovering)
+                self.assertEqual([k[0] for k in keys], ["shift"])
+                self.assertFalse(pilot.last["cut"])
+
+    def test_a_lean_at_the_threshold_is_not_cut(self):
+        _, probe = self.decide(25.0)
+        pilot = fly.Pilot()
+        pilot.gains.cut_lean_deg = probe.last["lean"]
+        keys, pilot = self.decide(25.0, pilot=pilot)
+        self.assertFalse(pilot.last["cut"], "the cut acts only past the threshold")
+        self.assertEqual([k[0] for k in keys], ["shift"])
+
+    def test_the_sink_guard(self):
+        # Descending at 2.5 m/s the guidance asks 11.1042 m/s²: cut to 0.605, below the throttle.
+        keys, pilot = self.decide(30.0, throttle=0.65, vy=-2.5)
+        self.assertEqual([k[0] for k in keys], ["ctrl"])
+        self.assertTrue(pilot.last["cut"])
+        # Faster than v_max_v (3 m/s): today's law, 0.7301, above the throttle.
+        keys, pilot = self.decide(30.0, throttle=0.65, vy=-3.5)
+        self.assertEqual([k[0] for k in keys], ["shift"])
+        self.assertFalse(pilot.last["cut"])
+
+    def test_past_ninety_degrees_the_cut_throttle_is_zero(self):
+        # Unclamped, cos 120° would ask −0.31 (Ctrl for the 0.4 s cap); |cos| would ask 0.31 (Shift).
+        keys, _ = self.decide(120.0, throttle=0.1)
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0][0], "ctrl")
+        self.assertAlmostEqual(keys[0][2], 0.1)
+
+    def test_the_hover_estimate_is_held_while_cut(self):
+        for recovering, want in ((True, 0.62), (False, 0.62 + 0.03 * 2.5 * 0.5)):
+            with self.subTest(recovering=recovering):
+                pilot = fly.Pilot()
+                self.decide(30.0, vy=-2.5, recovering=recovering, pilot=pilot, t=10.0)
+                self.decide(30.0, vy=-2.5, recovering=recovering, pilot=pilot, t=10.5)
+                self.assertAlmostEqual(pilot.hover, want)
+                self.assertEqual(pilot.last_t, 10.5)
+
+
+class RecoveryBraking(unittest.TestCase):
+    def test_the_recovery_brakes_at_ten_degrees(self):
+        for recovering, want in ((True, 10.0), (False, 8.0)):
+            with self.subTest(recovering=recovering):
+                pilot = fly.Pilot()
+                pilot.recovering = recovering
+                snap = {"time": 0.0, "cockpit": {
+                    "position": [0.0, 30.0, 0.0], "velocity": [0.0, 0.0, -10.0], "orientation": list(UP),
+                    "angular_velocity": [0.0, 0.0, 0.0], "throttle": 0.6}}
+                pilot.decide(snap, [0.0, 30.0, 0.0])
+                tilt = math.degrees(math.acos(fly.unit(pilot.last["thrust"])[1]))
+                self.assertAlmostEqual(tilt, want, places=2)
+
+    def test_the_recovery_tilt_stays_under_the_ceiling(self):
+        self.assertLessEqual(fly.Gains().recover_tilt_deg, 10.0)
+
+
 # -- the model --------------------------------------------------------------------------------------
 
 class Rocket:
@@ -463,6 +544,15 @@ class ModelInTheLoop(unittest.TestCase):
                 self.assertIsNotNone(settled_from, f"never settled; peak {peak:.1f} m/s")
                 self.assertLessEqual(settled_from, 23.0, f"settled from {settled_from:.1f} s; peak {peak:.1f} m/s")
                 self.assertEqual(aborts[0], 0, "a release before the hit, of the pilot's own doublet")
+
+    def test_the_retreat_settles_after_a_hit_that_leans_the_craft_25_degrees(self):
+        """A 0.6 rad/s hit swings the craft to 24.8°: with the throttle cut and the 10° braking it
+        settles within 38 s and holds for the last 2 s of the 40."""
+        for spin in (0.6, -0.6):
+            with self.subTest(spin=spin):
+                settled_from, peak, _ = fly_model_hit(spin, None, after=40.0)
+                self.assertIsNotNone(settled_from, f"never settled; peak {peak:.1f} m/s")
+                self.assertLessEqual(settled_from, 38.0, f"settled from {settled_from:.1f} s; peak {peak:.1f} m/s")
 
     def test_the_pilots_own_doublets_are_not_released_with_alpha_off(self):
         """The tolerance covers an α off by half: with the craft turning 1.4 times faster than the
@@ -1105,7 +1195,7 @@ class FailurePath(unittest.TestCase):
         self.assertGreaterEqual(len(f.trace), 2, "fewer than two steps recorded")
         e = f.trace[0]
         for k in ("time", "elapsed", "wall", "phase", "cockpit", "aim", "aim_vel", "floor", "v_des",
-                  "thrust", "hover", "keys", "abort"):
+                  "thrust", "hover", "lean", "cut", "keys", "abort"):
             self.assertIn(k, e)
         self.assertEqual(e["phase"], "retreat")
         self.assertEqual(set(e["cockpit"]),
@@ -1115,7 +1205,8 @@ class FailurePath(unittest.TestCase):
         self.assertEqual((e["aim"], e["aim_vel"], e["floor"]), (aim, aim_vel, False))
         self.assertIsNone(e["abort"])
         c = e["cockpit"]
-        v_des, thrust = fly.guidance(c["position"], c["velocity"], aim, aim_vel, fly.Gains())
+        v_des, thrust = fly.guidance(c["position"], c["velocity"], aim, aim_vel, fly.Gains(),
+                                     tilt_deg=fly.Gains().recover_tilt_deg)
         self.assertEqual(e["v_des"], v_des)
         self.assertEqual(e["thrust"], thrust)
         # The hover estimate is the one this step's guidance left: the gain's start on the first
@@ -1130,6 +1221,26 @@ class FailurePath(unittest.TestCase):
         # `Keyboard.hold` presses in (start, key) order.
         self.assertEqual(self.presses(self.alpha)[:len(e["keys"])],
                          [k for _, k in sorted((k[1], k[0]) for k in e["keys"])])
+
+    def test_the_trace_records_the_lean_and_the_cut(self):
+        def leaning(t):
+            snap = cockpit_at((25.0, 30.0, 20.0), t)
+            snap["cockpit"]["orientation"] = qaxis([1, 0, 0], 30.0)
+            return snap
+        self.alpha.state = leaning
+        a, _ = self.buses()
+        f = fly.Flight(a, fly.Pilot(), lambda snap: ([25.0, 30.0, 20.0], (0.0, 0.0, 0.0), False), 300.0,
+                       phase=lambda: "retreat")
+        f.start()
+        deadline = time.monotonic() + 8.0
+        while not f.trace and time.monotonic() < deadline:
+            time.sleep(0.05)
+        f.stop.set()
+        f.join(5)
+        self.assertIsNone(f.error)
+        self.assertTrue(f.trace, "no step recorded")
+        self.assertAlmostEqual(f.trace[0]["lean"], 30.0, places=2)
+        self.assertIs(f.trace[0]["cut"], True)
 
     def test_only_the_retreat_holds_a_doublet_past_the_approach_cap(self):
         """A craft 10 m from its aim leans by one doublet of more than 0.6 s: held whole while the
