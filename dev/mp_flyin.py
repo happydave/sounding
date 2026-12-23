@@ -140,9 +140,9 @@ class Gains:
     a_max_v: float = 3.0
     tilt_max_deg: float = 8.0
     # While recovering from the contact: the braking tilt, and the lean past which the throttle is
-    # cut to the vertical component of the thrust the guidance wants. There is no cut while the craft
-    # descends faster than v_max_v, so a craft already sinking is not throttled back further, and none
-    # on a step that presses a doublet, which can last 2 * recover_hold_s.
+    # cut to the vertical component of the thrust the guidance wants (no cut while descending faster
+    # than v_max_v, so the cut does not keep throttling back a craft that is already sinking, nor on
+    # a step that presses a doublet, which can last 2.4 s).
     recover_tilt_deg: float = 10.0
     cut_lean_deg: float = 20.0
     # Attitude: the angular acceleration a held W/S/A/D key gives (rad/s², measured live), the
