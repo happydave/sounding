@@ -254,7 +254,7 @@ class RecoveryThrottle(unittest.TestCase):
 
     def test_a_lean_past_the_cut_throttles_back_to_the_vertical_component(self):
         keys, pilot = self.decide(30.0)
-        # 0.62 · cos 30° = 0.5369; today's law asks 0.62, which is Shift.
+        # 0.62 · cos 30° = 0.5369; the uncut law asks 0.62, which is Shift.
         self.assertEqual(len(keys), 1)
         self.assertEqual(keys[0][0], "ctrl")
         self.assertAlmostEqual(keys[0][2], 0.6 - 0.62 * math.cos(math.radians(30.0)), places=6)
@@ -281,7 +281,7 @@ class RecoveryThrottle(unittest.TestCase):
         keys, pilot = self.decide(30.0, throttle=0.65, vy=-2.5)
         self.assertEqual([k[0] for k in keys], ["ctrl"])
         self.assertTrue(pilot.last["cut"])
-        # Faster than v_max_v (3 m/s): today's law, 0.7301, above the throttle.
+        # Faster than v_max_v (3 m/s): the uncut law, 0.7301, above the throttle.
         keys, pilot = self.decide(30.0, throttle=0.65, vy=-3.5)
         self.assertEqual([k[0] for k in keys], ["shift"])
         self.assertFalse(pilot.last["cut"])
