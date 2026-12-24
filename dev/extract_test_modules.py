@@ -3,6 +3,8 @@
 
 Usage: dev/extract_test_modules.py [--min-lines N] <file.rs>...   then `cargo fmt --all`, then
        dev/extract_test_modules.py --strip-leading <moved.rs>...  before `cargo fmt --all --check`
+       dev/extract_test_modules.py --check N   (from the repo root) lists every module of N+ lines
+       left inline in crates/*/src, and exits 1 when one is outside a crate root
 
 A module is a column-0 `#[cfg(test)]` line directly followed by `[pub(crate) |pub ]mod <name> {`,
 closed by the first column-0 `}` after it; test-only items above it stay where they are. Its body is
@@ -15,6 +17,7 @@ into each moved file that `--check` rejects, hence `--strip-leading`.
 A crate root (`lib.rs`, `main.rs`, `src/bin/*.rs`) is refused: there `mod <name>;` resolves to a
 file beside the root, not under `<stem>/`.
 """
+import glob
 import os
 import re
 import sys
@@ -88,12 +91,36 @@ def strip_leading(path):
     print(f"  {path}: {len(text) - len(stripped)} leading newline(s) removed")
 
 
+def check(min_lines):
+    """1 when a module of min_lines+ lines is inline outside a crate root; each such module printed."""
+    paths = sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
+    if not paths:
+        raise SystemExit("no crates/*/src/**/*.rs here; run from the repo root")
+    inline = 0
+    for path in paths:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+        for attr, _, close, _, name in blocks(lines):
+            size = close - attr + 1
+            if size < min_lines:
+                continue
+            if is_crate_root(path):
+                print(f"  {path}: {name} ({size} lines) stays inline in a crate root")
+            else:
+                inline += 1
+                print(f"  {path}: {name} ({size} lines) is inline; move it with --min-lines {min_lines}")
+    print(f"files={len(paths)} inline-outside-crate-roots={inline} (modules of {min_lines}+ lines)")
+    return 1 if inline else 0
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["--strip-leading"]:
         for a in args[1:]:
             strip_leading(a)
         sys.exit(0)
+    if args[:1] == ["--check"]:
+        sys.exit(check(int(args[1])))
     min_lines = 0
     if args[:1] == ["--min-lines"]:
         min_lines, args = int(args[1]), args[2:]
