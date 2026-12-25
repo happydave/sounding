@@ -7,7 +7,6 @@ use sounding_sim::contact_surface::ContactSurface;
 use sounding_sim::rover::Wheel;
 
 use crate::parts::{device_face_normal, part_build_pose, part_face_normal, part_up_correction};
-use crate::vehicle_render::VehicleRoot;
 use crate::voxel_skin::{panel_render_pieces, pbr_material, skin_submeshes, VoxelSkin};
 
 use super::markers::{
@@ -99,43 +98,49 @@ pub(super) fn track_rover_meshes(
     let Some(rs) = &world.rover else {
         return;
     };
-    if rs.fractured {
-        return; // intact rover meshes are despawned; debris is posed by track_rover_debris (WI 629)
+    let anchor = rs.render_anchor();
+    // Obstacles are world-static; rover-anchored, they slide relative to the rover.
+    for (tag, mut tf) in &mut obstacle_q {
+        if let Some(obs) = rs.obstacles.get(tag.0) {
+            tf.translation = (obs.body.position - anchor).as_vec3();
+            tf.rotation = Quat::IDENTITY;
+        }
     }
-    let body = &rs.rover.body;
-    let anchor = body.position;
-    let q = body.orientation;
+    // A shattered chassis's meshes are despawned; its debris is posed by track_rover_debris (WI 629). What
+    // is not a vehicle part goes with the root part (WI 3633).
+    let Some(frame) = rs.frame() else { return };
+    let q = frame.turn;
 
     // Per-material chassis sub-meshes (WI 614) all share the chassis transform.
     for mut tf in &mut chassis_q {
-        tf.translation = (-(q * rs.com)).as_vec3();
+        tf.translation = (frame.at - anchor).as_vec3();
         tf.rotation = q.as_quat();
     }
 
     let up = q * DVec3::Y;
     let fwd = q * DVec3::Z;
     for (tag, mut tf) in &mut wheel_q {
-        if let Some(w) = rs.rover.wheels.get(tag.0) {
-            // A sheared-off wheel (WI 618) is hidden by collapsing its mesh to zero scale.
-            if w.inert {
-                tf.scale = Vec3::ZERO;
-                continue;
-            }
-            // A blown tire runs on the smaller rim (WI 631b): shrink the mesh to the current radius
-            // relative to the radius it was built at.
-            tf.scale = Vec3::splat((w.radius as f32 / tag.1).clamp(0.05, 1.0));
-            let hub = body.position + q * w.mount;
-            let (center, align_normal) = wheel_render_pose(w, hub, &rs.ground, up);
-            // Include the bent-rim steer/camber bias (WI 631b) so a damaged wheel visibly points off.
-            let steer_rot = DQuat::from_axis_angle(up, w.steer + w.steer_bias);
-            let heading = steer_rot * fwd;
-            let forward = (heading - align_normal * heading.dot(align_normal)).normalize_or_zero();
-            let axle = align_normal.cross(forward).normalize_or_zero();
-            let align = Quat::from_rotation_arc(Vec3::Y, axle.as_vec3());
-            let spin = Quat::from_axis_angle(axle.as_vec3(), rs.spin_angle[tag.0] as f32);
-            tf.translation = (center - anchor).as_vec3();
-            tf.rotation = spin * align;
-        }
+        // A sheared-off wheel (WI 618) is hidden by collapsing its mesh to zero scale.
+        let driven = rs.driven.as_ref();
+        let live = driven.and_then(|d| Some((d, d.asm.rover.wheels.get(tag.0)?)));
+        let Some((d, w)) = live.filter(|(_, w)| !w.inert) else {
+            tf.scale = Vec3::ZERO;
+            continue;
+        };
+        // A blown tire runs on the smaller rim (WI 631b): shrink the mesh to the current radius
+        // relative to the radius it was built at.
+        tf.scale = Vec3::splat((w.radius as f32 / tag.1).clamp(0.05, 1.0));
+        let hub = d.asm.rover.body.position + q * w.mount;
+        let (center, align_normal) = wheel_render_pose(w, hub, &rs.ground, up);
+        // Include the bent-rim steer/camber bias (WI 631b) so a damaged wheel visibly points off.
+        let steer_rot = DQuat::from_axis_angle(up, w.steer + w.steer_bias);
+        let heading = steer_rot * fwd;
+        let forward = (heading - align_normal * heading.dot(align_normal)).normalize_or_zero();
+        let axle = align_normal.cross(forward).normalize_or_zero();
+        let align = Quat::from_rotation_arc(Vec3::Y, axle.as_vec3());
+        let spin = Quat::from_axis_angle(axle.as_vec3(), d.spin_angle[tag.0] as f32);
+        tf.translation = (center - anchor).as_vec3();
+        tf.rotation = spin * align;
     }
     for (tag, mut tf) in &mut part_q {
         if let Some(part) = rs.lattice.parts.get(tag.0) {
@@ -145,16 +150,9 @@ pub(super) fn track_rover_meshes(
             let normal = part_face_normal(&rs.lattice, part.mount);
             let (anchor_local, local_rot) =
                 part_build_pose(part.kind, part.mount.as_vec3(), normal, cell);
-            let world_pos = body.position + q * (anchor_local.as_dvec3() - rs.com);
+            let world_pos = frame.at + q * anchor_local.as_dvec3();
             tf.translation = (world_pos - anchor).as_vec3();
             tf.rotation = q.as_quat() * local_rot * part_up_correction();
-        }
-    }
-    // Obstacles are world-static; rover-anchored, they slide relative to the rover.
-    for (tag, mut tf) in &mut obstacle_q {
-        if let Some(obs) = rs.obstacles.get(tag.0) {
-            tf.translation = (obs.body.position - anchor).as_vec3();
-            tf.rotation = Quat::IDENTITY;
         }
     }
 }
@@ -173,11 +171,11 @@ pub(super) fn track_device_meshes(
     let Some(rs) = &world.rover else {
         return;
     };
-    if rs.fractured {
+    let Some(frame) = rs.frame() else {
         return; // device meshes are despawned on fracture (WI 629)
-    }
-    let body = &rs.rover.body;
-    let q = body.orientation;
+    };
+    let q = frame.turn;
+    let origin = frame.at - rs.render_anchor();
     let half = rs.lattice.cell_size * 0.5;
     for (tag, mut tf) in &mut device_q {
         if let Some(d) = rs.lattice.devices.get(tag.0) {
@@ -185,7 +183,7 @@ pub(super) fn track_device_meshes(
             let normal = device_face_normal(&rs.lattice, d.cell);
             let cell_center = (d.cell.as_dvec3() + DVec3::splat(0.5)) * rs.lattice.cell_size;
             let anchor = cell_center + normal.as_dvec3() * half;
-            tf.translation = (q * (anchor - rs.com)).as_vec3();
+            tf.translation = (origin + q * anchor).as_vec3();
             tf.rotation =
                 q.as_quat() * Quat::from_rotation_arc(Vec3::Y, normal) * part_up_correction();
         }
@@ -193,7 +191,7 @@ pub(super) fn track_device_meshes(
 }
 
 /// On the first frame after a chassis fracture (WI 629), despawn the intact rover meshes (chassis /
-/// wheels / parts / devices / vehicle parts) and spawn a skin mesh per debris fragment; obstacles and
+/// wheels / parts / devices) and spawn a skin mesh per debris fragment; obstacles and
 /// the ramp stay.
 #[allow(clippy::type_complexity)]
 pub(super) fn reconcile_rover_debris(
@@ -210,18 +208,18 @@ pub(super) fn reconcile_rover_debris(
             With<RoverWheelMesh>,
             With<RoverPartMesh>,
             With<RoverDeviceMesh>,
-            With<VehicleRoot>,
         )>,
     >,
 ) {
     let Some(rs) = &world.rover else { return };
-    if !rs.fractured || !frag_q.is_empty() {
+    if !rs.shattered() || !frag_q.is_empty() {
         return; // not fractured, or debris meshes already spawned
     }
     for e in &rover_meshes {
         commands.entity(e).despawn();
     }
-    for (i, (voxels, _)) in rs.fragments.iter().enumerate() {
+    for (i, piece) in rs.debris.pieces.iter().enumerate() {
+        let voxels = &piece.craft;
         for (material, mesh) in skin_submeshes(voxels, VoxelSkin::Hull) {
             let mat = pbr_material(material, &asset_server, &mut materials);
             commands.spawn((
@@ -252,20 +250,15 @@ pub(super) fn track_rover_debris(
     mut q: Query<(&RoverFragmentMesh, &mut Transform)>,
 ) {
     let Some(rs) = &world.rover else { return };
-    if !rs.fractured || rs.fragments.is_empty() {
+    if !rs.shattered() {
         return;
     }
     let anchor = rs.render_anchor();
     for (tag, mut tf) in &mut q {
-        if let Some((voxels, body)) = rs.fragments.get(tag.0) {
-            let com = voxels
-                .mass_properties()
-                .map(|mp| mp.center_of_mass)
-                .unwrap_or(DVec3::ZERO);
-            // Mesh lattice origin = physical origin (body CoM − orientation·com), rover-anchored.
-            let world_pos = body.position - body.orientation * com;
-            tf.translation = (world_pos - anchor).as_vec3();
-            tf.rotation = body.orientation.as_quat();
+        if let Some(piece) = rs.debris.pieces.get(tag.0) {
+            let (at, turn) = piece.craft_frame();
+            tf.translation = (at - anchor).as_vec3();
+            tf.rotation = turn.as_quat();
         }
     }
 }
@@ -298,10 +291,9 @@ pub(super) fn draw_rover(mut gizmos: Gizmos, world: Res<WorkshopWorld>) {
     let Some(rs) = &world.rover else {
         return;
     };
-    // Anchor on the wreck's centroid once fractured (WI 672) so the ground stays under the debris —
-    // the terrain grid + trail are the only "world" the rover Test draws, so they must persist; only
-    // the rover-specific gizmos (forward arrow, wheel spokes) are skipped when there's no rover.
-    let body = &rs.rover.body;
+    // The wreck keeps the ground under it (WI 672) — the terrain grid + trail are the only "world" the
+    // rover Test draws, so they must persist; only the rover-specific gizmos (forward arrow, wheel spokes)
+    // are skipped when there's no rover.
     let anchor = rs.render_anchor();
     let to_render = |p: DVec3| (p - anchor).as_vec3();
     // Terrain grid, **world-locked** (snapped to world coordinates) so it scrolls under the rover as
@@ -339,9 +331,8 @@ pub(super) fn draw_rover(mut gizmos: Gizmos, world: Res<WorkshopWorld>) {
     // The chassis, tyres, and parts are **solid meshes** (positioned by `track_rover_meshes`); the
     // gizmos here are just overlays. Once fractured there's no rover/wheels — skip the rover-specific
     // overlays but keep the world (grid + trail) above.
-    if rs.fractured {
-        return;
-    }
+    let Some(d) = &rs.driven else { return };
+    let body = &d.asm.rover.body;
 
     // Forward indicator: +Z in the body frame (cyan arrow).
     let fwd = body.orientation * DVec3::Z;
@@ -354,7 +345,7 @@ pub(super) fn draw_rover(mut gizmos: Gizmos, world: Res<WorkshopWorld>) {
     // Spin spokes: a rotating cross on each tyre's outer face so the (rotationally symmetric) tyre
     // mesh visibly rolls.
     let up = body.orientation * DVec3::Y;
-    for (i, w) in rs.plain_wheels() {
+    for (i, w) in d.plain_wheels() {
         // A sheared wheel has no tyre, so no spokes.
         if w.inert {
             continue;
@@ -366,7 +357,7 @@ pub(super) fn draw_rover(mut gizmos: Gizmos, world: Res<WorkshopWorld>) {
         let forward = (heading - align_normal * heading.dot(align_normal)).normalize_or_zero();
         let axle = align_normal.cross(forward).normalize_or_zero();
         let face = center + axle * (w.radius * 0.27); // just outside the tyre's outer face
-        let spin = DQuat::from_axis_angle(axle, rs.spin_angle[i]);
+        let spin = DQuat::from_axis_angle(axle, d.spin_angle[i]);
         let a = spin * forward * (w.radius * 0.85);
         let b = spin * axle.cross(forward) * (w.radius * 0.85);
         // Spin-out indicator (WI 650, recalibrated WI 651): tint the spokes cool→hot by |slip| so

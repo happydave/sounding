@@ -17,7 +17,7 @@ use crate::workshop_scene::camera::{chase_distance, frame_build};
 use crate::workshop_scene::markers::TestEntity;
 use crate::workshop_scene::tests::wheeled_lattice;
 use crate::workshop_scene::vehicle::tests::{
-    count, edit, hold, hud, press, rover, toggle, workshop, Folder,
+    count, driven, edit, hold, hud, press, toggle, workshop, Folder,
 };
 use crate::workshop_scene::vehicle_page::VehicleButton;
 
@@ -295,10 +295,10 @@ fn the_truck_can_be_put_together_with_the_mouse() {
 
     let app = &mut bench.app;
     toggle(app);
-    assert_eq!(rover(app).rover.wheels.len(), 4);
+    assert_eq!(driven(app).asm.rover.wheels.len(), 4);
     hold(app, KeyCode::KeyS);
     (0..90).for_each(|_| app.update());
-    let speed = rover(app).rover.body.velocity.length();
+    let speed = driven(app).asm.rover.body.velocity.length();
     assert!(speed > 1.0, "it drives at {speed} m/s");
 }
 

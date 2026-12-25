@@ -38,56 +38,69 @@ pub(super) fn sync_build_vehicle(
     drawn.clone_from(parts);
 }
 
-/// Where the simulated wheels are, for drawing the parts they came from.
-fn running_gear(rs: &RoverState) -> RunningGear {
-    RunningGear::of(
-        &rs.lattice,
-        &rs.rover,
-        rs.com,
-        &rs.wheel_parts,
-        &rs.spin_angle,
-    )
+/// The craft's frame as its root part has it, drawn relative to the point the view centres on.
+fn root_transform(rs: &RoverState) -> Option<Transform> {
+    let f = rs.frame()?;
+    let at = (f.at - rs.render_anchor()).as_vec3();
+    Some(Transform::from_translation(at).with_rotation(f.turn.as_quat()))
 }
 
-/// The craft's frame, drawn relative to the rover's centre of mass.
-fn craft_frame(rs: &RoverState) -> Transform {
-    let q = rs.rover.body.orientation;
-    Transform::from_translation(-(q * rs.com).as_vec3()).with_rotation(q.as_quat())
-}
-
-/// Draws the vehicle parts of the rover under Test when they are not there. A wreck has none.
+/// Draws the vehicle parts of the craft under Test when they are not there, all of them once.
 pub(super) fn sync_test_vehicle(
     mut drawer: VehicleDrawer,
     world: Res<WorkshopWorld>,
     root: Query<(), With<VehicleRoot>>,
 ) {
     let Some(rs) = &world.rover else { return };
-    if rs.fractured || !root.is_empty() {
+    let Some(at) = root_transform(rs).filter(|_| root.is_empty()) else {
         return;
-    }
+    };
     drawer.draw(
         &rs.lattice,
-        &running_gear(rs),
-        craft_frame(rs),
+        &rs.gear(),
+        at,
         (Replayable, TestEntity),
         Replayable,
     );
 }
 
-/// Places the vehicle parts from the simulated body and wheels. A replay places them after this.
+/// Places the vehicle parts from the simulated body and wheels, and those that have come off (WI 3633) as
+/// they stood then, fixed to their piece. A replay places them after this.
 pub(super) fn track_test_vehicle(
     world: Res<WorkshopWorld>,
     mut root: Query<&mut Transform, With<VehicleRoot>>,
     mut pieces: Query<(&Piece, &mut Transform), Without<VehicleRoot>>,
 ) {
     let Some(rs) = &world.rover else { return };
+    let (Some(frame), Some(at)) = (rs.frame(), root_transform(rs)) else {
+        return;
+    };
     for mut tf in &mut root {
-        *tf = craft_frame(rs);
+        *tf = at;
     }
-    let gear = running_gear(rs);
-    let placer = Placer::new(&rs.lattice, &gear);
+    let gear = rs.gear();
+    let on_rover = Placer::new(&rs.lattice, &gear);
+    let back = frame.turn.inverse();
+    let loose: Vec<_> = rs
+        .debris
+        .pieces
+        .iter()
+        .map(|p| {
+            let (at, turn) = p.craft_frame();
+            let to_root = Transform::from_translation((back * (at - frame.at)).as_vec3())
+                .with_rotation((back * turn).as_quat());
+            (p, to_root, Placer::new(&rs.lattice, &p.gear))
+        })
+        .collect();
     for (piece, mut tf) in &mut pieces {
-        if let Some(at) = placer.place(piece) {
+        let off = loose
+            .iter()
+            .find(|(p, ..)| p.craft.vehicle_part(piece.part).is_some());
+        let at = match off {
+            Some((_, to_root, placer)) => placer.place(piece).map(|at| *to_root * at),
+            None => on_rover.place(piece),
+        };
+        if let Some(at) = at {
             *tf = at;
         }
     }

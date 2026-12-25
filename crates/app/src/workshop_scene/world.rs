@@ -1,33 +1,35 @@
 //! The Test world: the craft or rover state and its stepping.
 
-use bevy::math::DVec3;
+use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
 
 use sounding_sim::active::ActiveBody;
 use sounding_sim::breakage::fracture_on_impact;
 use sounding_sim::collision::{
     craft_bounding_radius, craft_bounds, craft_collision_shape, ground_half_space, Bounds,
-    CollisionShape,
+    BoxShape, CollisionShape, ConvexShape,
 };
 use sounding_sim::contact::{
     body_contact, body_contact_wrench, ground_contact_wrench, pair_contact, ContactParams,
 };
 use sounding_sim::contact_surface::ContactSurface;
+use sounding_sim::debris::{Debris, Loose, Shape};
 use sounding_sim::flight::{flight_step, FlightCraft, FlightParams, GroundContact};
 use sounding_sim::fluid::FluidMedium;
 use sounding_sim::launch::LaunchPad;
 use sounding_sim::medium::max_cross_section;
-use sounding_sim::powertrain::RoverPowertrain;
 use sounding_sim::rover::{assemble_rover, Rover, RoverAssembly, Wheel};
+use sounding_sim::vehicle::gear::{RunningGear, WheelState};
 use sounding_sim::voxel::VoxelCraft;
 use sounding_sim::warp::safe_substep_dt;
 
 use super::ground::TestGround;
-use super::impact::{ImpactReport, ImpactWatch};
+use super::impact::{ImpactReport, ImpactWatch, LastImpact};
 use super::lattice::{assemble_from_lattice, default_lattice, BODY};
-#[cfg(test)]
-use super::obstacles::{chassis_parts, rover_collision_shape};
-use super::obstacles::{rover_obstacle_contact, rover_obstacles, Obstacle};
+use super::obstacles::{
+    chassis_parts, rover_collision_shape, rover_obstacle_contact, rover_obstacles,
+    vehicle_obstacles, Obstacle,
+};
 
 pub(super) const SUBSTEP_DT: f64 = 0.004;
 
@@ -42,18 +44,24 @@ pub(super) enum CraftState {
     Fractured,
 }
 
-/// The grounded workshop Test state for a **rover** build (WI 607): the assembled rover, its
-/// ground (flat pad or a moon `SurfacePatch`, WI 775), the drivetrain groups, the source lattice (for
-/// reset), and a substep accumulator. Present only when the build is a rover; the rocket path leaves it
-/// `None`.
+/// The grounded workshop Test state for a **rover** build (WI 607): the craft as built, the rover it drives
+/// as, what has come off it, and its ground (flat pad or a moon `SurfacePatch`, WI 775). Present only when
+/// the build is a rover; the rocket path leaves it `None`.
 pub(super) struct RoverState {
-    pub(super) rover: Rover,
-    pub(super) ground: TestGround,
-    pub(super) drive: Vec<usize>,
-    pub(super) steer: Vec<usize>,
+    /// The craft as it was built, which a reset gives back.
     pub(super) lattice: VoxelCraft,
-    /// The drive power source (combustion / electric) — gates drive torque by fuel/charge (WI 609).
-    pub(super) powertrain: RoverPowertrain,
+    /// Its centre of mass as built, in its own frame. The view centres on this point of the craft, and it
+    /// stays the same point when parts come off (WI 3633).
+    pub(super) com: DVec3,
+    /// Downward gravitational acceleration (m/s²).
+    pub(super) gravity: f64,
+    /// The rover it drives as; `None` once it is a wreck.
+    pub(super) driven: Option<Driven>,
+    /// What has come off, or all there is of a wreck.
+    pub(super) debris: Debris,
+    /// The wheels that have come off, as they last stood on the craft.
+    pub(super) lost: Vec<WheelState>,
+    pub(super) ground: TestGround,
     /// Throttle intent (−1..1), set by input and routed through the powertrain each frame.
     pub(super) throttle: f64,
     /// Brake torque magnitude applied to every wheel.
@@ -61,81 +69,200 @@ pub(super) struct RoverState {
     pub(super) accumulator: f64,
     /// Static obstacles on the pad the rover collides with (WI 610).
     pub(super) obstacles: Vec<Obstacle>,
+    /// Whether the rover is in a hit on each obstacle that has been judged (WI 3633).
+    pub(super) in_hit: Vec<bool>,
     /// World-space breadcrumb trail the rover leaves, so motion is visible against the
     /// (otherwise self-similar, rover-anchored) flat ground.
     pub(super) track: Vec<DVec3>,
     /// Substep counter for sampling the trail.
     pub(super) record: u32,
-    /// The lattice centre of mass (body frame) — for placing the chassis skin mesh.
-    pub(super) com: DVec3,
-    /// Accumulated wheel spin angle (rad) per wheel, for the rolling-wheel render.
-    pub(super) spin_angle: Vec<f64>,
-    /// The vehicle part each wheel came from, if it did (WI 3631).
-    pub(super) wheel_parts: Vec<Option<u32>>,
     /// Whether a contact episode is open, and its peak closing speed so far (WI 618 diagnostic) —
     /// used to emit a "survived" report when a notable but non-shearing episode ends.
     pub(super) episode: Option<(f64, ImpactReport)>,
     /// Whether the open episode already logged a shear (so its end doesn't double-report).
     pub(super) episode_reported: bool,
-    /// The last completed impact, shown on the HUD and logged to the console.
-    pub(super) last_impact: Option<ImpactReport>,
+    /// The last completed impact, shown on the HUD.
+    pub(super) last_impact: Option<LastImpact>,
     /// The in-progress post-impact watch, if any.
     pub(super) watch: Option<ImpactWatch>,
+    /// Smoothed steering input (−1..1): ramps toward the key target so a tap is a gentle correction.
+    pub(super) steer_input: f64,
+    /// The flat-ground height (local y) a voxel wreck rests on: the terrain height under the rover when it
+    /// fractured.
+    pub(super) debris_ground_y: f64,
+    /// The rover's radius about its CoM, wheels included, which sizes the chase camera (WI 3122).
+    pub(super) view_radius: f64,
+}
+
+/// The rover under Test, and what goes with it.
+pub(super) struct Driven {
+    pub(super) asm: RoverAssembly,
+    /// The craft it is made of: the one that was built, less what has come off.
+    pub(super) craft: VoxelCraft,
+    /// Its centre of mass, in the craft's frame.
+    pub(super) com: DVec3,
+    /// Accumulated wheel spin angle (rad) per wheel, for the rolling-wheel render.
+    pub(super) spin_angle: Vec<f64>,
     /// Whether the rover is currently airborne (all wheels off the ground), for fall-damage detection.
     pub(super) airborne: bool,
     /// Peak downward speed (m/s) accumulated while airborne — the landing speed when it touches down.
     pub(super) fall_peak: f64,
-    /// Smoothed steering input (−1..1): ramps toward the key target so a tap is a gentle correction.
-    pub(super) steer_input: f64,
-    /// Chassis fracture (WI 629): once a hard enough obstacle/landing impact breaks the chassis, the
-    /// rover is replaced by tumbling debris stepped in the rover's local frame and driving ends.
-    pub(super) fractured: bool,
-    /// The debris fragment `(lattice, body)` pairs while `fractured`; empty otherwise.
-    pub(super) fragments: Vec<(VoxelCraft, ActiveBody)>,
-    /// The flat-ground height (local y) the debris rests on — the terrain height under the rover at
-    /// the moment of fracture (the pad is flat; ramp-aware debris contact is deferred).
-    pub(super) debris_ground_y: f64,
-    /// The rover's radius about its CoM, wheels included, which sizes the chase camera (WI 3122).
-    pub(super) view_radius: f64,
     /// Its contact with the pad obstacles ([`rover_obstacle_contact`]).
-    obstacle_contact: ContactParams,
+    pub(super) obstacle_contact: ContactParams,
+    /// Its chassis's boxes and convex hulls.
+    chassis: (Vec<BoxShape>, Vec<ConvexShape>),
+    /// What pushes the loose pieces.
+    pub(super) pusher: Shape,
 }
 
-impl RoverState {
+impl Driven {
+    pub(super) fn new(asm: RoverAssembly, craft: VoxelCraft) -> Self {
+        let com = com_of(&craft);
+        Self {
+            spin_angle: vec![0.0; asm.rover.wheels.len()],
+            airborne: false,
+            fall_peak: 0.0,
+            obstacle_contact: rover_obstacle_contact(&craft, &asm.rover, com),
+            chassis: chassis_parts(&craft),
+            pusher: pusher(&asm, &craft, com),
+            asm,
+            craft,
+            com,
+        }
+    }
+
+    /// Its collision shape, with the wheels that are left (WI 631c).
+    pub(super) fn collision_shape(&self) -> CollisionShape {
+        rover_collision_shape(&self.chassis.0, &self.chassis.1, &self.asm.rover, self.com)
+    }
+
+    /// Routes the throttle through the powertrain, which burns fuel or charge over `dt`, to the wheels that
+    /// drive, and brakes them all.
+    pub(super) fn power(&mut self, throttle: f64, brake: f64, dt: f64) {
+        let torque = self.asm.powertrain.drive_torque(throttle, dt);
+        for (i, w) in self.asm.rover.wheels.iter_mut().enumerate() {
+            let drives = self.asm.drive.contains(&i);
+            w.drive_torque = if drives { torque } else { 0.0 };
+            w.brake = brake;
+        }
+    }
+
+    /// Takes wheels that have sheared off out of the drive and steer groups.
+    pub(super) fn drop_wheels(&mut self, sheared: &[usize]) {
+        self.asm.drive.retain(|i| !sheared.contains(i));
+        self.asm.steer.retain(|i| !sheared.contains(i));
+    }
+
+    /// Takes a hit's or a landing's damage to the wheels into what pushes the loose pieces.
+    pub(super) fn reshape(&mut self) {
+        self.pusher = pusher(&self.asm, &self.craft, self.com);
+    }
+
+    /// The rover of the `rest` of this one's craft, going on from where this one is (WI 3633). Nothing if
+    /// the rest has no wheel to go on.
+    pub(super) fn going_on(&self, rest: &VoxelCraft) -> Option<Self> {
+        // Each field is named, so that a new one is thought about.
+        let Self {
+            asm: was,
+            craft,
+            com: _,
+            spin_angle,
+            airborne,
+            fall_peak,
+            obstacle_contact: _,
+            chassis: _,
+            pusher: _,
+        } = self;
+        let asm = was.going_on(craft, rest)?;
+        // A station's wheels never come off, and come before those that are vehicle parts.
+        let rolled = |(i, part): (usize, &Option<u32>)| {
+            let mut parts = was.wheel_parts.iter();
+            let was = part.map_or(Some(i), |_| parts.position(|p| p == part));
+            was.map_or(0.0, |i| spin_angle[i])
+        };
+        let spin_angle = asm.wheel_parts.iter().enumerate().map(rolled).collect();
+        Some(Self {
+            spin_angle,
+            airborne: *airborne,
+            fall_peak: *fall_peak,
+            ..Self::new(asm, rest.clone())
+        })
+    }
+
     /// The wheels to draw as plain tyres with spokes, by index. One that came from a vehicle part is drawn
     /// as that part (WI 3631).
     pub(super) fn plain_wheels(&self) -> impl Iterator<Item = (usize, &Wheel)> {
-        let wheels = self.rover.wheels.iter().enumerate();
-        wheels.filter(|(i, _)| self.wheel_parts[*i].is_none())
+        let wheels = self.asm.rover.wheels.iter().enumerate();
+        wheels.filter(|(i, _)| self.asm.wheel_parts[*i].is_none())
     }
 }
 
+fn pusher(asm: &RoverAssembly, craft: &VoxelCraft, com: DVec3) -> Shape {
+    Shape::of_rover(craft, &asm.rover, &asm.wheel_parts, com)
+}
+
+fn com_of(craft: &VoxelCraft) -> DVec3 {
+    let mp = craft.mass_properties();
+    mp.map_or(DVec3::ZERO, |mp| mp.center_of_mass)
+}
+
+/// Where the craft's frame is in the world.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CraftFrame {
+    pub(super) at: DVec3,
+    pub(super) turn: DQuat,
+}
+
 impl RoverState {
-    /// The rover's contact with the pad obstacles.
-    pub(super) fn obstacle_contact(&self) -> ContactParams {
-        self.obstacle_contact
+    /// Whether it is a voxel rover whose chassis has fractured (WI 629).
+    pub(super) fn shattered(&self) -> bool {
+        self.driven.is_none() && self.lattice.vehicle_parts.is_empty()
     }
 
-    /// The rover's collision shape as assembled, wheels included.
-    #[cfg(test)]
-    pub(super) fn collision_shape(&self) -> CollisionShape {
-        let (boxes, convexes) = chassis_parts(&self.lattice);
-        rover_collision_shape(&boxes, &convexes, &self.rover, self.com)
+    /// The piece the craft's root part is on, once there is no rover.
+    pub(super) fn root_piece(&self) -> Option<&Loose> {
+        let root = self.lattice.vehicle_root()?.id;
+        let mut pieces = self.debris.pieces.iter();
+        pieces.find(|p| p.craft.vehicle_part(root).is_some())
     }
 
-    /// The point the rover-anchored render centres on: the live body while intact, the debris
-    /// centroid once fractured (WI 672) — so the ground grid / ramp / debris all stay coherent
-    /// around the wreck instead of the world vanishing with the (frozen) rover body.
-    pub(super) fn render_anchor(&self) -> DVec3 {
-        if self.fractured && !self.fragments.is_empty() {
-            self.fragments
-                .iter()
-                .map(|(_, b)| b.position)
-                .sum::<DVec3>()
-                / self.fragments.len() as f64
-        } else {
-            self.rover.body.position
+    /// The frame of the craft as its root part has it: on the rover, or on the root's piece. A shattered
+    /// voxel rover has none.
+    pub(super) fn frame(&self) -> Option<CraftFrame> {
+        if let Some(d) = &self.driven {
+            let (at, turn) = (d.asm.rover.body.position, d.asm.rover.body.orientation);
+            let at = at - turn * d.com;
+            return Some(CraftFrame { at, turn });
         }
+        let (at, turn) = self.root_piece()?.craft_frame();
+        Some(CraftFrame { at, turn })
+    }
+
+    /// Where the wheels stand on the rover, the lost ones where they left it. Nothing without a rover.
+    pub(super) fn gear(&self) -> RunningGear {
+        let mut gear = self.driven.as_ref().map_or_else(RunningGear::default, |d| {
+            let (rover, parts) = (&d.asm.rover, &d.asm.wheel_parts);
+            RunningGear::of(&self.lattice, rover, d.com, parts, &d.spin_angle)
+        });
+        gear.wheels.extend(&self.lost);
+        gear
+    }
+
+    /// The point the rover-anchored render centres on: the craft's centre of mass as built, on the rover or
+    /// on the root's piece. A shattered voxel rover's is the middle of its pieces (WI 672), so the ground
+    /// grid, the ramp and the debris stay together around the wreck.
+    pub(super) fn render_anchor(&self) -> DVec3 {
+        if let Some(d) = &self.driven {
+            // Said from the body, so that a whole rover's is its position to the bit.
+            let body = &d.asm.rover.body;
+            return body.position + body.orientation * (self.com - d.com);
+        }
+        if let Some(f) = self.frame() {
+            return f.at + f.turn * self.com;
+        }
+        let pieces = &self.debris.pieces;
+        let sum: DVec3 = pieces.iter().map(|p| p.body.position).sum();
+        sum / pieces.len().max(1) as f64
     }
 }
 
@@ -230,14 +357,13 @@ impl WorkshopWorld {
         // Pad-only obstacles (WI 610) apply on the flat pad; the moon patch has none.
         let obstacles = if ground.is_moon() {
             Vec::new()
-        } else {
+        } else if lattice.vehicle_parts.is_empty() {
             rover_obstacles()
+        } else {
+            vehicle_obstacles(&lattice)
         };
-        let mut rover = asm.rover;
-        let com = lattice
-            .mass_properties()
-            .map(|mp| mp.center_of_mass)
-            .unwrap_or(DVec3::ZERO);
+        let mut rover = asm.rover.clone();
+        let com = com_of(&lattice);
         // Rest the rover on the ground under the origin: place the CoM (`body.position`) high enough
         // that **both** every wheel hub sits at the length its strut starts at above the surface **and** the
         // chassis bottom clears the ground — so it never spawns partly underground (the "front falls
@@ -265,37 +391,29 @@ impl WorkshopWorld {
         let chassis_drop = com.y - lowest;
         let drop = wheel_drop.max(chassis_drop) + 0.05;
         rover.body.position = DVec3::new(0.0, ground_h + drop, 0.0);
-        let spin_angle = vec![0.0; rover.wheels.len()];
         let view_radius = rover_view_radius(&lattice, &rover);
-        let obstacle_contact = rover_obstacle_contact(&lattice, &rover, com);
         world.rover = Some(RoverState {
-            rover,
-            ground,
-            drive: asm.drive,
-            steer: asm.steer,
+            com,
+            gravity: rover.gravity,
+            driven: Some(Driven::new(RoverAssembly { rover, ..asm }, lattice.clone())),
             lattice,
-            powertrain: asm.powertrain,
+            debris: Debris::default(),
+            lost: Vec::new(),
+            ground,
             throttle: 0.0,
             brake: 0.0,
             accumulator: 0.0,
+            in_hit: vec![false; obstacles.len()],
             obstacles,
             track: Vec::new(),
             record: 0,
-            com,
-            spin_angle,
-            wheel_parts: asm.wheel_parts,
             episode: None,
             episode_reported: false,
             last_impact: None,
             watch: None,
-            airborne: false,
-            fall_peak: 0.0,
             steer_input: 0.0,
-            fractured: false,
-            fragments: Vec::new(),
             debris_ground_y: 0.0,
             view_radius,
-            obstacle_contact,
         });
         world
     }
@@ -306,8 +424,7 @@ impl WorkshopWorld {
         if let Some(rs) = &self.rover {
             let lattice = rs.lattice.clone();
             let ground = rs.ground;
-            let gravity = rs.rover.gravity; // keep the moon's (or pad's) gravity across a reset
-            if let Some(asm) = assemble_rover(&lattice, DVec3::ZERO, gravity) {
+            if let Some(asm) = assemble_rover(&lattice, DVec3::ZERO, rs.gravity) {
                 *self = Self::rover(asm, lattice, ground);
                 return;
             }

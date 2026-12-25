@@ -55,7 +55,7 @@ fn wheel_station(
 /// A 3×5 voxel chassis (the rover-scene block) with a component wheel station at each of
 /// the four corners (front pair steering, all driving; 40 kg unsprung per corner, the
 /// rover core's 0.35 m radius / 0.35 m ride height).
-fn chassis_with_stations() -> VoxelCraft {
+pub(super) fn chassis_with_stations() -> VoxelCraft {
     let mut craft = VoxelCraft::new(0.5);
     for x in 0..3 {
         for z in 0..5 {

@@ -53,10 +53,8 @@ fn gear(craft: &VoxelCraft, change: impl Fn(usize, &mut WheelState)) -> RunningG
         let mut w = WheelState {
             part,
             hub: craft.vehicle_part(part).unwrap().place,
-            steer: 0.0,
-            roll: 0.0,
             size: 1.0,
-            lost: false,
+            ..default()
         };
         change(i, &mut w);
         w
@@ -411,7 +409,7 @@ fn front_axle(craft: &VoxelCraft, gear: &RunningGear) -> (Vec3, f32) {
 }
 
 #[test]
-fn an_axle_with_a_wheel_missing_keeps_that_end_where_it_was_built() {
+fn an_axle_with_a_wheel_missing_keeps_that_end_where_the_wheel_left_it() {
     // One front hub 5 cm up, and some wheels lost.
     let raised = |craft: &VoxelCraft, up: usize, lost: &'static [usize]| {
         gear(craft, |i, w| {
@@ -434,6 +432,8 @@ fn an_axle_with_a_wheel_missing_keeps_that_end_where_it_was_built() {
     check("right lost", front_axle(&craft, &gear), at, tilt);
     let gear = raised(&craft, 1, &[0]);
     check("left lost", front_axle(&craft, &gear), at, -tilt);
+    let gear = raised(&craft, 1, &[1]);
+    check("raised one lost", front_axle(&craft, &gear), at, -tilt);
 
     // Away from the craft's middle, where a hub mirrored across that would be 60 cm out.
     for (gone, what, by) in [
@@ -452,8 +452,7 @@ fn an_axle_with_a_wheel_missing_keeps_that_end_where_it_was_built() {
     }
 
     let gear = raised(&craft, 0, &[0, 1]);
-    let at = v(0.0, 0.45, 1.418);
-    check("both lost", front_axle(&craft, &gear), at, 0.0);
+    check("both lost", front_axle(&craft, &gear), at, tilt);
 }
 
 #[test]

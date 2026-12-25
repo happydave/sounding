@@ -2,11 +2,10 @@ use bevy::math::{DMat3, DVec3};
 use bevy::prelude::*;
 
 use sounding_sim::active::ActiveBody;
-use sounding_sim::breakage::{fracture_on_impact, step_debris, StaticCollider};
+use sounding_sim::breakage::fracture_on_impact;
 use sounding_sim::collision::{craft_bounding_radius, craft_collision_shape, CollisionShape};
 use sounding_sim::command::Command;
 use sounding_sim::contact::{body_contact, shape_vertices, ContactParams};
-use sounding_sim::contact_surface::ContactSurface;
 use sounding_sim::frame::{FrameId, WorldPos};
 use sounding_sim::rover::{assemble_rover, Rover, SUBSTEP_DT as ROVER_SUBSTEP_DT};
 use sounding_sim::terrain::{Ramp, Terrain};
@@ -26,9 +25,8 @@ use super::lattice::{
 use super::markers::RoverTestCam;
 use super::mode::{start_mode, WorkshopMode};
 use super::obstacles::{
-    chassis_parts, obstacle_push, rover_collision_shape, OBSTACLE_CONTACT_DAMP,
+    chassis_parts, obstacle_push, rover_collision_shape, rover_obstacles, OBSTACLE_CONTACT_DAMP,
 };
-use super::step::FRACTURE_MOMENTUM_KEEP;
 use super::world::{
     fragment_contact, fragment_pair, CraftState, RoverState, WorkshopWorld, SUBSTEP_DT,
 };
@@ -108,8 +106,10 @@ fn wheeled_lattice_drives_as_a_rover() {
     );
     let rs = world.rover.as_ref().expect("rover world");
     // Rests on the pad: the CoM sits above the flat surface (height 0), finite.
-    assert!(rs.rover.body.position.y > 0.0 && rs.rover.body.position.y.is_finite());
-    assert_eq!(rs.drive.len(), 4);
+    let asm = &rs.driven.as_ref().expect("whole").asm;
+    let height = asm.rover.body.position.y;
+    assert!(height > 0.0 && height.is_finite());
+    assert_eq!(asm.drive.len(), 4);
 }
 
 /// The default lattice with a wheel station at each corner.
@@ -169,39 +169,19 @@ fn a_fractured_rovers_debris_keeps_still_on_the_pad() {
             ..Default::default()
         }),
     );
-    let rs = world.rover.expect("rover world");
-    let body = rs.rover.body;
-    let mut frags = fracture_on_impact(&rs.lattice, &body, DVec3::new(2.0e4 * body.mass, 0.0, 0.0))
+    let mut rs = world.rover.expect("rover world");
+    let body = rs.driven.as_ref().expect("whole").asm.rover.body;
+    let frags = fracture_on_impact(&rs.lattice, &body, DVec3::new(2.0e4 * body.mass, 0.0, 0.0))
         .expect("a 20,000 m/s² load splits the lattice");
     assert_eq!(frags.len(), 2);
-    for (_, b) in &mut frags {
-        b.velocity *= FRACTURE_MOMENTUM_KEEP;
-    }
-    let ground = CollisionShape::HalfSpace {
-        normal: DVec3::Y,
-        offset: ContactSurface::height(&rs.ground, body.position.x, body.position.z),
-    };
-    let colliders: Vec<StaticCollider> = rs
-        .obstacles
-        .iter()
-        .map(|o| StaticCollider {
-            body: &o.body,
-            shape: &o.shape,
-            bounds: o.bounds,
-        })
-        .collect();
-    let mut probes: Vec<RestProbe> = frags.iter().map(|_| RestProbe::from(4.0)).collect();
+    rs.shatter(frags);
+    let pieces = rs.debris.pieces.len();
+    let mut probes: Vec<RestProbe> = (0..pieces).map(|_| RestProbe::from(4.0)).collect();
     for k in 0..(12.0 / ROVER_SUBSTEP_DT).round() as usize {
-        step_debris(
-            &mut frags,
-            &ground,
-            &colliders,
-            DVec3::new(0.0, -ROVER_GRAVITY, 0.0),
-            ROVER_SUBSTEP_DT,
-        );
+        rs.with_debris(|debris, around| debris.step(around, ROVER_SUBSTEP_DT));
         let t = (k + 1) as f64 * ROVER_SUBSTEP_DT;
-        for (p, (_, b)) in probes.iter_mut().zip(&frags) {
-            p.sample(t, b);
+        for (p, piece) in probes.iter_mut().zip(&rs.debris.pieces) {
+            p.sample(t, &piece.body);
         }
     }
     for (i, p) in probes.iter().enumerate() {
@@ -220,7 +200,7 @@ fn pad_rover() -> RoverState {
     on_the_pad(wheeled_lattice())
 }
 
-fn on_the_pad(v: VoxelCraft) -> RoverState {
+pub(super) fn on_the_pad(v: VoxelCraft) -> RoverState {
     let asm = assemble_rover(&v, DVec3::ZERO, ROVER_GRAVITY).expect("wheels ⇒ rover");
     WorkshopWorld::rover(
         asm,
@@ -247,8 +227,10 @@ fn a_rover_pressed_against_the_wall_keeps_still() {
 /// 0.15 of its weight.
 #[test]
 fn a_craft_of_vehicle_parts_pressed_against_the_wall_keeps_still() {
-    let rs = on_the_pad(cart(0.0));
-    let torque = 0.15 * rs.rover.body.mass * ROVER_GRAVITY * 0.45 / 4.0;
+    let mut rs = on_the_pad(cart(0.0));
+    rs.obstacles = rover_obstacles();
+    let mass = rs.driven.as_ref().expect("whole").asm.rover.body.mass;
+    let torque = 0.15 * mass * ROVER_GRAVITY * 0.45 / 4.0;
     keeps_still_at_the_wall(rs, torque);
 }
 
@@ -257,8 +239,9 @@ fn keeps_still_at_the_wall(mut rs: RoverState, wheel_torque: f64) {
     let terrain = rs.ground;
     let (boxes, convexes) = chassis_parts(&rs.lattice);
     let com = rs.com;
-    let contact = rs.obstacle_contact();
-    for w in rs.rover.wheels.iter_mut() {
+    let d = rs.driven.as_mut().expect("whole");
+    let (contact, rover) = (d.obstacle_contact, &mut d.asm.rover);
+    for w in rover.wheels.iter_mut() {
         w.drive_torque = wheel_torque;
     }
     let mut touch: Option<f64> = None;
@@ -266,15 +249,15 @@ fn keeps_still_at_the_wall(mut rs: RoverState, wheel_torque: f64) {
     let mut vertical = 0.0_f64;
     let mut k = 0;
     loop {
-        let shape = rover_collision_shape(&boxes, &convexes, &rs.rover, com);
+        let shape = rover_collision_shape(&boxes, &convexes, rover, com);
         for obs in &rs.obstacles {
-            let ((force, torque), raw) = obstacle_push(&rs.rover.body, &shape, com, obs, &contact);
+            let ((force, torque), raw) = obstacle_push(&rover.body, &shape, com, obs, &contact);
             if raw.length_squared() > 1e-9 {
                 touch.get_or_insert(k as f64 * ROVER_SUBSTEP_DT);
             }
-            rs.rover.apply_external(force, torque);
+            rover.apply_external(force, torque);
         }
-        rs.rover.step(&terrain, ROVER_SUBSTEP_DT);
+        rover.step(&terrain, ROVER_SUBSTEP_DT);
         k += 1;
         let t = k as f64 * ROVER_SUBSTEP_DT;
         let Some(t0) = touch else {
@@ -282,9 +265,9 @@ fn keeps_still_at_the_wall(mut rs: RoverState, wheel_torque: f64) {
             continue;
         };
         let p = probe.get_or_insert_with(|| RestProbe::from(t0 + 4.0));
-        p.sample(t, &rs.rover.body);
+        p.sample(t, &rover.body);
         if t >= t0 + 4.0 {
-            vertical = vertical.max(rs.rover.body.velocity.y.abs());
+            vertical = vertical.max(rover.body.velocity.y.abs());
         }
         if t >= t0 + 12.0 {
             break;
@@ -308,31 +291,32 @@ fn the_obstacle_push_damps_only_motion_into_the_obstacle() {
     let terrain = rs.ground;
     let (boxes, convexes) = chassis_parts(&rs.lattice);
     let com = rs.com;
-    let contact = rs.obstacle_contact();
-    for w in rs.rover.wheels.iter_mut() {
+    let d = rs.driven.as_mut().expect("whole");
+    let (contact, rover) = (d.obstacle_contact, &mut d.asm.rover);
+    for w in rover.wheels.iter_mut() {
         w.drive_torque = 40.0;
     }
     for _ in 0..(10.0 / ROVER_SUBSTEP_DT).round() as usize {
-        let shape = rover_collision_shape(&boxes, &convexes, &rs.rover, com);
+        let shape = rover_collision_shape(&boxes, &convexes, rover, com);
         for obs in &rs.obstacles {
-            let ((force, _), raw) = obstacle_push(&rs.rover.body, &shape, com, obs, &contact);
+            let ((force, _), raw) = obstacle_push(&rover.body, &shape, com, obs, &contact);
             if raw.length_squared() > 1e-9 {
                 let n = raw.normalize();
-                let vn = rs.rover.body.velocity.dot(n);
+                let vn = rover.body.velocity.dot(n);
                 assert!(vn < 0.0, "the first touch closes");
-                let damp = OBSTACLE_CONTACT_DAMP * rs.rover.body.mass * -vn;
+                let damp = OBSTACLE_CONTACT_DAMP * rover.body.mass * -vn;
                 assert!(
                     (force - raw - n * damp).length() <= 1e-9 * damp,
                     "moving in: {force} against {raw} + {damp} N"
                 );
-                let mut still = rs.rover.body;
+                let mut still = rover.body;
                 still.velocity = DVec3::ZERO;
                 let ((out, _), raw_still) = obstacle_push(&still, &shape, com, obs, &contact);
                 assert_eq!(out, raw_still, "not moving in: the contact force alone");
                 return;
             }
         }
-        rs.rover.step(&terrain, ROVER_SUBSTEP_DT);
+        rover.step(&terrain, ROVER_SUBSTEP_DT);
     }
     panic!("the rover reaches the wall");
 }
@@ -345,12 +329,13 @@ fn a_rover_holds_a_sideways_push_inside_its_grip() {
     use crate::rest_probe::RestProbe;
     let mut rs = pad_rover();
     let terrain = rs.ground;
-    let push = DVec3::X * 0.2 * rs.rover.body.mass * ROVER_GRAVITY;
+    let rover = &mut rs.driven.as_mut().expect("whole").asm.rover;
+    let push = DVec3::X * 0.2 * rover.body.mass * ROVER_GRAVITY;
     let mut probe = RestProbe::from(2.0);
     for k in 0..(8.0 / ROVER_SUBSTEP_DT).round() as usize {
-        rs.rover.apply_external(push, DVec3::ZERO);
-        rs.rover.step(&terrain, ROVER_SUBSTEP_DT);
-        probe.sample((k + 1) as f64 * ROVER_SUBSTEP_DT, &rs.rover.body);
+        rover.apply_external(push, DVec3::ZERO);
+        rover.step(&terrain, ROVER_SUBSTEP_DT);
+        probe.sample((k + 1) as f64 * ROVER_SUBSTEP_DT, &rover.body);
     }
     probe.assert_still("the rover pushed sideways");
 }
@@ -363,17 +348,18 @@ fn a_rover_alone_keeps_still_on_the_pad() {
     for brake in [0.0, 1.0e4] {
         let mut rs = pad_rover();
         let terrain = rs.ground;
-        for w in rs.rover.wheels.iter_mut() {
+        let rover = &mut rs.driven.as_mut().expect("whole").asm.rover;
+        for w in rover.wheels.iter_mut() {
             w.brake = brake;
         }
         let mut probe = RestProbe::from(2.0);
         let mut vertical = 0.0_f64;
         for k in 0..(10.0 / ROVER_SUBSTEP_DT).round() as usize {
-            rs.rover.step(&terrain, ROVER_SUBSTEP_DT);
+            rover.step(&terrain, ROVER_SUBSTEP_DT);
             let t = (k + 1) as f64 * ROVER_SUBSTEP_DT;
-            probe.sample(t, &rs.rover.body);
+            probe.sample(t, &rover.body);
             if t >= 2.0 {
-                vertical = vertical.max(rs.rover.body.velocity.y.abs());
+                vertical = vertical.max(rover.body.velocity.y.abs());
             }
         }
         let label = format!("the rover alone, brake {brake} N·m");
@@ -1468,13 +1454,14 @@ mod chase_framing {
         let tf = *app.world().get::<Transform>(cam).expect("posed");
         let world = app.world().resource::<WorkshopWorld>();
         let rs = world.rover.as_ref().expect("rover world");
-        let q = rs.rover.body.orientation;
+        let rover = &rs.driven.as_ref().expect("whole").asm.rover;
+        let q = rover.body.orientation;
         let (up, fwd) = (q * DVec3::Y, q * DVec3::Z);
         let mut points: Vec<DVec3> = corners(&rs.lattice)
             .into_iter()
             .map(|c| q * (c - rs.com))
             .collect();
-        for w in &rs.rover.wheels {
+        for w in &rover.wheels {
             let centre = q * w.mount - up * w.rest_length;
             for d in [up, -up, fwd, -fwd] {
                 points.push(centre + d * w.radius);
@@ -1710,13 +1697,14 @@ mod coupling_audit {
     /// metres of an outermost plane, and gives its mass.
     fn check_rover(audit: &mut Audit, label: &str, v: &VoxelCraft, level: f64) -> f64 {
         let rs = super::on_the_pad(v.clone());
-        let body = rs.rover.body;
+        let d = rs.driven.as_ref().expect("whole");
+        let body = d.asm.rover.body;
         let m = body.mass;
         let inverse = vertices_inverse_mass(
             m,
             body.inertia,
             rs.com,
-            &shape_vertices(&rs.collision_shape()),
+            &shape_vertices(&d.collision_shape()),
             level,
         )
         .expect("sizable");
@@ -1724,14 +1712,14 @@ mod coupling_audit {
             &format!("{label} on an obstacle"),
             m,
             body_coupling(
-                &rs.obstacle_contact(),
+                &d.obstacle_contact,
                 &inverse,
                 m,
                 ROVER_GRAVITY,
                 ROVER_SUBSTEP_DT,
             ),
         );
-        let couplings = rs.rover.couplings(ROVER_SUBSTEP_DT);
+        let couplings = d.asm.rover.couplings(ROVER_SUBSTEP_DT);
         for (i, wheel) in couplings.wheels.iter().enumerate() {
             audit.check(&format!("{label} wheel {i} strut"), m, wheel.chassis);
             audit.check(&format!("{label} wheel {i} slope"), m, wheel.slope);
@@ -2346,8 +2334,9 @@ fn a_craft_of_vehicle_parts_starts_on_its_wheels() {
         });
         let world = WorkshopWorld::rover(asm, cart, ground);
         let rs = world.rover.as_ref().expect("rover world");
-        for w in &rs.rover.wheels {
-            let bottom = rs.rover.body.position.y + w.mount.y - w.axle_drop - w.radius;
+        let rover = &rs.driven.as_ref().expect("whole").asm.rover;
+        for w in &rover.wheels {
+            let bottom = rover.body.position.y + w.mount.y - w.axle_drop - w.radius;
             assert!(
                 (0.0..0.1).contains(&bottom),
                 "built {depth} m down: a tyre starts {bottom:.3} m above the ground"

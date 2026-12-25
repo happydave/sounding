@@ -16,7 +16,9 @@ use glam::{DQuat, DVec3, IVec3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+pub mod breaking;
 pub mod catalogue;
+pub mod gear;
 
 /// How far from 1 a part's turn may be in length.
 const UNIT_TURN_TOLERANCE: f64 = 1.0e-6;

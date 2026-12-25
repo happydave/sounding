@@ -22,6 +22,7 @@ use crate::workshop_scene::markers::*;
 use crate::workshop_scene::mode::{opening, opening_mode, start_mode, take_craft, WorkshopMode};
 use crate::workshop_scene::tests::wheeled_lattice;
 use crate::workshop_scene::vehicle_build::VehicleTool;
+use crate::workshop_scene::world::Driven;
 
 /// The whole workshop scene with this craft in Build, without a window or a renderer.
 pub(in crate::workshop_scene) fn workshop(craft: VoxelCraft) -> App {
@@ -83,7 +84,7 @@ fn a_craft_with_no_vehicle_parts_enters_the_drive_test_as_before() {
         count::<With<Camera3d>>(&mut app),
         count::<With<DirectionalLight>>(&mut app),
     ];
-    assert_eq!(counts, [1, 4, 4, 5, 3, 1, 14, 23, 1, 1]);
+    assert_eq!(counts, [1, 4, 4, 5, 3, 1, 18, 23, 1, 1]);
 }
 
 /// A key held from now on.
@@ -103,7 +104,11 @@ pub(in crate::workshop_scene) fn rover(app: &App) -> &RoverState {
     world.rover.as_ref().expect("the craft is a rover")
 }
 
-fn rover_mut(app: &mut App) -> Mut<'_, WorkshopWorld> {
+pub(in crate::workshop_scene) fn driven(app: &App) -> &Driven {
+    rover(app).driven.as_ref().expect("it still drives")
+}
+
+pub(in crate::workshop_scene) fn rover_mut(app: &mut App) -> Mut<'_, WorkshopWorld> {
     app.world_mut().resource_mut::<WorkshopWorld>()
 }
 
@@ -135,15 +140,15 @@ fn voxels_and_vehicle_parts_are_both_drawn_in_the_drive_test() {
     craft.vehicle_parts = shipped_truck().vehicle_parts;
     let mut app = workshop(craft);
     toggle(&mut app);
-    assert_eq!(rover(&app).rover.wheels.len(), 8);
+    assert_eq!(driven(&app).asm.rover.wheels.len(), 8);
     let counts = [
         count::<With<RoverChassisMesh>>(&mut app),
         count::<With<RoverWheelMesh>>(&mut app),
         count::<With<Piece>>(&mut app),
-        // The craft's other 14, the root and the pieces.
+        // The craft's other 14, the root and the pieces, the course and its ramp.
         count::<With<Replayable>>(&mut app),
     ];
-    assert_eq!(counts, [1, 4, 41, 14 + 1 + 41]);
+    assert_eq!(counts, [1, 4, 41, 14 + 1 + 41 + 4 + 1]);
 }
 
 #[test]
@@ -164,18 +169,17 @@ fn the_truck_is_drawn_from_its_simulated_wheels_and_replayed() {
         count::<With<VehicleRoot>>(&mut app),
         count::<With<Replayable>>(&mut app),
     ];
-    assert_eq!(counts, [0, 41, 1, 42]);
+    assert_eq!(counts, [0, 41, 1, 42 + 4 + 1]);
 
-    // Backwards: the pad's wall is 1.6 m ahead of its nose.
     hold(&mut app, KeyCode::KeyS);
     let mut recorded = Vec::new();
     for _ in 0..90 {
         app.update();
         recorded.push(vehicle_poses(&mut app));
-        let rs = rover(&app);
-        let w = &rs.rover.wheels[0];
-        let hub = rs.rover.body.orientation * w.mount - DVec3::Y * w.axle_drop;
-        let part = rs.wheel_parts[0].expect("a vehicle part's wheel");
+        let asm = &driven(&app).asm;
+        let w = &asm.rover.wheels[0];
+        let hub = asm.rover.body.orientation * w.mount - DVec3::Y * w.axle_drop;
+        let part = asm.wheel_parts[0].expect("a vehicle part's wheel");
         let world = app.world_mut();
         let mut roots = world.query_filtered::<&Transform, With<VehicleRoot>>();
         let root = *roots.single(world).unwrap();
@@ -184,19 +188,21 @@ fn the_truck_is_drawn_from_its_simulated_wheels_and_replayed() {
         let drawn = root.transform_point(its.next().unwrap().1.translation);
         let apart = drawn.as_dvec3().distance(hub);
         assert!(apart < 1e-3, "drawn {drawn}, simulated {hub}");
-        let rolled = rover(&app).spin_angle[0];
+        let rolled = driven(&app).spin_angle[0];
         let top = wheel(&mut app, part).rotation.as_dquat() * DVec3::Y;
         let turned = DVec3::new(0.0, rolled.cos(), rolled.sin());
         assert!(top.distance(turned) < 0.05, "{top}, rolled {rolled}");
     }
-    assert!(rover(&app).spin_angle[0] < -1.0);
-    let speed = rover(&app).rover.body.velocity.length();
+    assert!(driven(&app).spin_angle[0] < -1.0);
+    let speed = driven(&app).asm.rover.body.velocity.length();
     assert!(speed > 1.0, "it drives at {speed} m/s");
 
     // Lose a wheel, then go back to before it went.
-    let part = rover(&app).wheel_parts[2].unwrap();
+    let part = driven(&app).asm.wheel_parts[2].unwrap();
     assert_eq!(wheel_scale(&mut app, part), Vec3::ONE);
-    rover_mut(&mut app).rover.as_mut().unwrap().rover.wheels[2].inert = true;
+    let rs = &mut rover_mut(&mut app).rover;
+    let d = rs.as_mut().unwrap().driven.as_mut().unwrap();
+    d.asm.rover.wheels[2].inert = true;
     app.update();
     recorded.push(vehicle_poses(&mut app));
     assert_eq!(wheel_scale(&mut app, part), Vec3::ZERO);
@@ -215,7 +221,7 @@ fn the_truck_is_drawn_from_its_simulated_wheels_and_replayed() {
     press(&mut app, KeyCode::Backspace, Key::Backspace);
     app.update();
     assert_eq!(wheel_scale(&mut app, part), Vec3::ONE);
-    assert_eq!(rover(&app).wheel_parts[2], Some(part));
+    assert_eq!(driven(&app).asm.wheel_parts[2], Some(part));
 
     toggle(&mut app);
     assert_eq!(count::<With<TestEntity>>(&mut app), 0);
@@ -226,7 +232,7 @@ fn the_truck_is_drawn_from_its_simulated_wheels_and_replayed() {
 #[test]
 fn a_workshop_that_starts_in_test_draws_the_truck_from_its_models() {
     let mut app = workshop_in(WorkshopMode::Test, shipped_truck());
-    assert_eq!(rover(&app).rover.wheels.len(), 4);
+    assert_eq!(driven(&app).asm.rover.wheels.len(), 4);
     assert_eq!(count::<With<BuildHud>>(&mut app), 0);
     let counts = [
         count::<With<Piece>>(&mut app),
@@ -234,26 +240,6 @@ fn a_workshop_that_starts_in_test_draws_the_truck_from_its_models() {
         count::<With<VehicleRoot>>(&mut app),
     ];
     assert_eq!(counts, [41, 0, 1]);
-}
-
-#[test]
-fn a_wrecked_rovers_vehicle_parts_go_and_a_reset_shows_the_build() {
-    let mut craft = wheeled_lattice();
-    craft.vehicle_parts = shipped_truck().vehicle_parts;
-    let mut app = workshop(craft);
-    toggle(&mut app);
-    let mut world = rover_mut(&mut app);
-    let rs = world.rover.as_mut().unwrap();
-    rs.fragments = vec![(rs.lattice.clone(), rs.rover.body)];
-    rs.fractured = true;
-    app.update();
-    app.update();
-    assert_eq!(count::<With<Piece>>(&mut app), 0);
-    press(&mut app, KeyCode::Backspace, Key::Backspace);
-    app.update();
-    let mode = app.world().resource::<State<WorkshopMode>>();
-    assert_eq!(*mode.get(), WorkshopMode::Build);
-    assert_eq!(count::<With<Piece>>(&mut app), 41);
 }
 
 // ---- Build --------------------------------------------------------------------------------------
@@ -541,7 +527,7 @@ fn test_refuses_a_vehicle_with_no_wheels_and_says_so() {
             assert!(!hud(&mut app).contains(REFUSED));
             toggle(&mut app);
             assert_eq!(mode(&app), WorkshopMode::Test);
-            assert_eq!(rover(&app).rover.wheels.len(), 1);
+            assert_eq!(driven(&app).asm.rover.wheels.len(), 1);
         }
     }
 }

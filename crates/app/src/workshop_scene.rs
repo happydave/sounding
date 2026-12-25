@@ -37,6 +37,7 @@
 mod build_mode;
 mod camera;
 mod controls;
+mod crash;
 mod ground;
 mod impact;
 mod lattice;

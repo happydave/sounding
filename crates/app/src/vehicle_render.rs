@@ -2,8 +2,7 @@
 //!
 //! [`pieces`] lists what is drawn: each model of each part the catalogue knows, and the boxes of the
 //! others. [`Placer`] says where each piece is in the craft's frame, from the craft and its
-//! [`RunningGear`]. The rover's wheels move on their own and a truck has solid axles, so an axle is
-//! drawn through the hubs of its two wheels, and everything on it goes with it.
+//! [`RunningGear`], which moves the axles and wheels as [`sounding_sim::vehicle::gear`] says.
 //!
 //! The pieces are children of one [`VehicleRoot`], which the scene places as it does the craft.
 //! Parts that are only being considered hang from a [`VehicleCopy`] instead, and are see-through.
@@ -13,16 +12,17 @@ use std::path::PathBuf;
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{GltfAssetLabel, GltfMesh};
 use bevy::light::NotShadowCaster;
-use bevy::math::{DMat3, DQuat, DVec3};
+use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
 
 use sounding_sim::collision::BoxShape;
-use sounding_sim::rover::{Rover, Wheel};
 use sounding_sim::scenario::ScenarioRoots;
 use sounding_sim::vehicle::catalogue::{
     End, Fit, Model, Motion, VehicleCatalogue, SHIPPED_CATALOGUE_ID,
 };
-use sounding_sim::vehicle::{Job, VehiclePart};
+use sounding_sim::vehicle::gear::Stance;
+pub use sounding_sim::vehicle::gear::{RunningGear, WheelState};
+use sounding_sim::vehicle::VehiclePart;
 use sounding_sim::voxel::VoxelCraft;
 
 /// The least a squashed model's height is, as a share of its built height.
@@ -61,127 +61,21 @@ pub fn pieces(craft: &VoxelCraft, catalogue: &VehicleCatalogue) -> Vec<Piece> {
 
 // ---- where it is --------------------------------------------------------------------------------
 
-/// Where a craft's wheels are. A wheel it does not mention is as built, so the default is the whole craft
-/// as built.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct RunningGear {
-    pub wheels: Vec<WheelState>,
-}
-
-/// A wheel, in the craft's frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WheelState {
-    /// The vehicle part it is.
-    pub part: u32,
-    pub hub: DVec3,
-    /// How far it is steered to the left (rad), a bent rim's lean included.
-    pub steer: f64,
-    /// How far it has rolled forward (rad).
-    pub roll: f64,
-    /// Its radius against the one it was built with.
-    pub size: f64,
-    pub lost: bool,
-}
-
-impl RunningGear {
-    /// Reads it from a rover assembled from `craft`, whose centre of mass is `com`. `parts` and `rolled`
-    /// go by wheel: the vehicle part each came from, and how far it has turned (rad).
-    pub fn of(
-        craft: &VoxelCraft,
-        rover: &Rover,
-        com: DVec3,
-        parts: &[Option<u32>],
-        rolled: &[f64],
-    ) -> Self {
-        // An axle drops along the world's up, not the craft's.
-        let down = rover.body.orientation.inverse() * DVec3::NEG_Y;
-        let wheels = rover.wheels.iter().zip(parts).zip(rolled);
-        let state = |((w, part), roll): ((&Wheel, &Option<u32>), &f64)| {
-            let part = craft.vehicle_part((*part)?)?;
-            let Job::Wheel(built) = part.job else {
-                return None;
-            };
-            Some(WheelState {
-                part: part.id,
-                hub: com + w.mount + down * w.axle_drop,
-                steer: w.steer + w.steer_bias,
-                roll: *roll,
-                size: w.radius / (built.rim_radius + built.tire.profile),
-                lost: w.inert,
-            })
-        };
-        Self {
-            wheels: wheels.filter_map(state).collect(),
-        }
-    }
-
-    fn wheel(&self, part: u32) -> Option<&WheelState> {
-        self.wheels.iter().find(|w| w.part == part)
-    }
-}
-
-/// How an axle has moved since it was built: turned about `from`, which is now at `to`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Moved {
-    from: DVec3,
-    to: DVec3,
-    turn: DQuat,
-}
-
-impl Moved {
-    const STILL: Self = Self {
-        from: DVec3::ZERO,
-        to: DVec3::ZERO,
-        turn: DQuat::IDENTITY,
-    };
-
-    fn point(&self, at: DVec3) -> DVec3 {
-        self.to + self.turn * (at - self.from)
-    }
-}
-
 /// Places the pieces of one craft in one state of its running gear.
-pub struct Placer<'a> {
-    craft: &'a VoxelCraft,
-    gear: &'a RunningGear,
-    /// Each axle's id and movement.
-    axles: Vec<(u32, Moved)>,
-}
+pub struct Placer<'a>(Stance<'a>);
 
 impl<'a> Placer<'a> {
     pub fn new(craft: &'a VoxelCraft, gear: &'a RunningGear) -> Self {
-        let axles = craft
-            .vehicle_parts
-            .iter()
-            .filter(|p| matches!(p.job, Job::Axle { .. }))
-            .map(|p| (p.id, axle_movement(craft, gear, p)))
-            .collect();
-        Self { craft, gear, axles }
+        Self(Stance::new(craft, gear))
     }
 
     /// Where a piece is. Nothing for a part the craft does not have.
     pub fn place(&self, piece: &Piece) -> Option<Transform> {
-        let part = self.craft.vehicle_part(piece.part)?;
+        let part = self.0.craft().vehicle_part(piece.part)?;
         Some(match &piece.shape {
             Shape::Model(m) => self.model(part, m),
             Shape::Box(b) => self.block(part, b),
         })
-    }
-
-    /// How the axle a part is, or is on, has moved.
-    fn axle(&self, part: &VehiclePart) -> Moved {
-        let of = |id: u32| self.axles.iter().find(|(axle, _)| *axle == id);
-        of(part.id)
-            .or_else(|| of(part.mounting.as_ref()?.on))
-            .map_or(Moved::STILL, |(_, moved)| *moved)
-    }
-
-    /// A wheel's hub, and its turn before it rolls. As built for a wheel with no state.
-    fn hub(&self, part: &VehiclePart) -> (DVec3, DQuat, Option<&WheelState>) {
-        let state = self.gear.wheel(part.id);
-        let (hub, steer) = state.map_or((part.place, 0.0), |w| (w.hub, w.steer));
-        let turn = self.axle(part).turn * DQuat::from_rotation_y(steer);
-        (hub, turn, state)
     }
 
     fn model(&self, part: &VehiclePart, m: &Model) -> Transform {
@@ -199,12 +93,12 @@ impl<'a> Placer<'a> {
         match m.moves {
             Motion::Body => transform(part.place + offset, turn, scale),
             Motion::Axle => {
-                let axle = self.axle(part);
+                let axle = self.0.axle(part);
                 let at = axle.point(part.place + offset);
                 transform(at, axle.turn * turn, scale)
             }
             Motion::Wheel => {
-                let (hub, before, state) = self.hub(part);
+                let (hub, before, state) = self.0.hub(part);
                 let (roll, size) = state.map_or((0.0, 1.0), |w| (w.roll, shown_size(w)));
                 let wheel = before * DQuat::from_rotation_x(roll);
                 transform(hub + wheel * offset * size, wheel * turn, scale * size)
@@ -226,7 +120,7 @@ impl<'a> Placer<'a> {
         fit: Fit,
         mirror: DVec3,
     ) -> Transform {
-        let now = self.axle(part).point(axle);
+        let now = self.0.axle(part).point(axle);
         // The part's turn, then the shortest one that brings the model's `along` to `line`.
         let towards = |along: DVec3, line: DVec3| {
             let along = part.turn * along;
@@ -262,18 +156,18 @@ impl<'a> Placer<'a> {
     fn block(&self, part: &VehiclePart, b: &BoxShape) -> Transform {
         let size = 2.0 * b.half_extents;
         if part.is_wheel() {
-            let (hub, turn, state) = self.hub(part);
+            let (hub, turn, state) = self.0.hub(part);
             let shown = state.map_or(1.0, shown_size);
             let at = hub + turn * (b.center - part.place) * shown;
             return transform(at, turn, size * shown);
         }
-        let axle = self.axle(part);
+        let axle = self.0.axle(part);
         transform(axle.point(b.center), axle.turn, size)
     }
 }
 
 /// The size a wheel is drawn at. A replay restores nothing but a piece's transform, so a wheel that is
-/// gone is drawn at no size.
+/// gone, and not on a loose piece, is drawn at no size.
 fn shown_size(w: &WheelState) -> f64 {
     if w.lost {
         0.0
@@ -288,54 +182,6 @@ fn transform(at: DVec3, turn: DQuat, scale: DVec3) -> Transform {
         rotation: turn.as_quat().normalize(),
         scale: scale.as_vec3(),
     }
-}
-
-/// How an axle has moved: as a solid piece, so that the line through its two hubs as built comes to the
-/// line through them now. A hub whose wheel is lost is as built.
-fn axle_movement(craft: &VoxelCraft, gear: &RunningGear, axle: &VehiclePart) -> Moved {
-    // The hub on each side, as built and now. The first wheel by id places its side, if it is still there.
-    let on_side = |left: bool| {
-        craft
-            .vehicle_parts
-            .iter()
-            .filter(|p| p.is_wheel() && p.mounting.as_ref().is_some_and(|m| m.on == axle.id))
-            .filter(|p| (p.place.x >= axle.place.x) == left)
-            .min_by_key(|p| p.id)
-    };
-    let sides = [true, false].map(on_side);
-    let now = sides.map(|p| {
-        let p = p?;
-        match gear.wheel(p.id) {
-            Some(w) if w.lost => None,
-            Some(w) => Some(w.hub),
-            None => Some(p.place),
-        }
-    });
-    // A side that never had a wheel is where the other's is, across the axle's middle.
-    let across = |at: DVec3| DVec3::new(2.0 * axle.place.x - at.x, at.y, at.z);
-    let built = match sides.map(|p| p.map(|p| p.place)) {
-        [Some(left), Some(right)] => [left, right],
-        [Some(left), None] => [left, across(left)],
-        [None, Some(right)] => [across(right), right],
-        [None, None] => return Moved::STILL,
-    };
-    let now = [0, 1].map(|i| now[i].unwrap_or(built[i]));
-    let (Some(was), Some(is)) = (axle_axes(built), axle_axes(now)) else {
-        return Moved::STILL;
-    };
-    Moved {
-        from: (built[0] + built[1]) / 2.0,
-        to: (now[0] + now[1]) / 2.0,
-        turn: (is * was.inverse()).normalize(),
-    }
-}
-
-/// The axes of an axle through a left and a right hub, its up square to the craft's forward. Nothing if
-/// it points straight ahead.
-fn axle_axes([left, right]: [DVec3; 2]) -> Option<DQuat> {
-    let y = DVec3::Z.cross(left - right).try_normalize()?;
-    let x = (left - right).normalize();
-    Some(DQuat::from_mat3(&DMat3::from_cols(x, y, x.cross(y))))
 }
 
 // ---- drawing it ---------------------------------------------------------------------------------

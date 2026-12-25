@@ -38,8 +38,9 @@ fn subspaces_block_is_additive_and_round_trips() {
 }
 
 /// A unit-cell fragment + a body at `pos` with velocity `vel` (WI 671 debris telemetry test).
-fn debris_fragment(pos: DVec3, vel: DVec3) -> (VoxelCraft, ActiveBody) {
-    use crate::voxel::{Material, Voxel};
+fn debris_fragment(pos: DVec3, vel: DVec3) -> Loose {
+    use crate::active::ActiveBody;
+    use crate::voxel::{Material, Voxel, VoxelCraft};
     use glam::IVec3;
     let mut c = VoxelCraft::new(1.0);
     c.voxels.push(Voxel {
@@ -47,7 +48,8 @@ fn debris_fragment(pos: DVec3, vel: DVec3) -> (VoxelCraft, ActiveBody) {
         material: Material::ALUMINIUM,
     });
     let mp = c.mass_properties().expect("one voxel has mass");
-    (c, ActiveBody::new(pos, vel, mp.mass, mp.inertia))
+    let body = ActiveBody::new(pos, vel, mp.mass, mp.inertia);
+    Loose::new(c, body, 0.004)
 }
 
 #[test]
@@ -85,6 +87,36 @@ fn from_debris_handles_no_fragments() {
     let t = RoverTelemetry::from_debris(&[]);
     assert!(t.fractured && t.fragment_count == 0 && t.debris_at_rest);
     assert_eq!(t.position, [0.0, 0.0, 0.0]);
+}
+
+/// A truck with parts off reports both; one built without vehicle parts says nothing of them (WI 3633).
+#[test]
+fn a_rover_with_parts_off_reports_the_pieces_too() {
+    let whole = RoverTelemetry::from_rover(&test_rover());
+    let json = serde_json::to_string(&whole).unwrap();
+    assert!(!json.contains("vehicle_parts"), "{json}");
+
+    let none = whole.clone().with_vehicle_parts(37, &[]);
+    let told = |t: &RoverTelemetry| {
+        (
+            t.vehicle_parts,
+            t.fragment_count,
+            t.debris_at_rest,
+            t.fractured,
+        )
+    };
+    assert_eq!(told(&none), (Some(37), 0, false, false));
+    let moving = debris_fragment(DVec3::X, DVec3::X * 0.2);
+    let still = debris_fragment(DVec3::ZERO, DVec3::X * 0.05);
+    let one = whole.clone().with_vehicle_parts(30, &[still]);
+    assert_eq!(told(&one), (Some(30), 1, true, false));
+    let still = debris_fragment(DVec3::ZERO, DVec3::X * 0.05);
+    let two = whole.clone().with_vehicle_parts(29, &[still, moving]);
+    assert_eq!(told(&two), (Some(29), 2, false, false));
+    assert_eq!((two.position, &two.wheels), (whole.position, &whole.wheels));
+    let json = serde_json::to_string(&two).unwrap();
+    assert!(json.contains("\"vehicle_parts\":29"), "{json}");
+    assert_eq!(serde_json::from_str::<RoverTelemetry>(&json).unwrap(), two);
 }
 
 #[test]

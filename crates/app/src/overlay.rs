@@ -199,6 +199,7 @@ mod tests {
             fractured: false,
             fragment_count: 0,
             debris_at_rest: false,
+            vehicle_parts: None,
         }
     }
 

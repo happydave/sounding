@@ -31,7 +31,7 @@ pub(super) fn moon_stream(
     let Some(rs) = &world.rover else {
         return;
     };
-    let anchor_body = moon.patch.local_to_world(rs.rover.body.position);
+    let anchor_body = moon.patch.local_to_world(rs.render_anchor());
     {
         let MoonRender {
             field,
@@ -69,7 +69,7 @@ pub(super) fn moon_reposition_chunks(
     let Some(rs) = &world.rover else {
         return;
     };
-    let anchor_world = moon.rover_world(rs.rover.body.position);
+    let anchor_world = moon.rover_world(rs.render_anchor());
     surface_stream::reposition(moon.body_center, anchor_world, &mut chunks);
 }
 

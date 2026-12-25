@@ -29,7 +29,7 @@ use super::markers::{
     CraftMarker, FragmentMarker, RoverChassisMesh, RoverDeviceMesh, RoverObstacleMesh,
     RoverPartMesh, RoverRampMesh, RoverTestCam, RoverWheelMesh, TestEntity, TestHud,
 };
-use super::world::WorkshopWorld;
+use super::world::{Driven, WorkshopWorld};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn enter_test(
@@ -163,7 +163,7 @@ pub(super) fn enter_test(
             ..default()
         });
         if let Some(rs) = &world.rover {
-            for (i, w) in rs.plain_wheels() {
+            for (i, w) in rs.driven.iter().flat_map(Driven::plain_wheels) {
                 let r = w.radius as f32;
                 commands.spawn((
                     Mesh3d(meshes.add(Mesh::from(Cylinder::new(r, r * 0.5)))),
@@ -226,6 +226,7 @@ pub(super) fn enter_test(
                     MeshMaterial3d(obs_mat.clone()),
                     Transform::default(),
                     RoverObstacleMesh(k),
+                    Replayable,
                     TestEntity,
                 ));
             }
@@ -248,6 +249,7 @@ pub(super) fn enter_test(
                     })),
                     Transform::default(),
                     RoverRampMesh,
+                    Replayable,
                     TestEntity,
                 ));
             }
