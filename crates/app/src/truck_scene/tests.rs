@@ -80,9 +80,9 @@ fn demo_drive(still: bool) -> Worst {
     for frame in 0..(DEMO_STOPPED * 60.0) as u32 {
         truck.controls = demo_controls(frame as f64 / 60.0, truck.rover.body.velocity.length());
         truck.advance(1.0 / 60.0);
-        for corner in 0..4 {
+        for (corner, &at_rest) in rest.iter().enumerate() {
             let drawn = if still {
-                rest[corner]
+                at_rest
             } else {
                 truck.pose(Gear::Wheel(corner))
             };
