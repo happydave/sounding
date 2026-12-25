@@ -229,6 +229,7 @@ impl SavedDocument {
                     serde_json::from_str(s).map_err(|e| FormatError::Malformed(e.to_string()))?;
                 doc.normalize_craft();
                 doc.validate_craft_shapes()?;
+                doc.validate_vehicle_parts()?;
                 Ok(doc)
             }
             // v2 → v3 (WI 892): the only reshape is `SurfaceRecipe` (flat
@@ -283,6 +284,7 @@ impl SavedDocument {
                 }
                 doc.normalize_craft();
                 doc.validate_craft_shapes()?;
+                doc.validate_vehicle_parts()?;
                 Ok(doc)
             }
             // Format v1 (pre-WI-824 legacy cell-panel flags) was retired at
@@ -309,6 +311,7 @@ impl SavedDocument {
                 doc.format_version = FORMAT_VERSION;
                 doc.normalize_craft();
                 doc.validate_craft_shapes()?;
+                doc.validate_vehicle_parts()?;
                 Ok(doc)
             }
             other => Err(FormatError::UnsupportedVersion(other)),
@@ -324,13 +327,39 @@ impl SavedDocument {
             // A vessel record embeds a full craft subgraph — it gets the same
             // load hygiene as the craft-scope kinds (WI 855).
             Payload::VesselRecord(r) => &mut r.structure.craft,
-            Payload::WorldSave(_)
-            | Payload::BodyAsset(_)
-            | Payload::System(_)
-            | Payload::BodyRef(_) => return,
+            Payload::WorldSave(w) => {
+                for vessel in &mut w.vessels {
+                    vessel.structure.craft.normalize_vehicle_parts();
+                }
+                if let Some(scenario) = &mut w.scenario {
+                    scenario.craft.voxels.normalize_vehicle_parts();
+                }
+                return;
+            }
+            Payload::BodyAsset(_) | Payload::System(_) | Payload::BodyRef(_) => return,
         };
         craft.normalize_shapes();
         craft.normalize_face_panels();
+        craft.normalize_vehicle_parts();
+    }
+
+    /// Refuse a document that holds a craft whose vehicle parts do not make sense (WI 3630), the
+    /// crafts inside a world save included.
+    fn validate_vehicle_parts(&self) -> Result<(), FormatError> {
+        let crafts: Vec<&VoxelCraft> = match &self.payload {
+            Payload::Craft(c) | Payload::Subassembly(c) | Payload::Blueprint(c) => vec![&c.craft],
+            Payload::VesselRecord(r) => vec![&r.structure.craft],
+            Payload::WorldSave(w) => w
+                .vessels
+                .iter()
+                .map(|v| &v.structure.craft)
+                .chain(w.scenario.iter().map(|s| &s.craft.voxels))
+                .collect(),
+            Payload::BodyAsset(_) | Payload::System(_) | Payload::BodyRef(_) => Vec::new(),
+        };
+        crafts
+            .into_iter()
+            .try_for_each(|c| c.check_vehicle_parts().map_err(FormatError::Malformed))
     }
 
     /// Validate shaped-cell data on a craft-scope payload (WI 831): the

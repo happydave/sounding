@@ -217,7 +217,10 @@ fn a_fractured_rovers_debris_keeps_still_on_the_pad() {
 
 /// The workshop's default wheeled lattice on the flat pad (WI 3178).
 fn pad_rover() -> RoverState {
-    let v = wheeled_lattice();
+    on_the_pad(wheeled_lattice())
+}
+
+fn on_the_pad(v: VoxelCraft) -> RoverState {
     let asm = assemble_rover(&v, DVec3::ZERO, ROVER_GRAVITY).expect("wheels ⇒ rover");
     WorkshopWorld::rover(
         asm,
@@ -237,14 +240,26 @@ fn pad_rover() -> RoverState {
 /// each axis, from 4 s to 12 s after it first touches.
 #[test]
 fn a_rover_pressed_against_the_wall_keeps_still() {
+    keeps_still_at_the_wall(pad_rover(), 40.0);
+}
+
+/// So does a craft of vehicle parts (WI 3630), whose boxes stand millimetres apart at the nose, driven by
+/// 0.15 of its weight.
+#[test]
+fn a_craft_of_vehicle_parts_pressed_against_the_wall_keeps_still() {
+    let rs = on_the_pad(cart(0.0));
+    let torque = 0.15 * rs.rover.body.mass * ROVER_GRAVITY * 0.45 / 4.0;
+    keeps_still_at_the_wall(rs, torque);
+}
+
+fn keeps_still_at_the_wall(mut rs: RoverState, wheel_torque: f64) {
     use crate::rest_probe::RestProbe;
-    let mut rs = pad_rover();
     let terrain = rs.ground;
     let (boxes, convexes) = chassis_parts(&rs.lattice);
     let com = rs.com;
     let contact = rs.obstacle_contact();
     for w in rs.rover.wheels.iter_mut() {
-        w.drive_torque = 40.0;
+        w.drive_torque = wheel_torque;
     }
     let mut touch: Option<f64> = None;
     let mut probe: Option<RestProbe> = None;
@@ -1566,66 +1581,10 @@ mod coupling_audit {
         for rigid in [false, true] {
             for kg in SWEEP_KG {
                 let v = scaled(&|s| rover_at(s, rigid), 0.3, kg);
-                let asm = assemble_rover(&v, DVec3::ZERO, ROVER_GRAVITY).expect("a rover");
-                let world = WorkshopWorld::rover(
-                    asm,
-                    v.clone(),
-                    TestGround::Flat(Terrain {
-                        amplitude: 0.0,
-                        ..Default::default()
-                    }),
-                );
-                let rs = world.rover.as_ref().expect("rover world");
-                let body = rs.rover.body;
-                let m = body.mass;
+                let label = if rigid { "rigid rover" } else { "rover" };
+                let m = check_rover(&mut audit, label, &v, 1e-6 * v.cell_size);
                 lightest = lightest.min(m);
                 heaviest = heaviest.max(m);
-                let label = if rigid { "rigid rover" } else { "rover" };
-                let inverse = vertices_inverse_mass(
-                    m,
-                    body.inertia,
-                    rs.com,
-                    &shape_vertices(&rs.collision_shape()),
-                    1e-6 * v.cell_size,
-                )
-                .expect("sizable");
-                audit.check(
-                    &format!("{label} on an obstacle"),
-                    m,
-                    body_coupling(
-                        &rs.obstacle_contact(),
-                        &inverse,
-                        m,
-                        ROVER_GRAVITY,
-                        ROVER_SUBSTEP_DT,
-                    ),
-                );
-                let couplings = rs.rover.couplings(ROVER_SUBSTEP_DT);
-                for (i, wheel) in couplings.wheels.iter().enumerate() {
-                    audit.check(&format!("{label} wheel {i} strut"), m, wheel.chassis);
-                    audit.check(&format!("{label} wheel {i} slope"), m, wheel.slope);
-                    audit.check(&format!("{label} wheel {i} spin"), m, wheel.spin);
-                    let hop = Coupling {
-                        h_omega: ROVER_SUBSTEP_DT * wheel.quarter_car.hop,
-                        damping: 0.0,
-                        slip: 0.0,
-                        stick: 0.0,
-                    };
-                    audit.check(&format!("{label} wheel {i} hop"), m, hop);
-                    let zeta = wheel.quarter_car.heave_zeta;
-                    if zeta.is_nan() || zeta < HEAVE_ZETA_MIN {
-                        audit.fail(format!(
-                            "{label} wheel {i} at {m:.3} kg: heave ζ {zeta} (≥ {HEAVE_ZETA_MIN})"
-                        ));
-                    }
-                }
-                audit.check(
-                    &format!("{label} hull"),
-                    m,
-                    couplings.hull.expect("hull points"),
-                );
-                audit.check(&format!("{label} tire grip"), m, couplings.grip);
-                audit.check(&format!("{label} brake hold"), m, couplings.hold);
             }
         }
         assert!(
@@ -1633,6 +1592,70 @@ mod coupling_audit {
             "swept {lightest:.2} to {heaviest:.0} kg"
         );
         audit.finish(2 * SWEEP_KG.len() * 20);
+    }
+
+    /// A craft of vehicle parts passes too (WI 3630), with every corner within 5 cm of an outermost plane
+    /// taken to touch an obstacle at once: the contact is sized to the outermost corners alone, and parts
+    /// can stand any distance apart.
+    #[test]
+    fn a_craft_of_vehicle_parts_passes() {
+        let mut audit = Audit::default();
+        check_rover(&mut audit, "cart", &super::cart(0.0), 0.05);
+        audit.finish(20);
+    }
+
+    /// Audits the contacts of the rover `v` makes, its obstacle contact with all the corners within `level`
+    /// metres of an outermost plane, and gives its mass.
+    fn check_rover(audit: &mut Audit, label: &str, v: &VoxelCraft, level: f64) -> f64 {
+        let rs = super::on_the_pad(v.clone());
+        let body = rs.rover.body;
+        let m = body.mass;
+        let inverse = vertices_inverse_mass(
+            m,
+            body.inertia,
+            rs.com,
+            &shape_vertices(&rs.collision_shape()),
+            level,
+        )
+        .expect("sizable");
+        audit.check(
+            &format!("{label} on an obstacle"),
+            m,
+            body_coupling(
+                &rs.obstacle_contact(),
+                &inverse,
+                m,
+                ROVER_GRAVITY,
+                ROVER_SUBSTEP_DT,
+            ),
+        );
+        let couplings = rs.rover.couplings(ROVER_SUBSTEP_DT);
+        for (i, wheel) in couplings.wheels.iter().enumerate() {
+            audit.check(&format!("{label} wheel {i} strut"), m, wheel.chassis);
+            audit.check(&format!("{label} wheel {i} slope"), m, wheel.slope);
+            audit.check(&format!("{label} wheel {i} spin"), m, wheel.spin);
+            let hop = Coupling {
+                h_omega: ROVER_SUBSTEP_DT * wheel.quarter_car.hop,
+                damping: 0.0,
+                slip: 0.0,
+                stick: 0.0,
+            };
+            audit.check(&format!("{label} wheel {i} hop"), m, hop);
+            let zeta = wheel.quarter_car.heave_zeta;
+            if zeta.is_nan() || zeta < HEAVE_ZETA_MIN {
+                audit.fail(format!(
+                    "{label} wheel {i} at {m:.3} kg: heave ζ {zeta} (≥ {HEAVE_ZETA_MIN})"
+                ));
+            }
+        }
+        audit.check(
+            &format!("{label} hull"),
+            m,
+            couplings.hull.expect("hull points"),
+        );
+        audit.check(&format!("{label} tire grip"), m, couplings.grip);
+        audit.check(&format!("{label} brake hold"), m, couplings.hold);
+        m
     }
 
     /// A grade of `g` (rise over run) rising along +Z, wide and long enough for every swept build.
@@ -2113,5 +2136,141 @@ mod coupling_audit {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
+/// Four wheels on long springs and two axles, under a frame with a bumper that stands 5 mm behind its
+/// nose, all vehicle parts, with the ground `depth` metres below the origin (WI 3630).
+fn cart(depth: f64) -> VoxelCraft {
+    use bevy::math::DQuat;
+    use sounding_sim::collision::BoxShape;
+    use sounding_sim::vehicle::{Job, Mounting, VehiclePart, WheelSpec};
+    use sounding_sim::voxel::{SuspensionSpec, TireSpec};
+    let part = |id, on: Option<u32>, at: [f64; 3], half: [f64; 3], mass, job| {
+        let place = DVec3::from_array(at) - DVec3::Y * depth;
+        VehiclePart {
+            id,
+            name: format!("part {id}"),
+            mounting: on.map(|on| Mounting {
+                on,
+                point: "there".into(),
+                strength: None,
+            }),
+            place,
+            turn: DQuat::IDENTITY,
+            mirrored: false,
+            mass,
+            boxes: vec![BoxShape {
+                center: place,
+                half_extents: DVec3::from_array(half),
+            }],
+            job,
+        }
+    };
+    let wheel = Job::Wheel(WheelSpec {
+        rim_radius: 0.27,
+        tire: TireSpec {
+            stiffness: 5.0e4,
+            ..TireSpec::new(0.18)
+        },
+        shear_speed: 18.0,
+    });
+    let mut cart = VoxelCraft::new(0.5);
+    let parts = &mut cart.vehicle_parts;
+    parts.push(part(
+        1,
+        None,
+        [0.0, 0.8, 0.0],
+        [0.4, 0.1, 2.0],
+        800.0,
+        Job::Structure,
+    ));
+    parts.push(part(
+        20,
+        Some(1),
+        [0.0, 0.8, 1.895],
+        [0.8, 0.15, 0.1],
+        40.0,
+        Job::Trim,
+    ));
+    let spring = Job::Spring(SuspensionSpec {
+        rest_length: 0.3,
+        travel: 0.2,
+        rigid: false,
+    });
+    for (axle, z) in [(2, 1.5), (3, -1.5)] {
+        let steers = Job::Axle { steers: axle == 2 };
+        parts.push(part(
+            axle,
+            Some(1),
+            [0.0, 0.45, z],
+            [0.6, 0.06, 0.06],
+            100.0,
+            steers,
+        ));
+        for (id, x) in [(2 * axle, 0.8), (2 * axle + 1, -0.8)] {
+            parts.push(part(
+                id,
+                Some(axle),
+                [x, 0.45, z],
+                [0.14, 0.45, 0.45],
+                60.0,
+                wheel,
+            ));
+            parts.push(part(
+                10 + id,
+                Some(axle),
+                [0.5 * x, 0.6, z],
+                [0.05, 0.1, 0.05],
+                10.0,
+                spring,
+            ));
+        }
+    }
+    cart.normalize_vehicle_parts();
+    assert_eq!(cart.check_vehicle_parts(), Ok(()));
+    cart
+}
+
+/// A craft of vehicle parts starts its drive test just above the ground, wherever it was built.
+#[test]
+fn a_craft_of_vehicle_parts_starts_on_its_wheels() {
+    for depth in [0.0, 1.8, -0.2] {
+        let cart = cart(depth);
+        let asm = assemble_rover(&cart, DVec3::ZERO, ROVER_GRAVITY).expect("wheels");
+        let ground = TestGround::Flat(Terrain {
+            amplitude: 0.0,
+            ..Default::default()
+        });
+        let world = WorkshopWorld::rover(asm, cart, ground);
+        let rs = world.rover.as_ref().expect("rover world");
+        for w in &rs.rover.wheels {
+            let bottom = rs.rover.body.position.y + w.mount.y - w.axle_drop - w.radius;
+            assert!(
+                (0.0..0.1).contains(&bottom),
+                "built {depth} m down: a tyre starts {bottom:.3} m above the ground"
+            );
+        }
+    }
+}
+
+/// A rover's collision shape has each part's wheel once: from the rover, not from the craft as well.
+#[test]
+fn a_rovers_shape_has_each_vehicle_wheel_once() {
+    let cart = cart(0.0);
+    let com = cart.mass_properties().expect("a mass").center_of_mass;
+    let rover = assemble_rover(&cart, DVec3::ZERO, ROVER_GRAVITY)
+        .expect("wheels")
+        .rover;
+    let (boxes, convexes) = chassis_parts(&cart);
+    let CollisionShape::CuboidCompound(boxes) =
+        rover_collision_shape(&boxes, &convexes, &rover, com)
+    else {
+        panic!("boxes only");
+    };
+    assert_eq!(boxes.len(), 8 + 4);
+    for p in cart.vehicle_parts.iter().filter(|p| p.is_wheel()) {
+        let here = boxes.iter().filter(|b| b.center.distance(p.place) < 1.0e-3);
+        assert_eq!(here.count(), 1, "wheel {}", p.id);
     }
 }

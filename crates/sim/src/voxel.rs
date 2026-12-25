@@ -638,6 +638,10 @@ pub struct VoxelCraft {
     /// Kept sorted by cell for deterministic encode (the WI 820 discipline).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<crate::shape::ShapedCell>,
+    /// **Vehicle parts** (WI 3630): the modelled parts of a vehicle, mounted on each other, in id
+    /// order. Left out of the save when empty, as [`VoxelCraft::shapes`] is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vehicle_parts: Vec<crate::vehicle::VehiclePart>,
 }
 
 /// A **plate's thickness** as a fraction of the cell size (WI 716 → WI 824): a
@@ -661,6 +665,7 @@ impl Default for VoxelCraft {
             parts: Vec::new(),
             face_panels: Vec::new(),
             shapes: Vec::new(),
+            vehicle_parts: Vec::new(),
         }
     }
 }
@@ -986,6 +991,10 @@ impl VoxelCraft {
             mass += p.mass;
             moment += p.mass * p.mount;
         }
+        for (b, m) in self.vehicle_parts.iter().flat_map(|p| p.box_masses()) {
+            mass += m;
+            moment += m * b.center;
+        }
         if mass <= 0.0 {
             return None;
         }
@@ -1040,6 +1049,17 @@ impl VoxelCraft {
             ixx += m * (r.y * r.y + r.z * r.z);
             iyy += m * (r.x * r.x + r.z * r.z);
             izz += m * (r.x * r.x + r.y * r.y);
+            ixy -= m * r.x * r.y;
+            ixz -= m * r.x * r.z;
+            iyz -= m * r.y * r.z;
+        }
+        // Vehicle parts as solid boxes (WI 3630): each box's own inertia, and the parallel-axis terms.
+        for (b, m) in self.vehicle_parts.iter().flat_map(|p| p.box_masses()) {
+            let r = b.center - com;
+            let own = b.half_extents * b.half_extents * (m / 3.0);
+            ixx += own.y + own.z + m * (r.y * r.y + r.z * r.z);
+            iyy += own.x + own.z + m * (r.x * r.x + r.z * r.z);
+            izz += own.x + own.y + m * (r.x * r.x + r.y * r.y);
             ixy -= m * r.x * r.y;
             ixz -= m * r.x * r.z;
             iyz -= m * r.y * r.z;
@@ -1112,6 +1132,7 @@ impl VoxelCraft {
     /// Inserts another craft's voxels, devices, and cell shapes, offset by
     /// `offset` cells (used to place a reusable subassembly). Attachment points
     /// are not copied.
+    /// Parts, vehicle parts, doors and panels are left out.
     pub fn insert(&mut self, other: &VoxelCraft, offset: IVec3) {
         for v in &other.voxels {
             self.voxels.push(Voxel {

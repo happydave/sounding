@@ -286,3 +286,11 @@ fn flooding_removes_buoyancy_bottom_up_and_sinks() {
         }
     }
 }
+
+/// A craft of vehicle parts alone has a box around its parts (WI 3630).
+#[test]
+fn a_craft_of_vehicle_parts_has_a_finite_hull_box() {
+    let (lo, hi) = hull_aabb(&crate::vehicle::tests::truck());
+    assert!(lo.distance(DVec3::new(-0.94, 0.0, -2.90)) < 1.0e-9, "{lo}");
+    assert!(hi.distance(DVec3::new(0.94, 2.30, 2.18)) < 1.0e-9, "{hi}");
+}

@@ -195,6 +195,9 @@ fn structural_bonds(craft: &VoxelCraft) -> Vec<StructuralBond> {
 /// one fragment; an already-disconnected lattice yields its true components — so a
 /// torn-off plate is a fragment like any other, and a plate-only hull partitions
 /// by edge adjacency.
+///
+/// **Vehicle parts** (WI 3630) stay together. They go with the fragment that holds the voxel (or, in a
+/// craft with no voxels, the panel) nearest their root; a craft of vehicle parts alone comes back whole.
 pub fn connected_components(craft: &VoxelCraft, severed: &Severed) -> Vec<VoxelCraft> {
     // Adjacency from the structural bond list, minus the severed pairs.
     // Bond order is deterministic, so neighbour lists (and thus fragment
@@ -242,6 +245,10 @@ pub fn connected_components(craft: &VoxelCraft, severed: &Severed) -> Vec<VoxelC
         }
     }
 
+    if next_component == 0 && !craft.vehicle_parts.is_empty() {
+        return vec![craft.clone()];
+    }
+
     // Build one fragment craft per component.
     let mut fragments: Vec<VoxelCraft> = (0..next_component)
         .map(|_| VoxelCraft::new(craft.cell_size))
@@ -273,6 +280,31 @@ pub fn connected_components(craft: &VoxelCraft, severed: &Severed) -> Vec<VoxelC
             fragments[id].attachments.push(*a);
         }
     }
+    let root = craft
+        .vehicle_root()
+        .or_else(|| craft.vehicle_parts.iter().min_by_key(|p| p.id));
+    if let Some(root) = root {
+        let nearest = |nodes: Vec<(BreakNode, DVec3)>| {
+            nodes
+                .into_iter()
+                .map(|(node, at)| (node, at.distance_squared(root.place)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(node, _)| component_of[&node])
+        };
+        let cells = craft.voxels.iter().map(|v| {
+            (
+                BreakNode::Cell(v.cell),
+                cell_center(craft.cell_size, v.cell),
+            )
+        });
+        let panels = craft
+            .face_panels
+            .iter()
+            .map(|p| (BreakNode::Panel(p.cell, p.axis), craft.face_center(p)));
+        if let Some(id) = nearest(cells.collect()).or_else(|| nearest(panels.collect())) {
+            fragments[id].vehicle_parts = craft.vehicle_parts.clone();
+        }
+    }
     fragments
 }
 
@@ -302,7 +334,13 @@ fn cell_center(cell_size: f64, c: IVec3) -> DVec3 {
 /// except a **normal-axis panel lying exactly on the cut plane, which sides
 /// outboard** (the skin peels outward; without this a skin plate could never be
 /// cut from its backing).
+///
+/// **Vehicle parts (WI 3630)**: a craft that has them holds. It breaks at its parts' joints, not
+/// through its voxels.
 pub fn failing_cut(craft: &VoxelCraft, a_cm: DVec3, omega: DVec3) -> Option<Severed> {
+    if !craft.vehicle_parts.is_empty() {
+        return None;
+    }
     let mp = craft.mass_properties()?;
     let com = mp.center_of_mass;
     let cell_size = craft.cell_size;

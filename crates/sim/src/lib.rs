@@ -78,6 +78,7 @@ pub mod telemetry;
 pub mod terrain;
 pub mod thermal;
 pub mod universe;
+pub mod vehicle;
 pub mod vessel;
 pub mod voxel;
 pub mod voxel_mesh;

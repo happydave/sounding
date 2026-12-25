@@ -1083,3 +1083,32 @@ fn the_flights_ground_contact_passes_the_coupling_audit() {
     }
     audit.finish(SWEEP_KG.len());
 }
+
+/// The craft being flown in a world save has its vehicle parts sorted and checked too (WI 3630).
+#[test]
+fn a_saved_flights_vehicle_parts_are_sorted_and_checked() {
+    use crate::persist::{FormatError, Payload, SavedDocument};
+    let truck = crate::vehicle::tests::truck();
+    let load = |parts: Vec<crate::vehicle::VehiclePart>| {
+        let mut flight = instantiate(&spawn_payload()).unwrap();
+        flight.craft.voxels.vehicle_parts = parts;
+        let saved = Payload::WorldSave(crate::world_save::capture(&flight, vec![]));
+        SavedDocument::from_json(&SavedDocument::new(saved).to_json().unwrap())
+    };
+
+    let mut parts = truck.vehicle_parts.clone();
+    parts.reverse();
+    let Payload::WorldSave(save) = load(parts).unwrap().payload else {
+        panic!("world scope");
+    };
+    let flown = save.scenario.unwrap().craft.voxels;
+    assert_eq!(flown.vehicle_parts, truck.vehicle_parts);
+
+    let mut parts = truck.vehicle_parts;
+    parts[3].mass = -1.0;
+    let refusal = load(parts);
+    assert!(
+        matches!(&refusal, Err(FormatError::Malformed(why)) if why.contains("part 4 (cab)")),
+        "{refusal:?}"
+    );
+}

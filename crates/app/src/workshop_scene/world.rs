@@ -228,7 +228,7 @@ impl WorkshopWorld {
             .map(|mp| mp.center_of_mass)
             .unwrap_or(DVec3::ZERO);
         // Rest the rover on the ground under the origin: place the CoM (`body.position`) high enough
-        // that **both** every wheel hub sits at its suspension free length above the surface **and** the
+        // that **both** every wheel hub sits at the length its strut starts at above the surface **and** the
         // chassis bottom clears the ground — so it never spawns partly underground (the "front falls
         // through" bug), then it settles a little under load. Use the **highest** terrain under any
         // wheel (not just the CoM), so on relief (a moon) no wheel spawns buried and knocks the rover
@@ -241,13 +241,17 @@ impl WorkshopWorld {
         let wheel_drop = rover
             .wheels
             .iter()
-            .map(|w| w.rest_length + w.radius - w.mount.y)
+            .map(|w| w.axle_drop + w.radius - w.mount.y)
             .fold(0.0_f64, f64::max);
         // Distance from the CoM down to the lowest chassis voxel (CoM-relative), so the chassis
-        // bottom lands at/above the ground.
-        let min_cell_y =
-            lattice.voxels.iter().map(|v| v.cell.y).min().unwrap_or(0) as f64 * lattice.cell_size;
-        let chassis_drop = com.y - min_cell_y;
+        // bottom lands at/above the ground. Vehicle parts have boxes of their own, so a craft with them
+        // goes by its bounds.
+        let lowest = if lattice.vehicle_parts.is_empty() {
+            lattice.voxels.iter().map(|v| v.cell.y).min().unwrap_or(0) as f64 * lattice.cell_size
+        } else {
+            craft_bounds(&lattice).map_or(0.0, |b| b.aabb_min.y)
+        };
+        let chassis_drop = com.y - lowest;
         let drop = wheel_drop.max(chassis_drop) + 0.05;
         rover.body.position = DVec3::new(0.0, ground_h + drop, 0.0);
         let spin_angle = vec![0.0; rover.wheels.len()];

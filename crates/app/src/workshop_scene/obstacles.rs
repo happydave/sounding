@@ -4,9 +4,7 @@ use bevy::math::{DMat3, DVec3};
 use bevy::prelude::*;
 
 use sounding_sim::active::ActiveBody;
-use sounding_sim::collision::{
-    craft_collision_shape, Bounds, BoxShape, CollisionShape, ConvexShape,
-};
+use sounding_sim::collision::{craft_body_shape, Bounds, BoxShape, CollisionShape, ConvexShape};
 use sounding_sim::contact::{
     body_contact_wrench, shape_vertices, sized_contact, vertices_inverse_mass, ContactParams,
 };
@@ -109,9 +107,9 @@ pub(super) fn rover_collision_shape(
     }
 }
 
-/// A lattice's chassis collision parts: its boxes and its shaped cells' convex hulls.
+/// A lattice's chassis collision parts, wheels left out: its boxes and its shaped cells' convex hulls.
 pub(super) fn chassis_parts(lattice: &VoxelCraft) -> (Vec<BoxShape>, Vec<ConvexShape>) {
-    match craft_collision_shape(lattice) {
+    match craft_body_shape(lattice) {
         CollisionShape::CuboidCompound(b) => (b, Vec::new()),
         CollisionShape::Compound { boxes, convexes } => (boxes, convexes),
         _ => (Vec::new(), Vec::new()),

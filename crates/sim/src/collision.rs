@@ -7,9 +7,10 @@
 
 use crate::voxel::{FacePanel, VoxelCraft, PANEL_FILL};
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 /// An axis-aligned box: centre + half-extents, in some frame (a craft's local frame here).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoxShape {
     pub center: DVec3,
     pub half_extents: DVec3,
@@ -72,8 +73,24 @@ fn panel_box(craft: &VoxelCraft, p: &FacePanel) -> BoxShape {
 /// deterministic; voxel geometry is unchanged from pre-828. **WI 837:** a shaped cell
 /// contributes its oriented form hull (the same canonical mesh that renders/weighs/seals;
 /// a shell collides as its solid form — the outer surface) instead of its cell box; a
-/// craft with no shape records keeps the exact pre-837 cuboid compound.
+/// craft with no shape records keeps the exact pre-837 cuboid compound. **WI 3630:** each
+/// vehicle part contributes its boxes, wheels included.
 pub fn craft_collision_shape(craft: &VoxelCraft) -> CollisionShape {
+    collision_shape(craft, true)
+}
+
+/// The craft's collision shape less its vehicle parts' wheels: the body of a rover, whose wheels
+/// collide through [`crate::rover::Rover::wheel_collider_boxes`].
+pub fn craft_body_shape(craft: &VoxelCraft) -> CollisionShape {
+    collision_shape(craft, false)
+}
+
+fn collision_shape(craft: &VoxelCraft, wheels: bool) -> CollisionShape {
+    let part_boxes = craft
+        .vehicle_parts
+        .iter()
+        .filter(|p| wheels || !p.is_wheel())
+        .flat_map(|p| p.boxes.iter().copied());
     let s = craft.cell_size;
     let half = DVec3::splat(s * 0.5);
     if craft.shapes.is_empty() {
@@ -86,6 +103,7 @@ pub fn craft_collision_shape(craft: &VoxelCraft) -> CollisionShape {
                 half_extents: half,
             })
             .chain(craft.face_panels.iter().map(|p| panel_box(craft, p)))
+            .chain(part_boxes)
             .collect();
         return CollisionShape::CuboidCompound(boxes);
     }
@@ -108,13 +126,15 @@ pub fn craft_collision_shape(craft: &VoxelCraft) -> CollisionShape {
         }
     }
     boxes.extend(craft.face_panels.iter().map(|p| panel_box(craft, p)));
+    boxes.extend(part_boxes);
     CollisionShape::Compound { boxes, convexes }
 }
 
 /// The craft's broad-phase bounds (local AABB + bounding sphere), or `None` for an empty
-/// craft. Face panels bound by their plate boxes (WI 828).
+/// craft. Face panels bound by their plate boxes (WI 828), vehicle parts by theirs (WI 3630).
 pub fn craft_bounds(craft: &VoxelCraft) -> Option<Bounds> {
-    if craft.voxels.is_empty() && craft.face_panels.is_empty() {
+    let has_part_boxes = craft.vehicle_parts.iter().any(|p| !p.boxes.is_empty());
+    if craft.voxels.is_empty() && craft.face_panels.is_empty() && !has_part_boxes {
         return None;
     }
     let s = craft.cell_size;
@@ -130,6 +150,10 @@ pub fn craft_bounds(craft: &VoxelCraft) -> Option<Bounds> {
         min = min.min(b.center - b.half_extents);
         max = max.max(b.center + b.half_extents);
     }
+    for b in craft.vehicle_parts.iter().flat_map(|p| &p.boxes) {
+        min = min.min(b.center - b.half_extents);
+        max = max.max(b.center + b.half_extents);
+    }
     let center = 0.5 * (min + max);
     Some(Bounds {
         aabb_min: min,
@@ -139,7 +163,7 @@ pub fn craft_bounds(craft: &VoxelCraft) -> Option<Bounds> {
     })
 }
 
-/// The craft's bounding radius **about its centre of mass**: the farthest cell-corner distance
+/// The craft's bounding radius **about its centre of mass**: the farthest cell or part corner's distance
 /// from the CoM, an orientation-invariant conservative sphere (so a rotated craft never reaches
 /// past it). `None` for an empty craft. Used by the anti-tunnelling warp cap (WI 595) to bound
 /// how close any part of the craft is to a surface from the CoM alone.
@@ -157,6 +181,10 @@ pub fn craft_bounding_radius(craft: &VoxelCraft) -> Option<f64> {
                 }
             }
         }
+    }
+    for b in craft.vehicle_parts.iter().flat_map(|p| &p.boxes) {
+        let farthest = (b.center - com).abs() + b.half_extents;
+        r2 = r2.max(farthest.length_squared());
     }
     Some(r2.sqrt())
 }

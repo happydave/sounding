@@ -102,6 +102,10 @@ fn hull_aabb(craft: &VoxelCraft) -> (DVec3, DVec3) {
         lo = lo.min(fc - he);
         hi = hi.max(fc + he);
     }
+    for b in craft.vehicle_parts.iter().flat_map(|p| &p.boxes) {
+        lo = lo.min(b.center - b.half_extents);
+        hi = hi.max(b.center + b.half_extents);
+    }
     (lo, hi)
 }
 

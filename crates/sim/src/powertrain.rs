@@ -8,6 +8,8 @@
 
 use crate::control::ELECTRICITY;
 use crate::resource::{Reservoir, ResourceType};
+use crate::vehicle::{EngineSpec, Job, VehiclePart};
+use crate::voxel::{DeviceKind, VoxelCraft};
 use serde::{Deserialize, Serialize};
 
 /// Resource tag for combustion fuel (self-contained; the tag is cosmetic here).
@@ -236,6 +238,83 @@ pub fn build_powertrain(
             top_speed,
         }
     }
+}
+
+/// Build the powertrain of a craft with vehicle parts (WI 3630) from its engines, fuel and batteries.
+///
+/// Each engine adds its torque, parts by id and then devices; the first sets the top speed and the
+/// thirst. An engine device without a motor counts as the default motor for the craft's `mass`. The
+/// fuel is the tank parts' and the tank devices'.
+///
+/// With an engine and fuel it burns fuel. Else a battery device drives it as [`build_powertrain`]
+/// says. Else nothing does: there is no self-sustaining default.
+pub fn build_vehicle_powertrain(
+    craft: &VoxelCraft,
+    solar_panels: usize,
+    mass: f64,
+    drive_wheels: usize,
+) -> RoverPowertrain {
+    let default_motor = EngineSpec {
+        max_torque: mass * DRIVE_TORQUE_PER_KG,
+        top_speed: DEFAULT_TOP_SPEED,
+        thirst: 1.0,
+    };
+    let mut parts: Vec<&VehiclePart> = craft.vehicle_parts.iter().collect();
+    parts.sort_by_key(|p| p.id);
+    let engine_parts = parts.iter().filter_map(|p| match p.job {
+        Job::Engine(e) => Some(e),
+        _ => None,
+    });
+    let engine_devices = craft
+        .devices
+        .iter()
+        .filter(|d| d.kind == DeviceKind::Engine)
+        .map(|d| {
+            d.motor.map_or(default_motor, |tier| {
+                let s = tier.spec();
+                EngineSpec {
+                    max_torque: s.max_torque,
+                    top_speed: s.top_speed,
+                    thirst: s.draw,
+                }
+            })
+        });
+    let engines: Vec<EngineSpec> = engine_parts.chain(engine_devices).collect();
+    let count = |kind: DeviceKind| craft.devices.iter().filter(|d| d.kind == kind).count() as f64;
+    let part_fuel: f64 = parts
+        .iter()
+        .map(|p| match p.job {
+            Job::Tank { fuel } => fuel,
+            _ => 0.0,
+        })
+        .sum();
+    let fuel = part_fuel + count(DeviceKind::Tank) * FUEL_PER_TANK;
+    let charge = count(DeviceKind::Battery) * BATTERY_CAP;
+
+    let first = engines.first().copied().unwrap_or(default_motor);
+    let mut train = RoverPowertrain {
+        source: PowerSource::Combustion,
+        reservoir: Reservoir::new(FUEL, 0.0, 0.0),
+        max_torque: engines.iter().map(|e| e.max_torque).sum(),
+        drive_wheels: drive_wheels.max(1) as f64,
+        consumption: COMBUSTION_CONSUMPTION * first.thirst,
+        top_speed: first.top_speed,
+    };
+    if !engines.is_empty() && fuel > 0.0 {
+        train.reservoir = Reservoir::new(FUEL, fuel, fuel);
+    } else if charge > 0.0 {
+        train.source = PowerSource::Electric {
+            solar_per_s: solar_panels as f64 * SOLAR_PER_PANEL,
+        };
+        train.reservoir = Reservoir::massless(ELECTRICITY, charge, charge);
+        train.consumption = ELECTRIC_CONSUMPTION * first.thirst;
+        if engines.is_empty() {
+            train.max_torque = default_motor.max_torque;
+        }
+    } else {
+        train.max_torque = 0.0;
+    }
+    train
 }
 
 #[cfg(test)]

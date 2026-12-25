@@ -18,8 +18,9 @@ use crate::collision::BoxShape;
 use crate::contact::{contact_omega, vertices_inverse_mass, CONTACT_DAMPING_RATIO, SLIP_BOUND};
 use crate::contact_surface::ContactSurface;
 use crate::coupling::{coupling, quarter_car, Coupling, QuarterCar, DAMPING_H_MAX};
-use crate::powertrain::{build_powertrain, RoverPowertrain};
+use crate::powertrain::{build_powertrain, build_vehicle_powertrain, RoverPowertrain};
 use crate::surface::SurfaceMaterial;
+use crate::vehicle::ground_points;
 use crate::voxel::{DeviceKind, PartKind, RimSpec, SuspensionSpec, TireSpec, VoxelCraft};
 use glam::{DMat3, DQuat, DVec3, IVec3};
 
@@ -243,7 +244,7 @@ pub struct Wheel {
     pub inert: bool,
     /// Impact speed (m/s) the mount is rated for before shearing (WI 618): set from the chassis
     /// material at the wheel by [`assemble_rover`] via [`rated_shear_speed`]. A stronger material holds
-    /// its wheel through faster hits.
+    /// its wheel through faster hits. A vehicle part's wheel has its own (WI 3630).
     pub shear_speed: f64,
     /// Tire grip multiplier over the surface material's friction (WI 630): the friction-ellipse limit
     /// is `surface.friction × grip_scale × normal`. 1.0 reproduces the pre-split surface-only grip.
@@ -317,6 +318,9 @@ pub struct Wheel {
     /// Whether the substep's margins held this corner's ride below its geometric frequency or its
     /// heave damping below `RIDE_DAMPING_RATIO` (WI 3179). Set by [`assemble_rover`].
     pub ride_bound: bool,
+    /// How far below [`Wheel::mount`] the wheel's obstacle box is centred (m) (WI 3630): where the hub of
+    /// a vehicle part's wheel stands. 0 for a station's wheel, whose box is centred on its mount.
+    pub collider_drop: f64,
 }
 
 impl Wheel {
@@ -368,6 +372,7 @@ impl Wheel {
             grip_anchor: None,
             hold_anchor: None,
             ride_bound: false,
+            collider_drop: 0.0,
         }
     }
 
@@ -1058,8 +1063,9 @@ impl Rover {
 
     /// Swept obstacle-collision proxies for the **live** wheels (WI 631c): one body-frame axis-aligned
     /// [`BoxShape`] per non-`inert` wheel, sized `(WHEEL_HALF_WIDTH_FRAC·radius, radius, radius)` about
-    /// the hub, in the **lattice frame** (`center = mount + dry_com`) so the caller can union them onto
-    /// the chassis `craft_collision_shape` and run the existing `body_contact_wrench` against an
+    /// its mount, or [`Wheel::collider_drop`] below it, in the **lattice frame** (the mount plus `dry_com`)
+    /// so the caller can union them onto the chassis `craft_body_shape` and run the existing
+    /// `body_contact_wrench` against an
     /// obstacle — the wheels then push off obstacles *and* their contacts can be attributed. `dry_com`
     /// is the same lattice-frame CoM the chassis shape is posed with. A sheared wheel contributes
     /// nothing (it has physically left the rover).
@@ -1068,16 +1074,16 @@ impl Rover {
             .iter()
             .filter(|w| !w.inert)
             .map(|w| BoxShape {
-                center: w.mount + dry_com,
+                center: w.mount + dry_com - DVec3::Y * w.collider_drop,
                 half_extents: DVec3::new(WHEEL_HALF_WIDTH_FRAC * w.radius, w.radius, w.radius),
             })
             .collect()
     }
 
     /// Attribute a world-space obstacle contact `point` to a [`ContactSite`] (WI 631c): the **tire** or
-    /// **rim** of a specific wheel, or the **chassis**. `dry_com` is the lattice-frame CoM (the wheel
-    /// hubs are at `position + R·mount`). The point is taken into the body frame and tested against each
-    /// live wheel's swept proxy (the wheel axle is body-local X); a point inside a wheel proxy is that
+    /// **rim** of a specific wheel, or the **chassis**. `dry_com` is the lattice-frame CoM. The point is
+    /// taken into the body frame and tested against each live wheel's swept proxy, centred as in
+    /// [`Rover::wheel_collider_boxes`] (the wheel axle is body-local X); a point inside a wheel proxy is that
     /// wheel, classified **rim** when its radial distance from the axle is within `rim_radius` else
     /// **tire**; overlaps resolve to the nearest hub. A point in no wheel proxy is the chassis.
     pub fn classify_contact_site(&self, point: DVec3, _dry_com: DVec3) -> ContactSite {
@@ -1090,7 +1096,7 @@ impl Rover {
             if w.inert {
                 continue;
             }
-            let d = local - w.mount;
+            let d = local - (w.mount - DVec3::Y * w.collider_drop);
             let hw = WHEEL_HALF_WIDTH_FRAC * w.radius;
             // Inside this wheel's swept proxy box (axle = body X; disc spans Y/Z)?
             if d.x.abs() > hw + tol || d.y.abs() > w.radius + tol || d.z.abs() > w.radius + tol {
@@ -1324,8 +1330,12 @@ pub struct RoverAssembly {
     pub steer: Vec<usize>,
     /// The drive power source (combustion / electric) derived from the build's devices/parts
     /// (WI 609): an `Engine`+`Tank` build burns fuel, a `Battery` build draws charge (solar from
-    /// panels), and a build with neither gets a self-sustaining default.
+    /// panels), and a build with neither gets a self-sustaining default. A craft with vehicle parts
+    /// (WI 3630) gets no default: see [`build_vehicle_powertrain`].
     pub powertrain: RoverPowertrain,
+    /// The vehicle part each wheel came from, by index into `rover.wheels` (WI 3630); `None` for a
+    /// station's wheel.
+    pub wheel_parts: Vec<Option<u32>>,
 }
 
 /// The tensile strength (Pa) of the chassis voxel nearest `point` (craft frame) — the material a
@@ -1400,11 +1410,11 @@ fn compose_wheel(
 /// world `position` under `gravity`. Mass / inertia / CoM come from the chassis voxels
 /// **and** attached parts ([`VoxelCraft::mass_properties`]). Each wheel comes from a **complete
 /// component station** (a [`PartKind::Suspension`] + [`PartKind::Rim`] + [`PartKind::Tire`] sharing
-/// a station id — the only wheel representation since the legacy monolithic part was retired,
-/// WI 847), composed into a [`Wheel`] by [`compose_wheel`] (WI 630); drive/steer groups come from
-/// the rim flags.
+/// a station id), with its drive and steer groups from the rim's flags, or from a **vehicle part**
+/// that is a wheel on an axle, with them from the axle and its shaft (WI 3630). [`compose_wheel`]
+/// makes the [`Wheel`] of either (WI 630).
 ///
-/// Returns `None` when the craft has no mass or **no wheels** (no complete stations) — a lattice
+/// Returns `None` when the craft has no mass or **no wheels** of either sort — a lattice
 /// without wheels is not a rover (the rocket assembly path handles those). This is the
 /// deterministic rocket-vs-rover discriminator: wheels ⇒ rover.
 pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Option<RoverAssembly> {
@@ -1418,7 +1428,12 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
         tire: TireSpec,
         mount: DVec3,
         unsprung: f64,
+        /// The vehicle part it came from and that part's shear speed (WI 3630).
+        part: Option<(u32, f64)>,
     }
+    // A wheel with no suspension rides on its tire via a strut this long.
+    let bare_strut =
+        |rim: &RimSpec, tire: &TireSpec| SuspensionSpec::rigid(0.3 * (rim.radius + tire.profile));
     let mut raw: Vec<RawWheel> = Vec::new();
 
     // Component stations: group the components by station id. A station becomes a wheel when
@@ -1442,15 +1457,26 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
         let (Some((rim, rim_mass)), Some((tire, tire_mass))) = (rim, tire) else {
             continue; // incomplete station — needs at least a rim and a tire
         };
-        let susp = susp.unwrap_or_else(|| SuspensionSpec::rigid(0.3 * (rim.radius + tire.profile)));
+        let susp = susp.unwrap_or_else(|| bare_strut(&rim, &tire));
         raw.push(RawWheel {
             susp,
             rim,
             tire,
             mount,
             unsprung: rim_mass + tire_mass,
+            part: None,
         });
     }
+    // Vehicle parts' wheels (WI 3630), after the stations'. Their mounts are their hubs until the
+    // corners are sized, which gives the height of their struts.
+    raw.extend(craft.fitted_wheels().into_iter().map(|w| RawWheel {
+        susp: w.suspension.unwrap_or_else(|| bare_strut(&w.rim, &w.tire)),
+        rim: w.rim,
+        tire: w.tire,
+        mount: w.hub,
+        unsprung: w.mass,
+        part: Some((w.part, w.shear_speed)),
+    }));
 
     if raw.is_empty() {
         return None; // a lattice without wheels is not a rover (the rocket path handles those)
@@ -1488,12 +1514,17 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
     let mut wheels = Vec::new();
     let mut drive = Vec::new();
     let mut steer = Vec::new();
+    let mut wheel_parts = Vec::new();
     for (rw, &(u_eff, _)) in raw.iter().zip(&unsprung) {
         if let Some(mut w) =
             compose_wheel(rw.susp, rw.rim, rw.tire, rw.mount, rw.unsprung, com, craft)
         {
             // The capped vertical unsprung mass (the spin inertia keeps the full rim+tire mass).
             w.unsprung_mass = u_eff;
+            if let Some((_, shear_speed)) = rw.part {
+                w.shear_speed = shear_speed;
+            }
+            wheel_parts.push(rw.part.map(|(id, _)| id));
             let i = wheels.len();
             if rw.rim.drive {
                 drive.push(i);
@@ -1546,6 +1577,23 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
         w.ride_bound = sized.ride_bound;
         w.static_load = corner_static;
     }
+    // A vehicle part's wheel is placed where its hub stands (WI 3630), so its mount is that place
+    // raised by the length its strut stands at under an equal share of the weight.
+    for (w, _) in wheels
+        .iter_mut()
+        .zip(&wheel_parts)
+        .filter(|(_, part)| part.is_some())
+    {
+        let sag = if w.rigid_suspension || w.unsprung_mass < MIN_UNSPRUNG_MASS {
+            0.0
+        } else {
+            load / w.stiffness
+        };
+        let standing = (w.rest_length - sag).max(0.0);
+        w.mount.y += standing;
+        w.axle_drop = standing;
+        w.collider_drop = standing;
+    }
 
     // Powertrain (WI 609): an `Engine` device is a combustion engine for the rover (drivetrain),
     // not thrust; `Tank` feeds it, `Battery` + `SolarPanel` parts are the electric path. Sized to the
@@ -1563,15 +1611,19 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
         .iter()
         .find(|d| d.kind == DeviceKind::Engine)
         .and_then(|d| d.motor);
-    let powertrain = build_powertrain(
-        motor,
-        count_dev(DeviceKind::Engine),
-        count_dev(DeviceKind::Tank),
-        count_dev(DeviceKind::Battery),
-        solar,
-        mp.mass,
-        drive.len(),
-    );
+    let powertrain = if craft.vehicle_parts.is_empty() {
+        build_powertrain(
+            motor,
+            count_dev(DeviceKind::Engine),
+            count_dev(DeviceKind::Tank),
+            count_dev(DeviceKind::Battery),
+            solar,
+            mp.mass,
+            drive.len(),
+        )
+    } else {
+        build_vehicle_powertrain(craft, solar, mp.mass, drive.len())
+    };
     for &i in &drive {
         if let Some(w) = wheels.get_mut(i) {
             w.max_spin = powertrain.top_speed;
@@ -1583,7 +1635,11 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
     // Dense, orientation-general hull contact points from the craft shell (WI 634); keep the wheel-corner
     // belly fallback for a degenerate (point-less) hull so the chassis never tunnels. Retained as the
     // fallback when no hull shape is available.
-    let hull = hull_contact_points(craft, com);
+    let hull = if craft.vehicle_parts.is_empty() {
+        hull_contact_points(craft, com)
+    } else {
+        ground_points(craft, com, MAX_HULL_POINTS)
+    };
     if !hull.is_empty() {
         rover.hull_points = hull;
     }
@@ -1592,8 +1648,13 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
         drive,
         steer,
         powertrain,
+        wheel_parts,
     })
 }
+
+/// Cap on hull contact points; a large build subsamples to this, trading ramp-lip fidelity for a
+/// flat cost (the sampling resolution is the lever — see the design's bounded-cost requirement).
+const MAX_HULL_POINTS: usize = 96;
 
 /// A bounded, CoM-relative set of hull contact points over the chassis **shell** (WI 634): for each
 /// occupied cell, the centre of every face whose neighbour cell is empty (an exposed hull face). The
@@ -1602,9 +1663,6 @@ pub fn assemble_rover(craft: &VoxelCraft, position: DVec3, gravity: f64) -> Opti
 /// (subsampled by a deterministic stride past a cap), so the per-sub-step contact cost stays flat.
 fn hull_contact_points(craft: &VoxelCraft, com: DVec3) -> Vec<DVec3> {
     use std::collections::HashSet;
-    /// Cap on hull contact points; a large build subsamples to this, trading ramp-lip fidelity for a
-    /// flat cost (the sampling resolution is the lever — see the design's bounded-cost requirement).
-    const MAX_HULL_POINTS: usize = 96;
     let s = craft.cell_size;
     let occupied: HashSet<IVec3> = craft.voxels.iter().map(|v| v.cell).collect();
     let faces = [

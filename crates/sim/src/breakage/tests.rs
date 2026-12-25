@@ -969,3 +969,14 @@ fn a_lone_light_fragment_rests_against_a_wall() {
     );
     assert!(drift <= 1e-3, "crept {drift} m");
 }
+
+/// A craft with vehicle parts breaks at their joints, not through its voxels (WI 3630).
+#[test]
+fn a_craft_with_vehicle_parts_has_no_failing_cut() {
+    let mut beam = bar(6, Material::ALUMINIUM);
+    let heavy = DVec3::new(0.0, 200_000.0, 0.0);
+    assert!(failing_cut(&beam, heavy, DVec3::ZERO).is_some());
+    beam.vehicle_parts = crate::vehicle::tests::truck().vehicle_parts;
+    beam.vehicle_parts.truncate(1);
+    assert!(failing_cut(&beam, heavy, DVec3::ZERO).is_none());
+}
