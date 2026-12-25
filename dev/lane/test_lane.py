@@ -350,6 +350,7 @@ class Goldens(unittest.TestCase):
 
     def _approve(self, compare, current_hash="t", against_files=False):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
         run = os.path.join(d, "run")
         os.makedirs(os.path.join(run, "p@start", "r0", "out"))
         png(os.path.join(run, "p@start", "r0", "out", "main.png"))

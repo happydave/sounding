@@ -5,6 +5,7 @@ Stdlib only; never starts the app."""
 
 import json
 import math
+import shutil
 import socket
 import sys
 import tempfile
@@ -937,6 +938,7 @@ def plan(**kw):
 class FailurePath(unittest.TestCase):
     def setUp(self):
         self.out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.out)
         # Alpha sits on its hold point; bravo on the pad, never engaged.
         self.alpha = StubBus(lambda t: cockpit_at((25.0, 30.0, 20.0), t))
         self.bravo = StubBus(lambda t: cockpit_at((0.0, 2.4, 0.0), t))
