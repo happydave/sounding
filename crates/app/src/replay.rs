@@ -17,7 +17,7 @@ pub const REPLAY_CAP: usize = 240;
 
 /// Marks an entity whose world transform is recorded and replayed (rover chassis/wheels/parts,
 /// obstacles, ramp).
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub struct Replayable;
 
 /// Whether the replay cam is recording live or scrubbing recorded frames.

@@ -10,10 +10,31 @@ use bevy::ui::{ComputedNode, UiGlobalTransform, UiStack};
 use bevy::window::WindowResolution;
 use bevy::winit::WinitPlugin;
 
-/// An app with the app's plugins (`crate::app_plugins`) and no render backend, a `w`×`h` primary window at
-/// scale 1, the app's UI font and a `Camera2d`. Logging is left out: it installs a process-wide subscriber,
-/// and tests share a process.
+/// [`headless_app`] with the app's UI font and a `Camera2d`.
 pub fn headless_ui_app(w: u32, h: u32) -> App {
+    let mut app = headless_app(w, h);
+    app.add_plugins(crate::ui_font::UiFontPlugin);
+    app.world_mut().spawn(Camera2d);
+    app
+}
+
+/// [`headless_app`] with what `main` gives every scene, and a clock that ticks 1/60 s a frame. Add the scene.
+pub fn headless_scene_app() -> App {
+    let mut app = headless_app(1280, 720);
+    let tick = std::time::Duration::from_secs_f64(1.0 / 60.0);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(tick))
+        .init_resource::<crate::capture::VersionLabel>()
+        .init_resource::<crate::gamepad::GamepadMap>()
+        .init_resource::<crate::gamepad::ChaseLook>()
+        .init_resource::<crate::craft_library::CraftLibraryModal>()
+        .init_resource::<crate::craft_library::CurrentCraftName>();
+    crate::add_shared_plugins(&mut app, 0);
+    app
+}
+
+/// An app with the app's plugins (`crate::app_plugins`) and no render backend, and a `w`×`h` primary window
+/// at scale 1. Logging is left out: it installs a process-wide subscriber, and tests share a process.
+pub fn headless_app(w: u32, h: u32) -> App {
     let mut app = App::new();
     app.add_plugins(
         crate::app_plugins()
@@ -34,8 +55,6 @@ pub fn headless_ui_app(w: u32, h: u32) -> App {
             .disable::<WinitPlugin>()
             .disable::<LogPlugin>(),
     );
-    app.add_plugins(crate::ui_font::UiFontPlugin);
-    app.world_mut().spawn(Camera2d);
     app
 }
 

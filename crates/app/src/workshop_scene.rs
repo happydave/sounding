@@ -9,14 +9,14 @@
 //!   `flight::flight_step` with **live collision** — it lands, rests, drives, and shatters on a
 //!   hard crash (`breakage::fracture_on_impact`), substep-capped near the surface
 //!   (`warp::safe_substep_dt`). `Backspace` rebuilds the test craft. `-- workshop test` starts in
-//!   Test with the default craft.
+//!   Test, and `--craft <name>` opens a saved or shipped craft in place of the default one.
 //!
-//! **Test drives what you built if it's a rover** (WI 607): when the Build lattice carries wheel
-//! parts (placed with `6`/`7`), entering Test assembles a `rover::Rover` (mass/inertia from the
-//! voxels + parts, wheels from the wheel parts, drive/steer groups from their flags) and drives it
-//! on a flat pad via `rover::Rover::step` — rendered rover-anchored with gizmos and a fixed chase
-//! camera, like `-- rover`. Otherwise Test **flies** the build as a `FlightCraft` (WI 604). The
-//! rover-vs-rocket discriminator is `rover::assemble_rover` returning Some (wheels ⇒ rover).
+//! **Test drives what you built if it's a rover** (WI 607): when the craft carries wheel parts
+//! (placed with `6`/`7`) or a vehicle's wheels (WI 3631), entering Test assembles a `rover::Rover`
+//! (mass/inertia from the voxels + parts, wheels from those parts, drive/steer groups from their
+//! flags) and drives it on a flat pad via `rover::Rover::step` — rendered rover-anchored with gizmos
+//! and a fixed chase camera, like `-- rover`. Otherwise Test **flies** the build as a `FlightCraft`
+//! (WI 604). The rover-vs-rocket discriminator is `rover::assemble_rover` returning Some (wheels ⇒ rover).
 //!
 //! Build and Test are different coordinate worlds (the editor works near the origin; the rocket
 //! Test runs in planetary coordinates with floating origin; the rover Test is rover-anchored), so
@@ -25,8 +25,8 @@
 //! Test controls (rocket): Shift/Ctrl throttle · Z/X full/cut · W/S/A/D/Q/E attitude · T SAS ·
 //! F off · `,`/`.` warp · Backspace reset. Test controls (rover): W/S drive · A/D steer ·
 //! Space brake · Backspace reset. `P` pauses/resumes either mode (WI 638). `K` saves the build into
-//! the named craft library (a naming prompt), `O` opens the load browser to pick a saved vehicle
-//! (WI 637, 675). Build controls (WI 612): **mouse** — left-click places the active
+//! the named craft library (a naming prompt), `O` opens the load browser to pick a saved or shipped
+//! vehicle (WI 637, 675). Build controls (WI 612): **mouse** — left-click places the active
 //! brush on the hovered face, right-click removes, middle-drag orbits, scroll zooms. The brush is
 //! chosen with Tab (material) and 1-7 (1 control · 2 computer · 3 battery · 4 engine · 5 tank ·
 //! 6/7 wheel drive / drive+steer); the craft renders as a **solid** mesh, gizmos only overlay the
@@ -47,25 +47,28 @@ mod rover_render;
 mod step;
 mod test_hud;
 mod test_mode;
+mod vehicle;
 mod world;
 
 use bevy::prelude::*;
+use sounding_sim::scenario::ScenarioRoots;
 
 use crate::build;
+use crate::craft_library::{CraftFolders, CraftLoaded};
 use crate::editor::{
     editor_input, mouse_build, mouse_orbit_input, orbit_camera, update_hover, Brush, EditorState,
-    HoverState, OrbitCam, PointerOnPalette,
+    HoverState, PointerOnPalette,
 };
 use crate::floating_origin::FloatingOriginPlugin;
 use crate::gamepad::accumulate_chase_look;
 use crate::overlay::{update_overlay, CockpitOverlay};
+use crate::vehicle_render::{fill_meshes, load_catalogue, VehicleParts};
 
 use build_mode::{enter_build, sync_build_meshes, update_build_hud};
-use camera::{follow_camera, reset_chase_look, rover_chase_camera};
+use camera::{follow_camera, frame_loaded_craft, reset_chase_look, rover_chase_camera};
 use controls::workshop_input;
 use ground::parse_moon_mode;
-use lattice::default_lattice;
-use mode::{start_mode, toggle_mode, WorkshopMode};
+use mode::{opening, start_mode, take_craft, toggle_mode, WorkshopMode};
 use moon::{moon_active, moon_reposition_chunks, moon_stream, publish_moon_readiness};
 use rocket_render::{reconcile_meshes, track_meshes};
 use rover_render::{
@@ -75,6 +78,7 @@ use rover_render::{
 use step::{clear_rover_telemetry, publish_rover, step_workshop};
 use test_hud::update_test_hud;
 use test_mode::{enter_test, exit_test};
+use vehicle::{sync_build_vehicle, sync_test_vehicle, track_test_vehicle};
 use world::WorkshopWorld;
 
 /// The grounded build-and-test workshop scene.
@@ -83,14 +87,14 @@ pub struct WorkshopScenePlugin;
 impl Plugin for WorkshopScenePlugin {
     fn build(&self, app: &mut App) {
         let args: Vec<String> = std::env::args().collect();
+        let (craft, args) = take_craft(&args).unwrap_or_else(|e| panic!("{e}"));
+        let (name, craft, cam) = opening(craft.as_deref()).unwrap_or_else(|e| panic!("{e}"));
         app.add_plugins(FloatingOriginPlugin)
             .insert_state(start_mode(&args))
-            .insert_resource(parse_moon_mode())
+            .insert_resource(parse_moon_mode(&args))
             .insert_resource(WorkshopWorld::new())
-            // Seed Build with the default flyable lattice (a control point + engine + battery +
-            // tank), so it can be edited and immediately Tested.
             .insert_resource(EditorState {
-                craft: default_lattice(),
+                craft,
                 cursor: IVec3::new(0, 2, 0),
                 material: 0,
                 brush: Brush::default(),
@@ -101,7 +105,15 @@ impl Plugin for WorkshopScenePlugin {
                 orientation_pick: None,
                 fill: sounding_sim::shape::FillMode::Solid,
             })
-            .init_resource::<OrbitCam>()
+            .insert_resource(cam)
+            .insert_resource(name)
+            .init_resource::<VehicleParts>()
+            .insert_resource(CraftFolders {
+                shipped: Some(ScenarioRoots::default().content.join("blueprints")),
+                ..default()
+            })
+            .add_message::<CraftLoaded>()
+            .add_systems(Startup, load_catalogue)
             .init_resource::<HoverState>()
             .init_resource::<PointerOnPalette>()
             .init_resource::<CockpitOverlay>()
@@ -123,6 +135,7 @@ impl Plugin for WorkshopScenePlugin {
                 (
                     (
                         crate::craft_library::craft_library_input,
+                        frame_loaded_craft,
                         editor_input,
                         mouse_orbit_input,
                         update_hover,
@@ -131,6 +144,7 @@ impl Plugin for WorkshopScenePlugin {
                         mouse_build,
                         orbit_camera,
                         sync_build_meshes,
+                        sync_build_vehicle,
                         build::draw_build_overlays,
                         build::update_palette_highlight,
                         update_build_hud,
@@ -148,6 +162,7 @@ impl Plugin for WorkshopScenePlugin {
                         track_meshes,
                         track_rover_meshes,
                         track_device_meshes,
+                        (sync_test_vehicle, track_test_vehicle).chain(),
                         reconcile_rover_debris,
                         track_rover_debris,
                         track_ramp_mesh,
@@ -162,6 +177,7 @@ impl Plugin for WorkshopScenePlugin {
                     )
                         .chain()
                         .run_if(in_state(WorkshopMode::Test)),
+                    fill_meshes,
                     publish_moon_readiness.run_if(resource_exists::<crate::capture::Readiness>),
                 )
                     .chain()

@@ -216,21 +216,8 @@ pub fn list_crafts(dir: &Path) -> Vec<CraftEntry> {
             Some(s) => s.to_string(),
             None => continue,
         };
-        // Read the display name from the document; skip anything that isn't a
-        // readable craft-scope save.
-        let name = match std::fs::read_to_string(&path) {
-            Ok(bytes) => match SavedDocument::from_json(&bytes) {
-                Ok(doc) => match doc.payload {
-                    Payload::Craft(c) | Payload::Subassembly(c) | Payload::Blueprint(c) => c.name,
-                    Payload::WorldSave(_)
-                    | Payload::BodyAsset(_)
-                    | Payload::System(_)
-                    | Payload::VesselRecord(_)
-                    | Payload::BodyRef(_) => continue,
-                },
-                Err(_) => continue,
-            },
-            Err(_) => continue,
+        let Some(name) = craft_name(&path) else {
+            continue;
         };
         entries.push(CraftEntry { name, slug, path });
     }
@@ -241,6 +228,20 @@ pub fn list_crafts(dir: &Path) -> Vec<CraftEntry> {
             .then_with(|| a.slug.cmp(&b.slug))
     });
     entries
+}
+
+/// The display name in a saved craft's document, or none if the file isn't a readable
+/// craft-scope save.
+pub fn craft_name(path: &Path) -> Option<String> {
+    let bytes = std::fs::read_to_string(path).ok()?;
+    match SavedDocument::from_json(&bytes).ok()?.payload {
+        Payload::Craft(c) | Payload::Subassembly(c) | Payload::Blueprint(c) => Some(c.name),
+        Payload::WorldSave(_)
+        | Payload::BodyAsset(_)
+        | Payload::System(_)
+        | Payload::VesselRecord(_)
+        | Payload::BodyRef(_) => None,
+    }
 }
 
 /// Whether `name` is acceptable as a craft display name: it must contain at least one

@@ -6,6 +6,7 @@
 //! - `cargo run -p sounding` — Toy 5 voxel ship editor (default)
 //! - `cargo run -p sounding -- planet` — Toy 4 floating-origin planet + atmosphere
 //! - `cargo run -p sounding -- rover` — Toy 6 rover on terrain
+//! - `cargo run -p sounding -- truck [demo]` — a 4x4 built from vehicle parts, on bumpy ground (WI 3623)
 //! - `cargo run -p sounding -- dive` — the dive (orbit → atmosphere → ocean), **from scenario data** (WI 739): `content/scenarios/dive.ron`
 //! - `cargo run -p sounding -- break` — structural breakage (a spinning craft snaps apart)
 //! - `cargo run -p sounding -- compartments` — airtight compartments (hatch + breach)
@@ -19,7 +20,7 @@
 //! - `cargo run -p sounding -- land` — drop a craft and watch the collision response bring it to rest
 //! - `cargo run -p sounding -- collide [projectile] [target]` — fire a craft at another (and a debris pile) — craft↔craft collision; optional saved-craft fixtures (WI 843)
 //! - `cargo run -p sounding -- crash [projectile] [target]` — ram a frangible craft into a block — breakage-on-impact (it shatters); optional saved-craft fixtures (WI 843, try `wedge-dart`)
-//! - `cargo run -p sounding -- workshop` — grounded build-and-test sandbox: Build (edit a craft) ↔ Test (fly what you built, with live ground collision), toggle with Enter. Add `moon [seed]` (`-- workshop moon`) to Test a built rover on a generated cratered moon (WI 775)
+//! - `cargo run -p sounding -- workshop` — grounded build-and-test sandbox: Build (edit a craft) ↔ Test (fly what you built, with live ground collision), toggle with Enter. Add `moon [seed]` (`-- workshop moon`) to Test a built rover on a generated cratered moon (WI 775), and `--craft <name>` to start with a saved or shipped craft (WI 3631)
 //! - `cargo run -p sounding -- materials` — preview a generated PBR material set on lit geometry
 //! - `cargo run -p sounding -- terrainmesh` — preview a generated MoGe terrain relief (glTF)
 //! - `cargo run -p sounding -- gallery` — part catalog viewer: every mechanical-kit part laid out by category, click to inspect
@@ -100,6 +101,7 @@ mod truck_scene;
 mod ui_font;
 #[cfg(test)]
 mod ui_layout;
+mod vehicle_render;
 mod voxel_skin;
 mod wind_tunnel_scene;
 mod workshop_scene;

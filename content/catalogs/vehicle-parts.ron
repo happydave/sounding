@@ -1,0 +1,395 @@
+#![enable(implicit_some)]
+// The vehicle parts a craft can be built from (WI 3631), read by `sounding_sim::vehicle::catalogue`.
+//
+// THE MASSES, JOINT STRENGTHS AND SHEAR SPEEDS HERE ARE ESTIMATES. They were chosen for this 4x4 so
+// that it weighs 2,400 kg and comes apart in a sensible order. None was measured or looked up. The
+// wheels' mass and the tyre, spring and engine numbers are those of the voxel rover the truck was
+// first drawn over (WI 3623), so that the two drive alike.
+//
+// Metres, kilograms, newtons and degrees. A part's own axes: +X left, +Y up, +Z forward. Boxes are
+// the solid shape, and follow the model's own extents. `fits` is the kind of point a part goes on; a
+// part without it is a root, which the others are built on. `mirrored` is left for right.
+(
+    format: 1,
+    parts: [
+        // ---- the frame, whose origin is the ground under the truck's middle -------------------
+        (
+            name: "frame",
+            display_name: "Frame",
+            mass: 350.0, // estimate
+            boxes: [
+                (center: (0.36, 0.69, -0.36), half_extents: (0.03, 0.17, 2.34)),
+                (center: (-0.36, 0.69, -0.36), half_extents: (0.03, 0.17, 2.34)),
+                (center: (0.0, 0.76, 1.44), half_extents: (0.33, 0.06, 0.54)),
+                (center: (0.0, 0.58, -0.10), half_extents: (0.33, 0.045, 0.04)),
+                (center: (0.0, 1.005, -1.65), half_extents: (0.75, 0.035, 0.89)),
+            ],
+            job: structure,
+            models: [(file: "models/truck/frame.glb")],
+            points: [
+                (name: "powertrain", kind: "powertrain", place: (0.0, 0.62, 0.15)),
+                (name: "side_tank", kind: "side_tank", place: (0.39, 0.56, 0.12)),
+                (name: "exhaust", kind: "exhaust", place: (-0.56, 0.50, 0.55)),
+                (name: "bumper_front", kind: "bumper_front", place: (0.0, 0.80, 1.98)),
+                (name: "bumper_rear", kind: "bumper_rear", place: (0.0, 0.78, -2.70)),
+                (name: "cab_interior", kind: "cab_interior", place: (0.0, 0.0, 0.0)),
+                (name: "cab", kind: "cab", place: (0.0, 0.0, 0.0)),
+                (name: "front", kind: "front", place: (0.0, 0.0, 0.0)),
+                (name: "bed", kind: "bed", place: (0.0, 0.0, 0.0)),
+                (name: "step_left", kind: "step", place: (0.72, 0.50, 0.25), partner: "step_right"),
+                (name: "step_right", kind: "step", place: (-0.72, 0.50, 0.25), mirrored: true, partner: "step_left"),
+                (name: "mudguard_left", kind: "mudguard", place: (0.80, 0.45, -1.6), partner: "mudguard_right"),
+                (name: "mudguard_right", kind: "mudguard", place: (-0.80, 0.45, -1.6), mirrored: true, partner: "mudguard_left"),
+                (name: "mudflap_left", kind: "mudflap", place: (0.80, 0.60, -2.105), partner: "mudflap_right"),
+                (name: "mudflap_right", kind: "mudflap", place: (-0.80, 0.60, -2.105), mirrored: true, partner: "mudflap_left"),
+                (name: "front_axle", kind: "front_axle", place: (0.0, 0.45, 1.418)),
+                (name: "rear_axle", kind: "rear_axle", place: (0.0, 0.45, -1.6)),
+            ],
+        ),
+        // ---- what is fixed to the frame -------------------------------------------------------
+        (
+            name: "powertrain",
+            display_name: "Engine and gearbox",
+            fits: "powertrain",
+            mass: 320.0, // estimate
+            strength: 200000.0, // estimate
+            boxes: [
+                (center: (0.0, 0.35, 1.26), half_extents: (0.29, 0.34, 0.39)),
+                (center: (0.0, 0.14, 0.335), half_extents: (0.17, 0.20, 0.505)),
+            ],
+            job: engine((max_torque: 9600.0, top_speed: 850.0, thirst: 1.0)),
+            models: [(file: "models/truck/powertrain.glb")],
+        ),
+        (
+            name: "side_tank",
+            display_name: "Fuel tank",
+            fits: "side_tank",
+            mass: 65.0, // estimate, with its fuel
+            strength: 18000.0, // estimate
+            boxes: [(center: (0.145, -0.01, 0.0), half_extents: (0.145, 0.13, 0.28))],
+            // Thirty minutes at full throttle, driving four wheels.
+            job: tank(fuel: 276480.0),
+            models: [(file: "models/truck/side_tank.glb")],
+        ),
+        (
+            name: "exhaust",
+            display_name: "Exhaust",
+            fits: "exhaust",
+            mass: 14.0, // estimate
+            strength: 4000.0, // estimate
+            boxes: [
+                (center: (0.0, 0.0, -0.46), half_extents: (0.075, 0.075, 0.24)),
+                (center: (0.0, 0.0, -0.11), half_extents: (0.025, 0.026, 0.11)),
+                (center: (-0.01, 0.0, -0.826), half_extents: (0.035, 0.026, 0.126)),
+            ],
+            job: trim,
+            models: [(file: "models/truck/exhaust.glb")],
+        ),
+        (
+            name: "bumper_front",
+            display_name: "Front bumper",
+            fits: "bumper_front",
+            mass: 40.0, // estimate
+            strength: 250000.0, // estimate
+            boxes: [
+                (center: (0.0, 0.0, 0.05), half_extents: (0.96, 0.09, 0.05)),
+                (center: (0.36, 0.0, -0.02), half_extents: (0.045, 0.065, 0.05)),
+                (center: (-0.36, 0.0, -0.02), half_extents: (0.045, 0.065, 0.05)),
+                (center: (0.62, -0.03, 0.15), half_extents: (0.02, 0.035, 0.05)),
+                (center: (-0.62, -0.03, 0.15), half_extents: (0.02, 0.035, 0.05)),
+            ],
+            job: structure,
+            models: [(file: "models/truck/bumper_front.glb")],
+        ),
+        (
+            name: "bumper_rear",
+            display_name: "Rear bumper",
+            fits: "bumper_rear",
+            mass: 55.0, // estimate
+            strength: 200000.0, // estimate
+            boxes: [
+                (center: (0.0, 0.0, -0.04), half_extents: (0.89, 0.07, 0.04)),
+                (center: (0.36, 0.0, 0.03), half_extents: (0.04, 0.055, 0.045)),
+                (center: (-0.36, 0.0, 0.03), half_extents: (0.04, 0.055, 0.045)),
+                (center: (0.0, -0.015, -0.14), half_extents: (0.032, 0.035, 0.06)),
+            ],
+            job: structure,
+            models: [(file: "models/truck/bumper_rear.glb")],
+        ),
+        (
+            name: "cab_interior",
+            display_name: "Cab interior",
+            fits: "cab_interior",
+            mass: 85.0, // estimate
+            strength: 45000.0, // estimate
+            boxes: [
+                (center: (0.0, 0.66, 0.25), half_extents: (0.81, 0.015, 0.66)),
+                (center: (0.0, 0.78, 0.30), half_extents: (0.17, 0.11, 0.55)),
+                (center: (0.0, 0.78, -0.08), half_extents: (0.63, 0.11, 0.23)),
+                (center: (0.0, 1.27, 0.88), half_extents: (0.80, 0.22, 0.18)),
+            ],
+            job: trim,
+            models: [(file: "models/truck/cab_interior.glb")],
+            points: [
+                (name: "seat_left", kind: "seat", place: (0.40, 0.89, -0.10), partner: "seat_right"),
+                (name: "seat_right", kind: "seat", place: (-0.40, 0.89, -0.10), mirrored: true, partner: "seat_left"),
+                (name: "steering_wheel", kind: "steering_wheel", place: (0.38, 1.30, 0.50)),
+            ],
+        ),
+        (
+            name: "cab",
+            display_name: "Cab",
+            fits: "cab",
+            mass: 250.0, // estimate
+            strength: 80000.0, // estimate
+            boxes: [
+                (center: (0.0, 1.04, 0.245), half_extents: (0.90, 0.46, 0.685)),
+                (center: (0.0, 1.845, 0.20), half_extents: (0.86, 0.345, 0.62)),
+            ],
+            job: structure,
+            models: [(file: "models/truck/cab_scripted.glb")],
+            points: [
+                (name: "mirror_left", kind: "mirror", place: (0.88, 1.42, 0.80), partner: "mirror_right"),
+                (name: "mirror_right", kind: "mirror", place: (-0.88, 1.42, 0.80), mirrored: true, partner: "mirror_left"),
+            ],
+        ),
+        (
+            name: "front",
+            display_name: "Front end",
+            fits: "front",
+            mass: 95.0, // estimate
+            strength: 30000.0, // estimate
+            boxes: [
+                (center: (0.0, 1.265, 1.47), half_extents: (0.70, 0.13, 0.485)),
+                (center: (0.0, 0.96, 1.92), half_extents: (0.80, 0.20, 0.04)),
+                (center: (0.83, 1.04, 1.38), half_extents: (0.11, 0.09, 0.51)),
+                (center: (-0.83, 1.04, 1.38), half_extents: (0.11, 0.09, 0.51)),
+                (center: (0.62, 0.82, 0.89), half_extents: (0.32, 0.13, 0.03)),
+                (center: (-0.62, 0.82, 0.89), half_extents: (0.32, 0.13, 0.03)),
+            ],
+            job: structure,
+            models: [(file: "models/truck/front_scripted.glb")],
+        ),
+        (
+            name: "bed",
+            display_name: "Cargo bed",
+            fits: "bed",
+            mass: 380.0, // estimate
+            strength: 75000.0, // estimate
+            boxes: [
+                (center: (0.0, 1.04, -1.64), half_extents: (0.86, 0.04, 1.05)),
+                (center: (0.88, 1.25, -1.64), half_extents: (0.03, 0.25, 1.07)),
+                (center: (-0.88, 1.25, -1.64), half_extents: (0.03, 0.25, 1.07)),
+                (center: (0.0, 1.25, -2.715), half_extents: (0.86, 0.25, 0.03)),
+                (center: (0.0, 1.25, -0.565), half_extents: (0.86, 0.25, 0.03)),
+                (center: (0.0, 2.11, -0.525), half_extents: (0.86, 0.02, 0.02)),
+                (center: (0.86, 1.80, -0.53), half_extents: (0.02, 0.33, 0.02)),
+                (center: (-0.86, 1.80, -0.53), half_extents: (0.02, 0.33, 0.02)),
+            ],
+            job: structure,
+            models: [(file: "models/truck/bed_scripted.glb")],
+        ),
+        (
+            name: "step",
+            display_name: "Step",
+            fits: "step",
+            mass: 7.0, // estimate
+            strength: 2500.0, // estimate
+            boxes: [
+                (center: (0.24, 0.0, 0.0), half_extents: (0.10, 0.015, 0.31)),
+                (center: (-0.09, 0.04, 0.0), half_extents: (0.23, 0.02, 0.21)),
+            ],
+            job: trim,
+            models: [(file: "models/truck/step.glb")],
+        ),
+        (
+            name: "mudguard",
+            display_name: "Mudguard",
+            fits: "mudguard",
+            mass: 6.0, // estimate
+            strength: 2000.0, // estimate
+            boxes: [
+                (center: (0.0, 0.50, 0.0), half_extents: (0.13, 0.027, 0.30)),
+                (center: (0.0, 0.33, 0.42), half_extents: (0.13, 0.15, 0.075)),
+                (center: (0.0, 0.33, -0.42), half_extents: (0.13, 0.15, 0.075)),
+                (center: (-0.28, 0.345, 0.40), half_extents: (0.16, 0.015, 0.02)),
+                (center: (-0.28, 0.345, -0.40), half_extents: (0.16, 0.015, 0.02)),
+            ],
+            job: trim,
+            models: [(file: "models/truck/mudguard.glb")],
+        ),
+        (
+            name: "mudflap",
+            display_name: "Mudflap",
+            fits: "mudflap",
+            mass: 3.0, // estimate
+            strength: 800.0, // estimate
+            boxes: [(center: (0.0, -0.1625, 0.0), half_extents: (0.135, 0.1775, 0.010))],
+            job: trim,
+            models: [(file: "models/truck/mudflap.glb")],
+        ),
+        // ---- in and on the cab ----------------------------------------------------------------
+        (
+            name: "seat",
+            display_name: "Seat",
+            fits: "seat",
+            mass: 16.0, // estimate
+            strength: 9000.0, // estimate
+            boxes: [
+                (center: (0.0, 0.10, 0.0), half_extents: (0.235, 0.10, 0.235)),
+                (center: (0.0, 0.36, -0.16), half_extents: (0.235, 0.16, 0.08)),
+            ],
+            job: trim,
+            models: [(file: "models/truck/kit_seat.glb", turn: (x: 90.0), scale: 1.4)],
+        ),
+        (
+            name: "steering_wheel",
+            display_name: "Steering wheel",
+            fits: "steering_wheel",
+            mass: 4.0, // estimate
+            strength: 2000.0, // estimate
+            boxes: [(center: (0.0, 0.0, 0.0), half_extents: (0.198, 0.18, 0.11))],
+            job: trim,
+            models: [(file: "models/parts/steering_wheel.glb", turn: (x: -61.0))],
+        ),
+        (
+            name: "mirror",
+            display_name: "Mirror",
+            fits: "mirror",
+            mass: 2.0, // estimate
+            strength: 600.0, // estimate
+            boxes: [
+                (center: (0.21, 0.13, 0.02), half_extents: (0.08, 0.125, 0.022)),
+                (center: (0.075, 0.02, 0.01), half_extents: (0.075, 0.03, 0.02)),
+                (center: (0.075, 0.24, 0.01), half_extents: (0.075, 0.03, 0.02)),
+            ],
+            job: trim,
+            models: [(file: "models/truck/mirror.glb")],
+        ),
+        // ---- the running gear -----------------------------------------------------------------
+        // The axle's model is the rear one's. The front one's is turned to put its drive at the back.
+        (
+            name: "front_axle",
+            display_name: "Front axle",
+            fits: "front_axle",
+            mass: 112.0, // estimate
+            strength: 350000.0, // estimate
+            boxes: [
+                (center: (0.0, 0.0, 0.0), half_extents: (0.62, 0.045, 0.045)),
+                (center: (0.0, 0.0, 0.0), half_extents: (0.17, 0.15, 0.15)),
+                (center: (0.0, 0.0, -0.19), half_extents: (0.075, 0.074, 0.056)),
+                (center: (0.67, 0.0, 0.0), half_extents: (0.07, 0.16, 0.16)),
+                (center: (-0.67, 0.0, 0.0), half_extents: (0.07, 0.16, 0.16)),
+            ],
+            job: axle(steers: true),
+            models: [(file: "models/truck/axle.glb", turn: (y: 180.0), moves: axle)],
+            points: [
+                (name: "hub_left", kind: "hub", place: (0.8, 0.0, 0.0), partner: "hub_right"),
+                (name: "hub_right", kind: "hub", place: (-0.8, 0.0, 0.0), turn: (y: 180.0), partner: "hub_left"),
+                (name: "spring_left", kind: "spring", place: (0.415, 0.085, 0.0), partner: "spring_right"),
+                (name: "spring_right", kind: "spring", place: (-0.415, 0.085, 0.0), partner: "spring_left"),
+                (name: "shock_left", kind: "shock", place: (0.52, -0.02, -0.12), partner: "shock_right"),
+                (name: "shock_right", kind: "shock", place: (-0.52, -0.02, -0.12), partner: "shock_left"),
+                (name: "pinion", kind: "front_shaft", place: (0.0, 0.02, -0.26)),
+            ],
+        ),
+        (
+            name: "rear_axle",
+            display_name: "Rear axle",
+            fits: "rear_axle",
+            mass: 134.0, // estimate
+            strength: 350000.0, // estimate
+            boxes: [
+                (center: (0.0, 0.0, 0.0), half_extents: (0.62, 0.045, 0.045)),
+                (center: (0.0, 0.0, 0.0), half_extents: (0.17, 0.15, 0.15)),
+                (center: (0.0, 0.0, 0.19), half_extents: (0.075, 0.074, 0.056)),
+                (center: (0.67, 0.0, 0.0), half_extents: (0.07, 0.16, 0.16)),
+                (center: (-0.67, 0.0, 0.0), half_extents: (0.07, 0.16, 0.16)),
+            ],
+            job: axle(steers: false),
+            models: [(file: "models/truck/axle.glb", moves: axle)],
+            points: [
+                (name: "hub_left", kind: "hub", place: (0.8, 0.0, 0.0), partner: "hub_right"),
+                (name: "hub_right", kind: "hub", place: (-0.8, 0.0, 0.0), turn: (y: 180.0), partner: "hub_left"),
+                (name: "spring_left", kind: "spring", place: (0.415, 0.085, 0.0), partner: "spring_right"),
+                (name: "spring_right", kind: "spring", place: (-0.415, 0.085, 0.0), partner: "spring_left"),
+                (name: "shock_left", kind: "shock", place: (0.52, -0.02, 0.12), turn: (y: 180.0), partner: "shock_right"),
+                (name: "shock_right", kind: "shock", place: (-0.52, -0.02, 0.12), turn: (y: 180.0), partner: "shock_left"),
+                (name: "pinion", kind: "rear_shaft", place: (0.0, 0.02, 0.26), turn: (y: 180.0)),
+            ],
+        ),
+        (
+            name: "wheel",
+            display_name: "Wheel",
+            fits: "hub",
+            mass: 75.0,
+            strength: 80000.0, // estimate
+            boxes: [(center: (0.0, 0.0, 0.0), half_extents: (0.124, 0.45, 0.45))],
+            job: wheel((
+                rim_radius: 0.2475,
+                tire: (profile: 0.2025, grip_scale: 1.35, slip_long: 4.5, slip_lat: 3.5, stiffness: 50000.0),
+                shear_speed: 8.0, // estimate
+            )),
+            models: [(file: "models/truck/wheel.glb", moves: wheel)],
+        ),
+        // A leaf spring sits on its axle and is held to the frame by its ends, 0.125 m higher.
+        (
+            name: "leaf_spring",
+            display_name: "Leaf spring",
+            fits: "spring",
+            mass: 20.0, // estimate
+            boxes: [(center: (0.0, 0.035, 0.0), half_extents: (0.043, 0.10, 0.48))],
+            job: spring((rest_length: 0.105, travel: 0.075, rigid: false)),
+            models: [(
+                file: "models/truck/leaf_spring.glb",
+                moves: between(axle: (0.0, 0.0, 0.0), body: (0.0, 0.125, 0.0), fit: squashed),
+            )],
+        ),
+        // A shock absorber's two halves slide apart: one is fixed to the axle and one to the frame.
+        (
+            name: "shock",
+            display_name: "Shock absorber",
+            fits: "shock",
+            mass: 4.0, // estimate
+            boxes: [(center: (0.0, 0.215, -0.04), half_extents: (0.032, 0.215, 0.06))],
+            job: trim,
+            models: [
+                (
+                    file: "models/truck/shock.glb",
+                    mesh: 0,
+                    moves: between(axle: (0.0, 0.0, 0.0), body: (0.0, 0.43, -0.08), fit: leaning(axle)),
+                ),
+                (
+                    file: "models/truck/shock.glb",
+                    mesh: 1,
+                    moves: between(axle: (0.0, 0.0, 0.0), body: (0.0, 0.43, -0.08), fit: leaning(body)),
+                ),
+            ],
+        ),
+        // A drive shaft runs from the gearbox, which is part of the body, to its axle.
+        (
+            name: "front_shaft",
+            display_name: "Front drive shaft",
+            fits: "front_shaft",
+            mass: 14.0, // estimate
+            boxes: [(center: (0.0, 0.075, -0.404), half_extents: (0.04, 0.115, 0.404))],
+            job: shaft,
+            models: [(
+                file: "models/truck/drive_shaft.glb",
+                moves: between(axle: (0.0, 0.0, 0.0), body: (0.0, 0.15, -0.808), fit: stretched),
+            )],
+        ),
+        (
+            name: "rear_shaft",
+            display_name: "Rear drive shaft",
+            fits: "rear_shaft",
+            mass: 18.0, // estimate
+            boxes: [(center: (0.0, 0.075, -0.645), half_extents: (0.04, 0.115, 0.645))],
+            job: shaft,
+            models: [(
+                file: "models/truck/drive_shaft.glb",
+                moves: between(axle: (0.0, 0.0, 0.0), body: (0.0, 0.15, -1.29), fit: stretched),
+            )],
+        ),
+    ],
+)

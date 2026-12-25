@@ -18,7 +18,7 @@ use sounding_sim::fluid::FluidMedium;
 use sounding_sim::launch::LaunchPad;
 use sounding_sim::medium::max_cross_section;
 use sounding_sim::powertrain::RoverPowertrain;
-use sounding_sim::rover::{assemble_rover, Rover, RoverAssembly};
+use sounding_sim::rover::{assemble_rover, Rover, RoverAssembly, Wheel};
 use sounding_sim::voxel::VoxelCraft;
 use sounding_sim::warp::safe_substep_dt;
 
@@ -70,6 +70,8 @@ pub(super) struct RoverState {
     pub(super) com: DVec3,
     /// Accumulated wheel spin angle (rad) per wheel, for the rolling-wheel render.
     pub(super) spin_angle: Vec<f64>,
+    /// The vehicle part each wheel came from, if it did (WI 3631).
+    pub(super) wheel_parts: Vec<Option<u32>>,
     /// Whether a contact episode is open, and its peak closing speed so far (WI 618 diagnostic) —
     /// used to emit a "survived" report when a notable but non-shearing episode ends.
     pub(super) episode: Option<(f64, ImpactReport)>,
@@ -97,6 +99,15 @@ pub(super) struct RoverState {
     pub(super) view_radius: f64,
     /// Its contact with the pad obstacles ([`rover_obstacle_contact`]).
     obstacle_contact: ContactParams,
+}
+
+impl RoverState {
+    /// The wheels to draw as plain tyres with spokes, by index. One that came from a vehicle part is drawn
+    /// as that part (WI 3631).
+    pub(super) fn plain_wheels(&self) -> impl Iterator<Item = (usize, &Wheel)> {
+        let wheels = self.rover.wheels.iter().enumerate();
+        wheels.filter(|(i, _)| self.wheel_parts[*i].is_none())
+    }
 }
 
 impl RoverState {
@@ -272,6 +283,7 @@ impl WorkshopWorld {
             record: 0,
             com,
             spin_angle,
+            wheel_parts: asm.wheel_parts,
             episode: None,
             episode_reported: false,
             last_impact: None,

@@ -36,15 +36,25 @@ pub struct Fixture {
 /// The first candidate that **exists** decides: a parse/validation failure there is
 /// surfaced, not skipped — a present-but-broken file should be fixed, not shadowed.
 fn resolve_in(arg: &str, dirs: &[&Path]) -> Result<Fixture, String> {
+    load(&find_in(arg, dirs)?)
+}
+
+fn find_in(arg: &str, dirs: &[&Path]) -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = vec![PathBuf::from(arg)];
     let slug = slugify(arg);
     for dir in dirs {
         candidates.push(dir.join(format!("{slug}.json")));
     }
-    let Some(path) = candidates.iter().find(|p| p.is_file()) else {
-        let tried: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
-        return Err(format!("not found (tried: {})", tried.join(", ")));
-    };
+    match candidates.iter().find(|p| p.is_file()) {
+        Some(path) => Ok(path.clone()),
+        None => {
+            let tried: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
+            Err(format!("not found (tried: {})", tried.join(", ")))
+        }
+    }
+}
+
+fn load(path: &Path) -> Result<Fixture, String> {
     let craft = library::load_craft(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if craft.mass_properties().is_none() {
         return Err(format!("{}: craft is empty", path.display()));
@@ -52,7 +62,7 @@ fn resolve_in(arg: &str, dirs: &[&Path]) -> Result<Fixture, String> {
     let name = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| arg.to_string());
+        .unwrap_or_default();
     Ok(Fixture { name, craft })
 }
 
@@ -70,6 +80,13 @@ pub fn fixture_arg(position: usize) -> Option<Fixture> {
         Ok(f) => Some(f),
         Err(e) => panic!("craft fixture `{arg}`: {e}"),
     }
+}
+
+/// The craft `arg` names, resolved as [`fixture_arg`]'s are, with the name the craft library lists it by.
+pub fn named_craft(arg: &str) -> Result<(String, VoxelCraft), String> {
+    let path = find_in(arg, &FIXTURE_DIRS.map(Path::new))?;
+    let Fixture { name, craft } = load(&path)?;
+    Ok((library::craft_name(&path).unwrap_or(name), craft))
 }
 
 /// The slot's display name for HUD lines and logs.

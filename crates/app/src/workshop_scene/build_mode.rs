@@ -3,6 +3,8 @@
 use bevy::math::DVec3;
 use bevy::prelude::*;
 
+use sounding_sim::voxel::VoxelCraft;
+
 use crate::build::{self, BuildEntity, BuildHud, BuildMesh};
 use crate::editor::{material_label, Brush, EditorState};
 use crate::gamepad::GamepadMap;
@@ -106,10 +108,11 @@ pub(super) fn update_build_hud(
         } else {
             "solid"
         };
+        let vehicle = vehicle_line(&editor.craft);
         // Shape read-out (WI 833): form · orientation (auto = context default) · fill.
         let shape = crate::editor::shape_hud_label(&editor);
         text.0 = format!(
-            "workshop · BUILD\nbrush:   {brush}\nshape:   {shape}\nplace:   {mode} [T]\nvoxels:  {}\npanels:  {}\ndevices: {}\nwheels:  {}\nmass:    {mass:.0} kg\nmotor:   {} ({:.0} N·m, top {:.0}) [M]{pad}",
+            "workshop · BUILD\nbrush:   {brush}\nshape:   {shape}\nplace:   {mode} [T]\nvoxels:  {}\npanels:  {}\ndevices: {}\nwheels:  {}{vehicle}\nmass:    {mass:.0} kg\nmotor:   {} ({:.0} N·m, top {:.0}) [M]{pad}",
             editor.craft.voxels.len(),
             editor.craft.face_panels.len(),
             editor.craft.devices.len(),
@@ -119,6 +122,16 @@ pub(super) fn update_build_hud(
             m.top_speed,
         );
     }
+}
+
+/// The read-out's line for the craft's vehicle parts, if it has any (WI 3631).
+pub(super) fn vehicle_line(craft: &VoxelCraft) -> String {
+    let parts = &craft.vehicle_parts;
+    if parts.is_empty() {
+        return String::new();
+    }
+    let wheels = parts.iter().filter(|p| p.is_wheel()).count();
+    format!("\nvehicle: {} parts, {wheels} wheels", parts.len())
 }
 
 /// Rebuilds the **solid** Build meshes when the lattice changes (WI 612): the hull via the skin
@@ -133,7 +146,12 @@ pub(super) fn sync_build_meshes(
     existing: Query<Entity, With<BuildMesh>>,
 ) {
     // Rebuild on edit, and whenever the meshes are missing (e.g. after re-entering Build).
-    if !editor.is_changed() && !existing.is_empty() {
+    let c = &editor.craft;
+    let none_to_draw = c.voxels.is_empty()
+        && c.face_panels.is_empty()
+        && c.devices.is_empty()
+        && c.parts.is_empty();
+    if !editor.is_changed() && (none_to_draw || !existing.is_empty()) {
         return;
     }
     for e in &existing {

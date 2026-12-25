@@ -1,53 +1,41 @@
-//! A truck made of separate part files, drawn over a rover (`-- truck`, WI 3623).
+//! A truck built from vehicle parts, on bumpy ground (`-- truck`, WIs 3623, 3631).
 //!
-//! The rover core drives as it does in `-- rover`: a voxel chassis and four wheel stations, with the
-//! same powertrain, steering and brakes. The voxels are not drawn. The truck's parts are drawn in their
-//! place, mounted by `assets/models/truck/truck.json`, and the running gear is placed from the simulated
-//! wheels in each frame ([`Truck::pose`]): the rover's four wheels move on their own, and the truck has
-//! solid axles, so each axle is drawn through its two hubs.
-//!
-//! **Truck axes:** metres from the ground under the truck's middle, +X left, +Y up, +Z forward. The part
-//! files use them as they are, without the correction the mechanical kit needs
-//! ([`crate::parts::part_up_correction`]).
+//! It drives and draws the shipped craft [`BLUEPRINT`], which the workshop also opens. The rover core
+//! drives it as it does in `-- rover`, and [`crate::vehicle_render`] places its parts from the simulated
+//! wheels in each frame.
 //!
 //! Controls: `W`/`S` throttle and reverse · `A`/`D` steer · `Space` brake · `P` pause · middle-drag and
 //! wheel look round. `-- truck demo` drives itself through [`demo_controls`].
 
+use std::path::Path;
+
 use bevy::asset::RenderAssetUsages;
-use bevy::gltf::GltfAssetLabel;
 use bevy::math::{Affine2, DQuat, DVec3};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
-use serde::Deserialize;
 
+use sounding_sim::library;
 use sounding_sim::powertrain::RoverPowertrain;
 use sounding_sim::rover::{assemble_rover, Rover, SUBSTEP_DT};
 use sounding_sim::sim::SimClock;
 use sounding_sim::telemetry::RoverTelemetry;
 use sounding_sim::terrain::Terrain;
-use sounding_sim::voxel::{Material, Part, PartKind, SuspensionSpec, Voxel, VoxelCraft};
+use sounding_sim::voxel::VoxelCraft;
 
 use crate::bus::GroundedRover;
-use crate::editor::WheelPreset;
 use crate::rover_scene::{
     MAX_SUBSTEPS, ROVER_BRAKE_PER_KG, ROVER_GRAVITY, ROVER_STEER, STEER_RATE, STEER_SPEED_REF,
 };
 use crate::scene_cam::{orbit_follow_input, orbit_offset, OrbitFollowCam};
+use crate::vehicle_render::{
+    fill_meshes, load_catalogue_or_stop, Piece, Placer, RunningGear, VehicleDrawer, VehicleParts,
+    VehicleRoot,
+};
 use crate::voxel_skin::load_repeat;
 
-/// Where the parts mount and how the running gear is laid out, as the truck's own project writes it.
-const LAYOUT: &str = include_str!("../assets/models/truck/truck.json");
-
-/// Voxel cell size (m). An off-road wheel station at this size has the truck's wheel radius.
-const CELL: f64 = 0.3;
-/// Mass (kg) of the chassis voxels, the cab voxels, and each wheel's rim and tyre.
-const CHASSIS_MASS: f64 = 1_800.0;
-const CAB_MASS: f64 = 300.0;
-const RIM_MASS: f64 = 35.0;
-const TIRE_MASS: f64 = 40.0;
-/// How far below its mount a wheel's axle sits when the truck stands still (m).
-const STANDING_DROP: f64 = 0.079;
+/// The shipped craft it drives, in the content folder.
+const BLUEPRINT: &str = "blueprints/truck.json";
 
 /// Seconds the demo stands still before it drives, while the parts load.
 const DEMO_START: f64 = 5.0;
@@ -62,109 +50,6 @@ const GROUND_TILE: f64 = 3.5;
 
 const SKY: Color = Color::srgb(0.62, 0.70, 0.78);
 
-#[derive(Deserialize)]
-struct Layout {
-    axles: Axles,
-    hull: Vec<HullBox>,
-    springs: Springs,
-    shocks: Shocks,
-    outputs: Outputs,
-    parts: Vec<PartEntry>,
-}
-
-#[derive(Deserialize)]
-struct Axles {
-    front: f32,
-    rear: f32,
-    hub_height: f32,
-    track: f32,
-}
-
-/// A box as `[forward, left, up]`: its size, and its centre.
-#[derive(Deserialize)]
-struct HullBox {
-    size: [f64; 3],
-    at: [f64; 3],
-}
-
-#[derive(Deserialize)]
-struct Springs {
-    side: f32,
-    eye_height: f32,
-    drop: f32,
-}
-
-#[derive(Deserialize)]
-struct Shocks {
-    side: f32,
-    axle_forward: f32,
-    axle_height: f32,
-    frame_forward: f32,
-    frame_height: f32,
-}
-
-#[derive(Deserialize)]
-struct Outputs {
-    front: f32,
-    rear: f32,
-    height: f32,
-    pinion_forward: f32,
-    pinion_height: f32,
-}
-
-#[derive(Deserialize)]
-struct PartEntry {
-    name: String,
-    /// The file to use in place of `name`'s, for a part with two models.
-    scripted: Option<String>,
-    at: [f64; 3],
-    /// Degrees about the truck's left.
-    #[serde(default)]
-    rotate: f32,
-    #[serde(default = "one")]
-    scale: f32,
-    #[serde(default)]
-    both_sides: bool,
-}
-
-fn one() -> f32 {
-    1.0
-}
-
-/// `[forward, left, up]` in the truck's axes.
-fn place(v: [f64; 3]) -> DVec3 {
-    DVec3::new(v[1], v[2], v[0])
-}
-
-/// A part's file. The steering wheel is the mechanical kit's, which the app already ships.
-fn part_path(name: &str) -> String {
-    match name {
-        "kit_steering_wheel" => "models/parts/steering_wheel.glb".to_owned(),
-        _ => format!("models/truck/{name}.glb"),
-    }
-}
-
-/// A part of the running gear, which moves with the wheels. A corner counts front left, front right,
-/// rear left, rear right; an end is 0 at the front.
-#[derive(Component, Clone, Copy, Debug)]
-enum Gear {
-    Wheel(usize),
-    Axle(usize),
-    Spring(usize),
-    ShockBody(usize),
-    ShockRod(usize),
-    Shaft(usize),
-}
-
-/// +1 for a corner on the left, -1 on the right.
-fn side(corner: usize) -> f32 {
-    if corner.is_multiple_of(2) {
-        1.0
-    } else {
-        -1.0
-    }
-}
-
 /// What the driver asks for.
 #[derive(Clone, Copy, Default)]
 struct Controls {
@@ -173,19 +58,21 @@ struct Controls {
     brake: bool,
 }
 
-/// The rover, the ground, and the layout the parts are drawn by.
+/// The craft, the rover it assembles into, and the ground.
 #[derive(Resource)]
 struct Truck {
-    layout: Layout,
+    craft: VoxelCraft,
     rover: Rover,
+    /// The vehicle part each wheel came from.
+    wheel_parts: Vec<Option<u32>>,
     drive: Vec<usize>,
     steer: Vec<usize>,
     powertrain: RoverPowertrain,
     terrain: Terrain,
-    /// The rover's centre of mass in the truck's axes.
+    /// The craft's centre of mass, in its own frame.
     com: DVec3,
     /// How far each wheel has turned (rad); the rover core keeps only the rate.
-    spin: [f64; 4],
+    spin: Vec<f64>,
     controls: Controls,
     steer_input: f64,
     accumulator: f64,
@@ -193,101 +80,37 @@ struct Truck {
     time: f64,
 }
 
-/// The rover's voxel craft over the layout's two hull boxes (the chassis, then the cab), and the point of
-/// the truck's axes at the lattice's origin.
-fn build_craft(layout: &Layout) -> (VoxelCraft, DVec3) {
-    let boxes = [CHASSIS_MASS, CAB_MASS].iter().zip(&layout.hull);
-    let chassis = &layout.hull[0];
-    let half = place(chassis.size) / 2.0;
-    let low = place(chassis.at) - half;
-    // Whole cells either side of the middle, so the craft balances left and right.
-    let origin = DVec3::new(-(half.x / CELL).ceil() * CELL, low.y, low.z);
-    let mut craft = VoxelCraft::new(CELL);
-    for (&mass, b) in boxes {
-        let centre = place(b.at) - origin;
-        let half = place(b.size) / 2.0;
-        let (a, z) = (
-            ((centre - half) / CELL).round().as_ivec3(),
-            ((centre + half) / CELL).round().as_ivec3(),
-        );
-        let mut cells = Vec::new();
-        for y in a.y..z.y {
-            for x in a.x..z.x {
-                for f in a.z..z.z {
-                    // A box more than one cell high is hollow, open to the box below.
-                    let wall = x == a.x || x == z.x - 1 || f == a.z || f == z.z - 1;
-                    if y == z.y - 1 || wall {
-                        cells.push(IVec3::new(x, y, f));
-                    }
-                }
-            }
-        }
-        let material = Material {
-            density: mass / (cells.len() as f64 * CELL.powi(3)),
-            ..Material::STEEL
-        };
-        craft
-            .voxels
-            .extend(cells.into_iter().map(|cell| Voxel { cell, material }));
-    }
-    let a = &layout.axles;
-    for corner in 0..4 {
-        let front = corner < 2;
-        let mount = DVec3::new(
-            (side(corner) * a.track) as f64,
-            a.hub_height as f64 + STANDING_DROP,
-            if front { a.front } else { a.rear } as f64,
-        ) - origin;
-        let kinds = [
-            (
-                RIM_MASS,
-                PartKind::Rim(WheelPreset::OffRoad.rim(CELL, front)),
-            ),
-            (TIRE_MASS, PartKind::Tire(WheelPreset::OffRoad.tire(CELL))),
-            (
-                0.0,
-                PartKind::Suspension(SuspensionSpec::for_cell_size(CELL)),
-            ),
-        ];
-        craft.parts.extend(kinds.map(|(mass, kind)| Part {
-            mount,
-            mass,
-            kind,
-            station: Some(corner as u32),
-        }));
-    }
-    (craft, origin)
+/// Loads the shipped truck.
+fn load_craft(content: &Path) -> Result<VoxelCraft, String> {
+    let path = content.join(BLUEPRINT);
+    library::load_craft(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl Truck {
-    /// The truck just above `terrain` at the world's origin, turned `heading` radians to the left.
-    fn new(terrain: Terrain, heading: f64) -> Self {
-        let layout: Layout = serde_json::from_str(LAYOUT).expect("truck.json fits the layout");
-        let (craft, origin) = build_craft(&layout);
-        let com = craft
-            .mass_properties()
-            .expect("the craft has voxels")
-            .center_of_mass
-            + origin;
+    /// The craft just above `terrain` at the world's origin, turned `heading` radians to the left. An
+    /// error if it is not a rover.
+    fn new(craft: VoxelCraft, terrain: Terrain, heading: f64) -> Result<Self, String> {
+        let com = craft.mass_properties().map(|mp| mp.center_of_mass);
+        let com = com.ok_or("the truck is empty")?;
         let spawn = DVec3::new(0.0, terrain.height(0.0, 0.0) + com.y + 0.1, 0.0);
-        let asm = assemble_rover(&craft, spawn, ROVER_GRAVITY)
-            .expect("the craft has four complete wheel stations");
+        let asm = assemble_rover(&craft, spawn, ROVER_GRAVITY).ok_or("the truck has no wheels")?;
         let mut rover = asm.rover;
         rover.body.orientation = DQuat::from_rotation_y(heading);
-        Self {
-            layout,
+        Ok(Self {
+            craft,
+            spin: vec![0.0; rover.wheels.len()],
             rover,
+            wheel_parts: asm.wheel_parts,
             drive: asm.drive,
             steer: asm.steer,
             powertrain: asm.powertrain,
             terrain,
             com,
-            spin: [0.0; 4],
             controls: Controls::default(),
             steer_input: 0.0,
             accumulator: 0.0,
             time: 0.0,
-        }
+        })
     }
 
     /// The scene's ground: bumps about as long as four wheelbases, so an axle climbs one while the
@@ -332,7 +155,7 @@ impl Truck {
         }
     }
 
-    /// The truck's axes in the world, drawn relative to the rover's centre of mass.
+    /// The craft's frame in the world, drawn relative to the rover's centre of mass.
     fn root(&self) -> Transform {
         let q = self.rover.body.orientation;
         Transform {
@@ -342,83 +165,14 @@ impl Truck {
         }
     }
 
-    /// Where a wheel's hub is, in the truck's axes. The axle drops along the world's up, not the truck's.
-    fn hub(&self, corner: usize) -> Vec3 {
-        let w = &self.rover.wheels[corner];
-        let down = self.rover.body.orientation.inverse() * (DVec3::NEG_Y * w.axle_drop);
-        (self.com + w.mount + down).as_vec3()
-    }
-
-    /// The middle of an axle and its turn, from the two hubs it runs through.
-    fn axle(&self, end: usize) -> (Vec3, Quat) {
-        let (left, right) = (self.hub(2 * end), self.hub(2 * end + 1));
-        let x = (left - right).normalize();
-        let y = Vec3::Z.cross(x).normalize();
-        let turn = Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y)));
-        ((left + right) / 2.0, turn)
-    }
-
-    /// Where a part of the running gear is drawn, in the truck's axes.
-    fn pose(&self, gear: Gear) -> Transform {
-        let l = &self.layout;
-        let ends = [l.axles.front, l.axles.rear];
-        let ways = [1.0, -1.0];
-        let about =
-            |turned: bool| Quat::from_rotation_y(if turned { std::f32::consts::PI } else { 0.0 });
-        match gear {
-            Gear::Wheel(c) => {
-                let (_, turn) = self.axle(c / 2);
-                let w = &self.rover.wheels[c];
-                Transform {
-                    translation: self.hub(c),
-                    rotation: turn
-                        * Quat::from_rotation_y((w.steer + w.steer_bias) as f32)
-                        * Quat::from_rotation_x(
-                            self.spin[c].rem_euclid(std::f64::consts::TAU) as f32
-                        )
-                        * about(side(c) < 0.0),
-                    scale: Vec3::ONE,
-                }
-            }
-            Gear::Axle(end) => {
-                let (middle, turn) = self.axle(end);
-                Transform::from_translation(middle).with_rotation(turn * about(end == 0))
-            }
-            Gear::Spring(c) => {
-                let (middle, turn) = self.axle(c / 2);
-                let seat = middle + turn * Vec3::new(side(c) * l.springs.side, 0.0, 0.0);
-                let eye = l.springs.eye_height;
-                Transform::from_xyz(side(c) * l.springs.side, eye, ends[c / 2]).with_scale(
-                    Vec3::new(1.0, ((eye - seat.y - 0.085) / l.springs.drop).max(0.1), 1.0),
-                )
-            }
-            Gear::ShockBody(c) | Gear::ShockRod(c) => {
-                let (middle, turn) = self.axle(c / 2);
-                let (s, way) = (&l.shocks, ways[c / 2]);
-                let x = side(c) * s.side;
-                let low = middle + turn * Vec3::new(x, s.axle_height, way * s.axle_forward);
-                let high = Vec3::new(x, s.frame_height, ends[c / 2] + way * s.frame_forward);
-                let lean = Quat::from_rotation_arc(Vec3::Y, (high - low).normalize());
-                let at = if matches!(gear, Gear::ShockBody(_)) {
-                    low
-                } else {
-                    high
-                };
-                Transform::from_translation(at).with_rotation(lean)
-            }
-            Gear::Shaft(end) => {
-                let (middle, turn) = self.axle(end);
-                let o = &l.outputs;
-                let from = Vec3::new(0.0, o.height, [o.front, o.rear][end]);
-                let to =
-                    middle + turn * Vec3::new(0.0, o.pinion_height, -ways[end] * o.pinion_forward);
-                Transform {
-                    translation: from,
-                    rotation: Quat::from_rotation_arc(Vec3::Z, (to - from).normalize()),
-                    scale: Vec3::new(1.0, 1.0, from.distance(to)),
-                }
-            }
-        }
+    fn gear(&self) -> RunningGear {
+        RunningGear::of(
+            &self.craft,
+            &self.rover,
+            self.com,
+            &self.wheel_parts,
+            &self.spin,
+        )
     }
 }
 
@@ -468,10 +222,6 @@ pub struct TruckScenePlugin {
 #[derive(Resource)]
 struct Demo(bool);
 
-/// The truck's axes, which every part hangs from.
-#[derive(Component)]
-struct TruckRoot;
-
 #[derive(Component)]
 struct GroundMesh;
 
@@ -480,7 +230,7 @@ struct Hud;
 
 impl Plugin for TruckScenePlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(Truck::new(Truck::ground(), 0.7))
+        app.init_resource::<VehicleParts>()
             .insert_resource(Demo(self.demo))
             .insert_resource(ClearColor(SKY))
             .insert_resource(OrbitFollowCam {
@@ -492,7 +242,10 @@ impl Plugin for TruckScenePlugin {
                 dist_min: 3.0,
                 dist_max: 40.0,
             })
-            .add_systems(Startup, setup)
+            .add_systems(
+                Startup,
+                (load_catalogue_or_stop, load_truck, setup, draw_truck).chain(),
+            )
             .add_systems(
                 Update,
                 (crate::pause::toggle_pause, crate::pause::step_scene)
@@ -505,6 +258,7 @@ impl Plugin for TruckScenePlugin {
                     drive_input,
                     step_truck,
                     publish_rover,
+                    fill_meshes,
                     pose_truck,
                     orbit_follow_input,
                     follow_camera,
@@ -515,6 +269,13 @@ impl Plugin for TruckScenePlugin {
             );
         crate::frame_order::order_frame_systems(app);
     }
+}
+
+/// Loads the truck, and stops the scene if it cannot.
+fn load_truck(mut commands: Commands, parts: Res<VehicleParts>) {
+    let truck =
+        load_craft(&parts.content).and_then(|craft| Truck::new(craft, Truck::ground(), 0.7));
+    commands.insert_resource(truck.unwrap_or_else(|e| panic!("{e}")));
 }
 
 fn setup(
@@ -582,59 +343,10 @@ fn setup(
         })),
         GroundMesh,
     ));
-    commands
-        .spawn((TruckRoot, truck.root(), Visibility::default()))
-        .with_children(|root| spawn_parts(root, &assets, &truck));
 }
 
-fn spawn_parts(root: &mut ChildSpawnerCommands, assets: &AssetServer, truck: &Truck) {
-    let scene = |name: &str| {
-        WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset(part_path(name))))
-    };
-    for p in &truck.layout.parts {
-        let file = p.scripted.as_deref().unwrap_or(&p.name);
-        let sides: &[f32] = if p.both_sides { &[1.0, -1.0] } else { &[1.0] };
-        for &s in sides {
-            root.spawn((
-                scene(file),
-                Transform {
-                    translation: place(p.at).as_vec3() * Vec3::new(s, 1.0, 1.0),
-                    rotation: Quat::from_rotation_x(p.rotate.to_radians()),
-                    scale: Vec3::new(s, 1.0, 1.0) * p.scale,
-                },
-            ));
-        }
-    }
-    for corner in 0..4 {
-        root.spawn((scene("wheel"), Gear::Wheel(corner), Transform::default()));
-        root.spawn((
-            scene("leaf_spring"),
-            Gear::Spring(corner),
-            Transform::default(),
-        ));
-        // The shock absorber's two halves move apart, so each is drawn on its own.
-        for (i, gear) in [Gear::ShockBody(corner), Gear::ShockRod(corner)]
-            .into_iter()
-            .enumerate()
-        {
-            let mesh = GltfAssetLabel::Primitive {
-                mesh: i,
-                primitive: 0,
-            };
-            root.spawn((
-                Mesh3d(assets.load(mesh.from_asset(part_path("shock")))),
-                MeshMaterial3d::<StandardMaterial>(
-                    assets.load(format!("{}#Material{i}/std", part_path("shock"))),
-                ),
-                gear,
-                Transform::default(),
-            ));
-        }
-    }
-    for end in 0..2 {
-        root.spawn((scene("axle"), Gear::Axle(end), Transform::default()));
-        root.spawn((scene("drive_shaft"), Gear::Shaft(end), Transform::default()));
-    }
+fn draw_truck(mut drawer: VehicleDrawer, truck: Res<Truck>) {
+    drawer.draw(&truck.craft, &truck.gear(), truck.root(), (), ());
 }
 
 /// The ground round the world's origin. The bumps repeat every wavelength, so the mesh follows the truck
@@ -699,15 +411,19 @@ fn publish_rover(truck: Res<Truck>, mut grounded: ResMut<GroundedRover>) {
 #[allow(clippy::type_complexity)]
 fn pose_truck(
     truck: Res<Truck>,
-    mut root: Query<&mut Transform, (With<TruckRoot>, Without<Gear>, Without<GroundMesh>)>,
-    mut gear: Query<(&Gear, &mut Transform), (Without<TruckRoot>, Without<GroundMesh>)>,
-    mut ground: Query<&mut Transform, (With<GroundMesh>, Without<TruckRoot>, Without<Gear>)>,
+    mut root: Query<&mut Transform, (With<VehicleRoot>, Without<Piece>, Without<GroundMesh>)>,
+    mut pieces: Query<(&Piece, &mut Transform), Without<GroundMesh>>,
+    mut ground: Query<&mut Transform, With<GroundMesh>>,
 ) {
     for mut tf in &mut root {
         *tf = truck.root();
     }
-    for (piece, mut tf) in &mut gear {
-        *tf = truck.pose(*piece);
+    let gear = truck.gear();
+    let placer = Placer::new(&truck.craft, &gear);
+    for (piece, mut tf) in &mut pieces {
+        if let Some(at) = placer.place(piece) {
+            *tf = at;
+        }
     }
     let at = truck.rover.body.position;
     let wavelength = truck.terrain.wavelength;

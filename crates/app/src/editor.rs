@@ -660,6 +660,8 @@ impl Plugin for EditorPlugin {
             .init_resource::<OrbitCam>()
             .init_resource::<crate::craft_library::CraftLibraryModal>()
             .init_resource::<crate::craft_library::CurrentCraftName>()
+            .init_resource::<crate::craft_library::CraftFolders>()
+            .add_message::<crate::craft_library::CraftLoaded>()
             .add_systems(Startup, setup_view)
             .add_systems(
                 Update,
@@ -684,6 +686,21 @@ pub(crate) struct OrbitCam {
     yaw: f32,
     pitch: f32,
     dist: f32,
+}
+
+/// The farthest [`OrbitCam`] goes from the craft (m).
+const FARTHEST: f32 = 80.0;
+
+impl OrbitCam {
+    /// Moves back to `dist` from the craft, or as far as it goes. Never nearer.
+    pub(crate) fn back_to(&mut self, dist: f32) {
+        self.dist = self.dist.max(dist.min(FARTHEST));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dist(&self) -> f32 {
+        self.dist
+    }
 }
 
 impl Default for OrbitCam {
@@ -743,7 +760,7 @@ pub(crate) fn orbit_camera(
         cam.dist = (cam.dist - dt * cam.dist * 1.5).max(0.2);
     }
     if keys.pressed(KeyCode::KeyC) {
-        cam.dist = (cam.dist + dt * 12.0).min(80.0);
+        cam.dist = (cam.dist + dt * 12.0).min(FARTHEST);
     }
     // Gamepad orbit (WI 617): right stick orbits (yaw/pitch), bumpers zoom; same clamps as the keys.
     // Yaw negated to match the Test/flight free-look convention (WI 665) — stick-right orbits right.
@@ -754,7 +771,7 @@ pub(crate) fn orbit_camera(
         cam.dist = (cam.dist - dt * cam.dist * 1.5).max(0.2);
     }
     if pad.zoom_out {
-        cam.dist = (cam.dist + dt * 12.0).min(80.0);
+        cam.dist = (cam.dist + dt * 12.0).min(FARTHEST);
     }
 
     // Frame the build: target its centre of mass so any cell size / build is centred.
@@ -1142,7 +1159,7 @@ pub(crate) fn mouse_orbit_input(
     }
     if scroll.delta.y != 0.0 {
         // Scale the zoom step with distance so it stays usable from 0.1 m builds out to large ones.
-        cam.dist = (cam.dist - scroll.delta.y * cam.dist * 0.1).clamp(0.2, 80.0);
+        cam.dist = (cam.dist - scroll.delta.y * cam.dist * 0.1).clamp(0.2, FARTHEST);
     }
 }
 

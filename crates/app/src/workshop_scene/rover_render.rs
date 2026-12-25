@@ -7,6 +7,7 @@ use sounding_sim::contact_surface::ContactSurface;
 use sounding_sim::rover::Wheel;
 
 use crate::parts::{device_face_normal, part_build_pose, part_face_normal, part_up_correction};
+use crate::vehicle_render::VehicleRoot;
 use crate::voxel_skin::{panel_render_pieces, pbr_material, skin_submeshes, VoxelSkin};
 
 use super::markers::{
@@ -192,7 +193,8 @@ pub(super) fn track_device_meshes(
 }
 
 /// On the first frame after a chassis fracture (WI 629), despawn the intact rover meshes (chassis /
-/// wheels / parts / devices) and spawn a skin mesh per debris fragment; obstacles and the ramp stay.
+/// wheels / parts / devices / vehicle parts) and spawn a skin mesh per debris fragment; obstacles and
+/// the ramp stay.
 #[allow(clippy::type_complexity)]
 pub(super) fn reconcile_rover_debris(
     mut commands: Commands,
@@ -208,6 +210,7 @@ pub(super) fn reconcile_rover_debris(
             With<RoverWheelMesh>,
             With<RoverPartMesh>,
             With<RoverDeviceMesh>,
+            With<VehicleRoot>,
         )>,
     >,
 ) {
@@ -351,7 +354,7 @@ pub(super) fn draw_rover(mut gizmos: Gizmos, world: Res<WorkshopWorld>) {
     // Spin spokes: a rotating cross on each tyre's outer face so the (rotationally symmetric) tyre
     // mesh visibly rolls.
     let up = body.orientation * DVec3::Y;
-    for (i, w) in rs.rover.wheels.iter().enumerate() {
+    for (i, w) in rs.plain_wheels() {
         // A sheared wheel has no tyre, so no spokes.
         if w.inert {
             continue;

@@ -113,7 +113,7 @@ fn wheeled_lattice_drives_as_a_rover() {
 }
 
 /// The default lattice with a wheel station at each corner.
-fn wheeled_lattice() -> VoxelCraft {
+pub(super) fn wheeled_lattice() -> VoxelCraft {
     use sounding_sim::voxel::{Part, PartKind, RimSpec, SuspensionSpec, TireSpec};
     let mut v = default_lattice();
     for (id, (x, z, steer)) in [(0, 0, false), (1, 0, false), (0, 1, true), (1, 1, true)]

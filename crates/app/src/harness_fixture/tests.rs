@@ -193,3 +193,19 @@ fn slot_names_fall_back_to_procedural() {
     };
     assert_eq!(slot_name(&Some(f)), "wedge-dart");
 }
+
+/// A craft opened by name (WI 3631) goes by the name in its document, not its file's.
+#[test]
+fn a_named_craft_has_the_name_the_library_lists_it_by() {
+    let path = shipped_blueprints_dir().join("truck.json");
+    let (name, craft) = named_craft(path.to_str().unwrap()).unwrap();
+    assert_eq!((name.as_str(), craft.vehicle_parts.len()), ("Truck", 37));
+}
+
+#[test]
+fn a_named_craft_that_is_not_there_says_where_it_looked() {
+    let e = named_craft("no-such-craft").unwrap_err();
+    let tried =
+        "no-such-craft, saves/crafts/no-such-craft.json, content/blueprints/no-such-craft.json";
+    assert!(e.contains(tried), "{e}");
+}

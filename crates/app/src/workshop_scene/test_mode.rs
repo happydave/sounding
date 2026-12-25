@@ -163,7 +163,7 @@ pub(super) fn enter_test(
             ..default()
         });
         if let Some(rs) = &world.rover {
-            for (i, w) in rs.rover.wheels.iter().enumerate() {
+            for (i, w) in rs.plain_wheels() {
                 let r = w.radius as f32;
                 commands.spawn((
                     Mesh3d(meshes.add(Mesh::from(Cylinder::new(r, r * 0.5)))),

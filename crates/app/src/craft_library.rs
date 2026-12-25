@@ -3,7 +3,7 @@
 //! Turns the single fixed-file quick-save into a **named library** of vehicles. The
 //! durable storage and discovery live headless in [`sounding_sim::library`]; this
 //! module is the Build-mode UI over it: a modal that is either a **naming** prompt
-//! (type a name, save) or a **browser** (pick a saved vehicle, load it into Build).
+//! (type a name, save) or a **browser** (pick a saved or shipped vehicle, load it into Build).
 //!
 //! While the modal is open it owns input — the build systems guard on
 //! [`CraftLibraryModal::is_open`] and skip a frame so typing/selecting never also
@@ -16,7 +16,7 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
 use sounding_sim::library::{self, CraftEntry};
-use std::path::Path;
+use std::path::PathBuf;
 
 use crate::editor::EditorState;
 
@@ -39,7 +39,7 @@ pub enum CraftLibraryModal {
     Naming { buffer: String, rejected: bool },
     /// Load browser: the discovered vehicles and the highlighted index.
     Browsing {
-        entries: Vec<CraftEntry>,
+        entries: Vec<ListedCraft>,
         selected: usize,
     },
 }
@@ -62,14 +62,51 @@ impl Default for CurrentCraftName {
     }
 }
 
+/// Where the library keeps its crafts, and where the shipped ones are (WI 3631).
+#[derive(Resource)]
+pub struct CraftFolders {
+    pub saves: PathBuf,
+    /// The folder of the shipped crafts, for a scene that lists them.
+    pub shipped: Option<PathBuf>,
+}
+
+impl Default for CraftFolders {
+    fn default() -> Self {
+        Self {
+            saves: SAVES_DIR.into(),
+            shipped: None,
+        }
+    }
+}
+
+impl CraftFolders {
+    /// The saved crafts, then the shipped ones, each by name.
+    fn list(&self) -> Vec<ListedCraft> {
+        let of = |dir: &PathBuf, shipped| {
+            let crafts = library::list_crafts(dir).into_iter();
+            crafts.map(move |entry| ListedCraft { entry, shipped })
+        };
+        let saved = of(&self.saves, false);
+        let shipped = self.shipped.iter().flat_map(|dir| of(dir, true));
+        saved.chain(shipped).collect()
+    }
+}
+
+/// A craft in the load list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedCraft {
+    pub entry: CraftEntry,
+    pub shipped: bool,
+}
+
+/// A craft was loaded from the library into Build.
+#[derive(Message)]
+pub struct CraftLoaded;
+
 /// Marker for the centered modal overlay text node (spawned in Build, despawned on exit
 /// via `BuildEntity`).
 #[derive(Component)]
 pub struct CraftLibraryHud;
-
-fn saves_dir() -> &'static Path {
-    Path::new(SAVES_DIR)
-}
 
 /// Opens the library modal from Build: `K` → naming prompt (seeded with the current
 /// name), `O` → load browser (scans the library). Only fires while `Closed`; the build
@@ -84,6 +121,8 @@ pub fn craft_library_input(
     mut current: ResMut<CurrentCraftName>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut typed: MessageReader<KeyboardInput>,
+    folders: Res<CraftFolders>,
+    mut loaded: MessageWriter<CraftLoaded>,
 ) {
     match &mut *modal {
         CraftLibraryModal::Closed => {
@@ -97,7 +136,7 @@ pub fn craft_library_input(
                 };
             } else if keys.just_pressed(KeyCode::KeyO) {
                 *modal = CraftLibraryModal::Browsing {
-                    entries: library::list_crafts(saves_dir()),
+                    entries: folders.list(),
                     selected: 0,
                 };
             }
@@ -140,7 +179,7 @@ pub fn craft_library_input(
                         keys.clear_just_pressed(KeyCode::Enter);
                         if library::is_valid_name(buffer) {
                             let name = buffer.trim();
-                            match library::save_craft(saves_dir(), name, &state.craft) {
+                            match library::save_craft(&folders.saves, name, &state.craft) {
                                 Ok(path) => {
                                     info!("saved craft \"{name}\" to {}", path.display());
                                     current.0 = name.to_string();
@@ -182,7 +221,7 @@ pub fn craft_library_input(
             if keys.just_pressed(KeyCode::Enter) {
                 // Consume the Enter (see the naming branch) before we close the modal.
                 keys.clear_just_pressed(KeyCode::Enter);
-                let entry = &entries[*selected];
+                let entry = &entries[*selected].entry;
                 match library::load_craft(&entry.path) {
                     Ok(craft) => {
                         info!(
@@ -192,6 +231,7 @@ pub fn craft_library_input(
                         );
                         state.craft = craft;
                         current.0 = entry.name.clone();
+                        loaded.write(CraftLoaded);
                         *modal = CraftLibraryModal::Closed;
                     }
                     Err(e) => {
@@ -234,7 +274,8 @@ pub fn draw_craft_library_overlay(
             } else {
                 for (i, e) in entries.iter().enumerate() {
                     let marker = if i == *selected { ">" } else { " " };
-                    s.push_str(&format!("{marker} {}\n", e.name));
+                    let mark = if e.shipped { "  (shipped)" } else { "" };
+                    s.push_str(&format!("{marker} {}{mark}\n", e.entry.name));
                 }
                 s.push_str("\n[\u{2191}/\u{2193}] select   [Enter] load   [Esc] cancel");
             }
@@ -286,6 +327,19 @@ mod tests {
             selected: 0
         }
         .is_open());
+    }
+
+    #[test]
+    fn a_scene_that_does_not_ask_for_the_shipped_crafts_lists_the_saved_ones() {
+        let folders = CraftFolders::default();
+        assert_eq!(folders.saves, PathBuf::from("saves/crafts"));
+        assert_eq!(folders.shipped, None);
+        let missing = PathBuf::from("no/such/folder");
+        let folders = CraftFolders {
+            saves: missing.clone(),
+            shipped: Some(missing),
+        };
+        assert_eq!(folders.list(), []);
     }
 
     #[test]

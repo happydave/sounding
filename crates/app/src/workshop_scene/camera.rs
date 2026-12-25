@@ -1,10 +1,14 @@
-//! The Test chase cameras.
+//! The Test chase cameras, and how far back Build's stands.
 
 use bevy::camera::PerspectiveProjection;
 use bevy::prelude::*;
 
+use sounding_sim::collision::craft_bounding_radius;
 use sounding_sim::frame::{FrameId, WorldPos};
+use sounding_sim::voxel::VoxelCraft;
 
+use crate::craft_library::CraftLoaded;
+use crate::editor::{EditorState, OrbitCam};
 use crate::floating_origin::{AnchorCamera, WorldPlacement};
 use crate::gamepad::{orbit_offset, ChaseLook};
 
@@ -34,6 +38,24 @@ const ROVER_CHASE_OFFSET: Vec3 = Vec3::new(0.0, 6.0, -20.0);
 pub(super) fn chase_distance(radius: f64) -> f64 {
     let fov = PerspectiveProjection::default().fov as f64;
     (radius / (CHASE_FRAME_SHARE * fov * 0.5).sin()).max(radius + CHASE_MIN_GAP_M)
+}
+
+/// Moves Build's camera back to the chase distance if it is nearer, so that all of a craft that was
+/// opened is in view (WI 3631).
+pub(super) fn frame_build(cam: &mut OrbitCam, craft: &VoxelCraft) {
+    let radius = craft_bounding_radius(craft).unwrap_or(0.0);
+    cam.back_to(chase_distance(radius) as f32);
+}
+
+/// Frames a craft loaded from the library.
+pub(super) fn frame_loaded_craft(
+    mut loaded: MessageReader<CraftLoaded>,
+    editor: Res<EditorState>,
+    mut cam: ResMut<OrbitCam>,
+) {
+    if loaded.read().count() > 0 {
+        frame_build(&mut cam, &editor.craft);
+    }
 }
 
 /// The rocket chase camera's eye offset from the craft: [`ROCKET_CHASE_DIR`] at the chase distance,

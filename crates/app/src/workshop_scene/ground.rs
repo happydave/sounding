@@ -27,8 +27,8 @@ pub(super) const ROVER_TEST_RAMP: Ramp = Ramp {
 /// existing behaviour is unchanged.
 #[derive(Resource, Clone, Copy)]
 pub(super) struct MoonMode {
-    on: bool,
-    seed: u64,
+    pub(super) on: bool,
+    pub(super) seed: u64,
 }
 
 /// Radius (m) of the workshop's drivable moonlet (WI 775/776). Kept **above** the surface field's
@@ -42,8 +42,7 @@ const MOONLET_GRAVITY: f64 = 1.6;
 
 /// Parse `-- workshop moon [seed]` (WI 775): the moon ground is opt-in, so plain `-- workshop` stays
 /// on the flat pad.
-pub(super) fn parse_moon_mode() -> MoonMode {
-    let args: Vec<String> = std::env::args().collect();
+pub(super) fn parse_moon_mode(args: &[String]) -> MoonMode {
     let after: Vec<&String> = args
         .iter()
         .skip_while(|a| *a != "workshop")

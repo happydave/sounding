@@ -16,6 +16,8 @@ use glam::{DQuat, DVec3, IVec3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+pub mod catalogue;
+
 /// How far from 1 a part's turn may be in length.
 const UNIT_TURN_TOLERANCE: f64 = 1.0e-6;
 /// How far from the craft's origin a part and its boxes may be on each axis (m).
