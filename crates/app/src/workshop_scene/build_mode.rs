@@ -3,6 +3,7 @@
 use bevy::math::DVec3;
 use bevy::prelude::*;
 
+use sounding_sim::vehicle::catalogue::VehicleCatalogue;
 use sounding_sim::voxel::VoxelCraft;
 
 use crate::build::{self, BuildEntity, BuildHud, BuildMesh};
@@ -12,7 +13,21 @@ use crate::parts::{
     device_face_normal, device_part_name, part_build_pose, part_face_normal, part_glb_scale,
     part_kind_name, spawn_part_mesh, REFERENCE_CELL,
 };
+use crate::vehicle_render::VehicleParts;
 use crate::voxel_skin::{panel_render_pieces, pbr_material, skin_submeshes, VoxelSkin};
+
+use super::mode::TestRefused;
+use super::vehicle_build::{VehicleAim, VehicleTool};
+use super::vehicle_page::spawn_pages;
+
+/// The help line on the palette's page of cells.
+const CELLS_HELP: &str = "left-click place · right-click remove · middle-drag orbit · scroll zoom · pad: right-stick orbit / bumpers zoom · Tab material · X rotate shape · H solid/shell fill · T panel mode (thin plates on faces) · K save vehicle · O load vehicle · P pause · Enter → TEST (4 wheels → drive it)";
+
+/// The help line on its page of vehicle parts.
+const VEHICLE_HELP: &str = "pick a part on the left (again to put it down) · left-click place it · right-click remove the part under the pointer and what is on it · Y both sides · middle-drag orbit · scroll zoom · K save vehicle · O load vehicle · P pause · Enter → TEST (it needs wheels)";
+
+#[derive(Component)]
+pub(super) struct BuildHelp;
 
 pub(super) fn enter_build(mut commands: Commands) {
     // The editor's orbit camera (positioned each frame by `orbit_camera`). An ambient term on the
@@ -54,9 +69,8 @@ pub(super) fn enter_build(mut commands: Commands) {
         BuildEntity,
     ));
     commands.spawn((
-        Text::new(
-            "left-click place · right-click remove · middle-drag orbit · scroll zoom · pad: right-stick orbit / bumpers zoom · Tab material · X rotate shape · H solid/shell fill · T panel mode (thin plates on faces) · K save vehicle · O load vehicle · P pause · Enter → TEST (4 wheels → drive it)",
-        ),
+        Text::new(CELLS_HELP),
+        BuildHelp,
         TextFont {
             font_size: FontSize::Px(14.0),
             ..default()
@@ -66,20 +80,39 @@ pub(super) fn enter_build(mut commands: Commands) {
             position_type: PositionType::Absolute,
             bottom: Val::Px(10.0),
             left: Val::Px(12.0),
+            right: Val::Px(12.0),
             ..default()
         },
         build::BUILD_HELP_Z,
         BuildEntity,
     ));
-    build::spawn_palette(&mut commands);
+    spawn_pages(&mut commands);
     // The craft-library modal overlay (WI 675), hidden until K/O opens it. Tagged so it
     // tears down when leaving Build.
     let overlay = crate::craft_library::spawn_craft_library_overlay(&mut commands);
     commands.entity(overlay).insert(BuildEntity);
 }
 
+/// Gives the help line of the palette's open page.
+pub(super) fn update_build_help(
+    tool: Res<VehicleTool>,
+    mut help: Query<&mut Text, With<BuildHelp>>,
+) {
+    let says = if tool.open { VEHICLE_HELP } else { CELLS_HELP };
+    for mut text in &mut help {
+        if text.0 != says {
+            text.0 = says.into();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn update_build_hud(
     editor: Res<EditorState>,
+    tool: Res<VehicleTool>,
+    aim: Res<VehicleAim>,
+    parts: Res<VehicleParts>,
+    refused: Res<TestRefused>,
     gamepads: Query<&Gamepad>,
     pad_map: Res<GamepadMap>,
     mut hud: Query<&mut Text, With<BuildHud>>,
@@ -101,6 +134,16 @@ pub(super) fn update_build_hud(
         } else {
             ""
         };
+        let refused = if refused.0 {
+            "\ncannot be driven: it has no wheels"
+        } else {
+            ""
+        };
+        if tool.open {
+            let lines = vehicle_lines(&editor.craft, &tool, &aim, &parts.catalogue);
+            text.0 = format!("workshop · BUILD\n{lines}\nmass:    {mass:.0} kg{pad}{refused}");
+            return;
+        }
         // Place-mode line (WI 826): the same panel-mode read-out the harbor Build
         // shows, so the shared editor's `T` toggle is visible here too.
         let mode = if editor.panel_mode {
@@ -112,7 +155,7 @@ pub(super) fn update_build_hud(
         // Shape read-out (WI 833): form · orientation (auto = context default) · fill.
         let shape = crate::editor::shape_hud_label(&editor);
         text.0 = format!(
-            "workshop · BUILD\nbrush:   {brush}\nshape:   {shape}\nplace:   {mode} [T]\nvoxels:  {}\npanels:  {}\ndevices: {}\nwheels:  {}{vehicle}\nmass:    {mass:.0} kg\nmotor:   {} ({:.0} N·m, top {:.0}) [M]{pad}",
+            "workshop · BUILD\nbrush:   {brush}\nshape:   {shape}\nplace:   {mode} [T]\nvoxels:  {}\npanels:  {}\ndevices: {}\nwheels:  {}{vehicle}\nmass:    {mass:.0} kg\nmotor:   {} ({:.0} N·m, top {:.0}) [M]{pad}{refused}",
             editor.craft.voxels.len(),
             editor.craft.face_panels.len(),
             editor.craft.devices.len(),
@@ -132,6 +175,43 @@ pub(super) fn vehicle_line(craft: &VoxelCraft) -> String {
     }
     let wheels = parts.iter().filter(|p| p.is_wheel()).count();
     format!("\nvehicle: {} parts, {wheels} wheels", parts.len())
+}
+
+/// The read-out's lines on the page of vehicle parts, down to the count of parts (WI 3632).
+fn vehicle_lines(
+    craft: &VoxelCraft,
+    tool: &VehicleTool,
+    aim: &VehicleAim,
+    catalogue: &VehicleCatalogue,
+) -> String {
+    let shown = |name: &str| {
+        let entry = catalogue.entry(name);
+        entry.map_or_else(|| name.to_owned(), |e| e.display_name.clone())
+    };
+    let part = match (tool.chosen.as_deref(), aim.places.len()) {
+        (None, _) => "none picked".to_owned(),
+        (Some(name), 0) if craft.vehicle_root().is_none() => {
+            let roots = catalogue.entries().iter().filter(|e| e.fits.is_none());
+            let roots: Vec<&str> = roots.map(|e| e.display_name.as_str()).collect();
+            format!("{}: start with {}", shown(name), roots.join(" or "))
+        }
+        (Some(name), 0) => format!("{}: no place is free", shown(name)),
+        (Some(name), 1) => format!("{}: 1 place is free", shown(name)),
+        (Some(name), n) => format!("{}: {n} places are free", shown(name)),
+    };
+    let sides = if tool.both_sides { "both" } else { "one" };
+    let under = aim.under.and_then(|id| craft.vehicle_part(id));
+    let under = under.map_or_else(String::new, |p| {
+        match craft.vehicle_subtree(p.id).len() - 1 {
+            0 => shown(&p.name),
+            n => format!("{} and {n} on it", shown(&p.name)),
+        }
+    });
+    let wheels = craft.vehicle_parts.iter().filter(|p| p.is_wheel()).count();
+    let count = craft.vehicle_parts.len();
+    format!(
+        "part:    {part}\nsides:   {sides} [Y]\nremove:  {under}\nvehicle: {count} parts, {wheels} wheels"
+    )
 }
 
 /// Rebuilds the **solid** Build meshes when the lattice changes (WI 612): the hull via the skin

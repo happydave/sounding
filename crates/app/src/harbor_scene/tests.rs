@@ -226,6 +226,21 @@ fn fill_cuboid_rises_from_the_floor() {
 
 // The wave-height unit test moved to `scene_water` (WI 714).
 
+/// The harbor's palette has no tabs above it.
+#[test]
+fn the_palette_is_the_cells_page_alone() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut app = crate::ui_layout::headless_scene_app();
+    app.world_mut().run_system_once(enter_build).unwrap();
+    app.update();
+    let world = app.world_mut();
+    let mut roots = world.query_filtered::<Entity, With<build::PaletteRoot>>();
+    let root = roots.single(world).unwrap();
+    assert_eq!(world.get::<Node>(root).unwrap().display, Display::Flex);
+    let at = crate::ui_layout::rect(&app, root).min;
+    assert_eq!(at, Vec2::new(12.0, 10.0));
+}
+
 /// The hull's frame is the same in every launch only if nothing that reads or
 /// writes the simulation runs in an order left to the executor.
 #[test]

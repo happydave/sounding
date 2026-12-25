@@ -356,7 +356,8 @@ impl Plugin for HarborScenePlugin {
                         // the workshop runs. Replaces `draw_editor`, whose wireframes
                         // duplicated the solid meshes (voxels since WI 612, plates
                         // since WI 825) and offered no hover affordance.
-                        build::draw_build_overlays,
+                        build::draw_cell_overlays,
+                        build::draw_mass_axes,
                         build::update_palette_highlight,
                         update_build_hud,
                     )
@@ -750,7 +751,7 @@ fn enter_build(mut commands: Commands) {
         BuildEntity,
     ));
     // The shared clickable palette (WI 738): the harbor gains the workshop's left-edge palette.
-    build::spawn_palette(&mut commands);
+    build::spawn_palette(&mut commands, build::PALETTE_TOP);
 }
 
 /// Rebuilds the solid Build-craft meshes whenever the lattice changes (or after re-entering Build),

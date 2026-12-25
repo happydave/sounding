@@ -1006,22 +1006,72 @@ mod rocket_test {
 /// The Build UI laid out headless at 1280×720 (WI 2991, the WI 2986 stacking class).
 mod build_ui_layout {
     use super::*;
+    use crate::build::PaletteRoot;
+    use crate::editor::EditorState;
+    use crate::gamepad::GamepadMap;
     use crate::ui_layout::{fits, headless_ui_app, overlap, rect, stack_index};
+    use crate::vehicle_render::tests::{content, shipped_truck};
+    use crate::vehicle_render::{load_catalogue, VehicleParts};
+    use crate::workshop_scene::build_mode::{update_build_help, update_build_hud};
+    use crate::workshop_scene::mode::TestRefused;
+    use crate::workshop_scene::vehicle_build::{VehicleAim, VehicleTool};
+    use crate::workshop_scene::vehicle_page::{
+        show_page, sync_parts_page, update_vehicle_page, Page, VehicleButton,
+    };
 
     const W: u32 = 1280;
     const H: u32 = 720;
 
-    fn build_ui() -> (App, [Entity; 4]) {
+    /// Build with the page of vehicle parts open, or the other, and the longest lines the read-out has:
+    /// the tabs, the open page, the help line, the HUD and the modal.
+    fn build_ui(vehicle: bool) -> (App, [Entity; 5]) {
         let mut app = headless_ui_app(W, H);
-        app.add_systems(Startup, enter_build);
+        app.insert_resource(VehicleParts::from_folder(content()))
+            .insert_resource(VehicleTool {
+                open: vehicle,
+                ..default()
+            })
+            .init_resource::<VehicleAim>()
+            .insert_resource(EditorState {
+                craft: shipped_truck(),
+                ..default()
+            })
+            .insert_resource(TestRefused(true))
+            .init_resource::<GamepadMap>()
+            .add_systems(Startup, (enter_build, load_catalogue))
+            .add_systems(
+                Update,
+                (
+                    sync_parts_page,
+                    show_page,
+                    update_vehicle_page,
+                    update_build_help,
+                    update_build_hud,
+                )
+                    .chain(),
+            );
+        app.update();
+        let entries = app.world().resource::<VehicleParts>().catalogue.entries();
+        let longest = entries.iter().max_by_key(|e| e.display_name.len()).unwrap();
+        let name = longest.name.clone();
+        let craft = &app.world().resource::<EditorState>().craft;
+        let mut parts = craft.vehicle_parts.iter();
+        let under = parts.find(|p| p.name == name).map(|p| p.id);
+        assert!(under.is_some());
+        app.world_mut().resource_mut::<VehicleTool>().chosen = Some(name);
+        app.world_mut().resource_mut::<VehicleAim>().under = under;
         for _ in 0..3 {
             app.update();
         }
         let world = app.world_mut();
-        let palette = world
-            .query_filtered::<Entity, With<crate::build::PaletteRoot>>()
-            .single(world)
-            .expect("the palette");
+        let mut pages = world.query_filtered::<(Entity, &Node), With<Page>>();
+        let open = pages
+            .iter(world)
+            .filter(|(_, n)| n.display != Display::None);
+        let open: Vec<Entity> = open.map(|(e, _)| e).collect();
+        assert_eq!(open.len(), 1);
+        let mut tabs = world.query_filtered::<Entity, (With<PaletteRoot>, Without<Page>)>();
+        let tabs = tabs.single(world).expect("the tabs");
         let hud = world
             .query_filtered::<Entity, With<BuildHud>>()
             .single(world)
@@ -1036,67 +1086,77 @@ mod build_ui_layout {
         };
         let help = by_z(world, crate::build::BUILD_HELP_Z);
         let modal = by_z(world, crate::build::MODAL_Z);
-        (app, [palette, help, hud, modal])
+        (app, [tabs, open[0], help, hud, modal])
     }
 
     #[test]
     fn the_help_line_draws_over_the_palette_and_the_modal_over_both() {
-        let (app, [palette, help, _, modal]) = build_ui();
-        assert!(
-            stack_index(&app, help) > stack_index(&app, palette),
-            "help line under the palette"
-        );
-        assert!(stack_index(&app, modal) > stack_index(&app, help));
-        assert!(stack_index(&app, modal) > stack_index(&app, palette));
-    }
-
-    #[test]
-    fn the_help_line_and_hud_fit_the_window() {
-        let (app, [_, help, hud, _]) = build_ui();
-        for (name, e) in [("help line", help), ("HUD", hud)] {
-            let r = rect(&app, e);
-            assert!(
-                r.width() > 0.0 && r.height() > 0.0,
-                "{name} laid out: {r:?}"
-            );
-            assert!(fits(r, W, H), "{name} {r:?} leaves the {W}x{H} window");
+        for vehicle in [false, true] {
+            let (app, [tabs, page, help, _, modal]) = build_ui(vehicle);
+            for palette in [tabs, page] {
+                assert!(
+                    stack_index(&app, help) > stack_index(&app, palette),
+                    "help line under the palette"
+                );
+                assert!(stack_index(&app, modal) > stack_index(&app, palette));
+            }
+            assert!(stack_index(&app, modal) > stack_index(&app, help));
         }
     }
 
     #[test]
-    fn the_palette_fits_the_window() {
-        let (app, [palette, ..]) = build_ui();
-        let r = rect(&app, palette);
-        assert!(
-            r.width() > 0.0 && r.height() > 0.0,
-            "palette laid out: {r:?}"
-        );
-        assert!(fits(r, W, H), "palette {r:?} leaves the {W}x{H} window");
+    fn each_part_of_the_build_ui_fits_the_window() {
+        for vehicle in [false, true] {
+            let (app, [tabs, page, help, hud, _]) = build_ui(vehicle);
+            for (name, e) in [
+                ("tabs", tabs),
+                ("page", page),
+                ("help line", help),
+                ("HUD", hud),
+            ] {
+                let r = rect(&app, e);
+                assert!(
+                    r.width() > 0.0 && r.height() > 0.0,
+                    "{name} laid out: {r:?}"
+                );
+                assert!(fits(r, W, H), "{name} {r:?} leaves the {W}x{H} window");
+            }
+        }
     }
 
     #[test]
-    fn the_palette_ends_above_the_help_line() {
-        let (app, [palette, help, ..]) = build_ui();
-        let (p, h) = (rect(&app, palette), rect(&app, help));
-        assert!(h.height() > 0.0, "help line laid out: {h:?}");
-        assert!(!overlap(p, h), "palette {p:?} under the help line {h:?}");
+    fn the_palette_ends_above_the_help_line_and_below_its_tabs() {
+        for vehicle in [false, true] {
+            let (app, [tabs, page, help, ..]) = build_ui(vehicle);
+            let [t, p, h] = [tabs, page, help].map(|e| rect(&app, e));
+            println!("vehicle {vehicle}: tabs {t:?}, page {p:?}, help {h:?}");
+            assert!(!overlap(p, h), "palette {p:?} under the help line {h:?}");
+            assert!(!overlap(p, t), "palette {p:?} under its tabs {t:?}");
+        }
+    }
+
+    /// The components of one kind under an entity from top to bottom, column by column.
+    fn under<B: Component + Clone>(app: &App, root: Entity) -> Vec<B> {
+        let world = app.world();
+        let mut found = Vec::new();
+        let mut stack = vec![root];
+        while let Some(e) = stack.pop() {
+            found.extend(world.get::<B>(e).cloned());
+            if let Some(children) = world.get::<Children>(e) {
+                stack.extend(children.iter().rev());
+            }
+        }
+        found
     }
 
     /// Each palette entry is one button, in `PALETTE_GROUPS` order down the left column, then the right.
     #[test]
     fn the_palette_holds_every_entry_once_in_order() {
-        let (app, [palette, ..]) = build_ui();
-        let world = app.world();
-        let mut found = Vec::new();
-        let mut stack = vec![palette];
-        while let Some(e) = stack.pop() {
-            if let Some(b) = world.get::<crate::build::PaletteButton>(e) {
-                found.push(b.0);
-            }
-            if let Some(children) = world.get::<Children>(e) {
-                stack.extend(children.iter().rev());
-            }
-        }
+        let (app, [_, palette, ..]) = build_ui(false);
+        let found: Vec<_> = under::<crate::build::PaletteButton>(&app, palette)
+            .into_iter()
+            .map(|b| b.0)
+            .collect();
         let expected: Vec<_> = crate::editor::PALETTE_GROUPS
             .iter()
             .flat_map(|(_, entries)| entries.iter().copied())
@@ -1112,11 +1172,53 @@ mod build_ui_layout {
     }
 
     #[test]
+    fn the_vehicle_page_lists_the_frame_then_every_part_by_name() {
+        let (app, [_, page, ..]) = build_ui(true);
+        let found = under::<VehicleButton>(&app, page);
+        let (last, parts) = found.split_last().unwrap();
+        assert_eq!(*last, VehicleButton::BothSides);
+        let catalogue = &app.world().resource::<VehicleParts>().catalogue;
+        let shown = |b: &VehicleButton| match b {
+            VehicleButton::Pick(name) => catalogue.entry(name).unwrap().display_name.clone(),
+            other => panic!("{other:?}"),
+        };
+        let names: Vec<String> = parts.iter().map(shown).collect();
+        assert_eq!(names[0], "Frame");
+        let mut rest: Vec<String> = catalogue
+            .entries()
+            .iter()
+            .map(|e| e.display_name.clone())
+            .filter(|name| name != "Frame")
+            .collect();
+        rest.sort();
+        assert_eq!(rest.len(), 22);
+        assert_eq!(names[1..], rest);
+        let texts = under::<Text>(&app, page);
+        let texts: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(texts[..3], ["START WITH", "Frame", "THEN ADD"]);
+    }
+
+    #[test]
+    fn the_help_line_is_the_open_pages() {
+        let says = |vehicle| {
+            let (app, [_, _, help, ..]) = build_ui(vehicle);
+            app.world().get::<Text>(help).unwrap().0.clone()
+        };
+        let (cells, vehicle) = (says(false), says(true));
+        // Compared whole: the page of vehicle parts leaves this text alone.
+        assert_eq!(cells, "left-click place · right-click remove · middle-drag orbit · scroll zoom · pad: right-stick orbit / bumpers zoom · Tab material · X rotate shape · H solid/shell fill · T panel mode (thin plates on faces) · K save vehicle · O load vehicle · P pause · Enter → TEST (4 wheels → drive it)");
+        assert!(vehicle.contains("Y both sides") && !vehicle.contains("T panel mode"));
+    }
+
+    #[test]
     fn the_hud_overlaps_neither_the_palette_nor_the_help_line() {
-        let (app, [palette, help, hud, _]) = build_ui();
-        let h = rect(&app, hud);
-        assert!(!overlap(h, rect(&app, palette)), "HUD {h:?} on the palette");
-        assert!(!overlap(h, rect(&app, help)), "HUD {h:?} on the help line");
+        for vehicle in [false, true] {
+            let (app, [tabs, page, help, hud, _]) = build_ui(vehicle);
+            let h = rect(&app, hud);
+            for (name, e) in [("tabs", tabs), ("palette", page), ("help line", help)] {
+                assert!(!overlap(h, rect(&app, e)), "HUD {h:?} on the {name}");
+            }
+        }
     }
 }
 

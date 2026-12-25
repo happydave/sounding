@@ -1,14 +1,17 @@
 //! The workshop's Build ↔ Test state and its toggle.
 
+use bevy::math::DVec3;
 use bevy::prelude::*;
 
+use sounding_sim::rover::assemble_rover;
 use sounding_sim::voxel::VoxelCraft;
 
 use crate::craft_library::CurrentCraftName;
-use crate::editor::OrbitCam;
+use crate::editor::{EditorState, OrbitCam};
 use crate::gamepad::GamepadMap;
 
 use super::camera::frame_build;
+use super::ground::ROVER_GRAVITY;
 use super::lattice::default_lattice;
 
 /// Which half of the build-and-test loop is active.
@@ -27,6 +30,31 @@ pub(super) fn start_mode(args: &[String]) -> WorkshopMode {
         WorkshopMode::Test
     } else {
         WorkshopMode::Build
+    }
+}
+
+/// Set when Test refuses the craft in Build, until it no longer would (WI 3632).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct TestRefused(pub bool);
+
+/// Whether Test refuses a craft: it has vehicle parts and no wheels to drive on. Any other craft without
+/// wheels is flown.
+pub(super) fn refuses(craft: &VoxelCraft) -> bool {
+    !craft.vehicle_parts.is_empty() && assemble_rover(craft, DVec3::ZERO, ROVER_GRAVITY).is_none()
+}
+
+/// The mode the workshop starts in with this craft.
+pub(super) fn opening_mode(args: &[String], craft: &VoxelCraft) -> (WorkshopMode, TestRefused) {
+    match start_mode(args) {
+        WorkshopMode::Test if refuses(craft) => (WorkshopMode::Build, TestRefused(true)),
+        mode => (mode, TestRefused(false)),
+    }
+}
+
+/// Forgets a refusal once the craft would no longer be refused.
+pub(super) fn lift_refusal(editor: Res<EditorState>, mut refused: ResMut<TestRefused>) {
+    if refused.0 && editor.is_changed() && !refuses(&editor.craft) {
+        refused.0 = false;
     }
 }
 
@@ -60,13 +88,16 @@ pub(super) fn opening(
     Ok((CurrentCraftName(name), craft, cam))
 }
 
-/// `Enter` toggles between Build and Test (from either mode).
+/// `Enter` toggles between Build and Test (from either mode), unless Test refuses the craft.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn toggle_mode(
     keys: Res<ButtonInput<KeyCode>>,
     gamepads: Query<&Gamepad>,
     pad_map: Res<GamepadMap>,
     state: Res<State<WorkshopMode>>,
     mut next: ResMut<NextState<WorkshopMode>>,
+    editor: Res<EditorState>,
+    mut refused: ResMut<TestRefused>,
     modal: Res<crate::craft_library::CraftLibraryModal>,
 ) {
     // Enter confirms in the library modal (WI 675), so it must not also flip Build/Test.
@@ -75,10 +106,11 @@ pub(super) fn toggle_mode(
     }
     let pad = pad_map.sample(&gamepads);
     if keys.just_pressed(KeyCode::Enter) {
-        next.set(match state.get() {
-            WorkshopMode::Build => WorkshopMode::Test,
-            WorkshopMode::Test => WorkshopMode::Build,
-        });
+        match state.get() {
+            WorkshopMode::Build if refuses(&editor.craft) => refused.0 = true,
+            WorkshopMode::Build => next.set(WorkshopMode::Test),
+            WorkshopMode::Test => next.set(WorkshopMode::Build),
+        }
     }
     // Gamepad Back returns to the workshop build view from Test (WI 617).
     if pad.back && *state.get() == WorkshopMode::Test {

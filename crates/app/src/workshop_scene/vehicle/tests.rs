@@ -19,16 +19,17 @@ use crate::workshop_scene::camera::{chase_distance, frame_build};
 use crate::workshop_scene::ground::parse_moon_mode;
 use crate::workshop_scene::lattice::default_lattice;
 use crate::workshop_scene::markers::*;
-use crate::workshop_scene::mode::{opening, start_mode, take_craft, WorkshopMode};
+use crate::workshop_scene::mode::{opening, opening_mode, start_mode, take_craft, WorkshopMode};
 use crate::workshop_scene::tests::wheeled_lattice;
+use crate::workshop_scene::vehicle_build::VehicleTool;
 
 /// The whole workshop scene with this craft in Build, without a window or a renderer.
-fn workshop(craft: VoxelCraft) -> App {
+pub(in crate::workshop_scene) fn workshop(craft: VoxelCraft) -> App {
     workshop_in(WorkshopMode::Build, craft)
 }
 
 /// The scene started in `mode`, after its first frame.
-fn workshop_in(mode: WorkshopMode, craft: VoxelCraft) -> App {
+pub(in crate::workshop_scene) fn workshop_in(mode: WorkshopMode, craft: VoxelCraft) -> App {
     let mut app = crate::ui_layout::headless_scene_app();
     app.insert_resource(VehicleParts::from_folder(content()));
     crate::add_scene(&mut app, crate::Scene::Workshop, false);
@@ -39,7 +40,7 @@ fn workshop_in(mode: WorkshopMode, craft: VoxelCraft) -> App {
 }
 
 /// A key going down and up again, seen by one frame.
-fn press(app: &mut App, key_code: KeyCode, logical_key: Key) {
+pub(in crate::workshop_scene) fn press(app: &mut App, key_code: KeyCode, logical_key: Key) {
     for state in [ButtonState::Pressed, ButtonState::Released] {
         app.world_mut().write_message(KeyboardInput {
             key_code,
@@ -54,12 +55,12 @@ fn press(app: &mut App, key_code: KeyCode, logical_key: Key) {
 }
 
 /// Presses Enter and lets the change of mode take effect.
-fn toggle(app: &mut App) {
+pub(in crate::workshop_scene) fn toggle(app: &mut App) {
     press(app, KeyCode::Enter, Key::Enter);
     app.update();
 }
 
-fn count<F: bevy::ecs::query::QueryFilter>(app: &mut App) -> usize {
+pub(in crate::workshop_scene) fn count<F: bevy::ecs::query::QueryFilter>(app: &mut App) -> usize {
     let world = app.world_mut();
     let mut q = world.query_filtered::<(), F>();
     q.iter(world).count()
@@ -86,7 +87,7 @@ fn a_craft_with_no_vehicle_parts_enters_the_drive_test_as_before() {
 }
 
 /// A key held from now on.
-fn hold(app: &mut App, key_code: KeyCode) {
+pub(in crate::workshop_scene) fn hold(app: &mut App, key_code: KeyCode) {
     app.world_mut().write_message(KeyboardInput {
         key_code,
         logical_key: Key::Unidentified(bevy::input::keyboard::NativeKey::Unidentified),
@@ -97,7 +98,7 @@ fn hold(app: &mut App, key_code: KeyCode) {
     });
 }
 
-fn rover(app: &App) -> &RoverState {
+pub(in crate::workshop_scene) fn rover(app: &App) -> &RoverState {
     let world = app.world().resource::<WorkshopWorld>();
     world.rover.as_ref().expect("the craft is a rover")
 }
@@ -263,7 +264,7 @@ fn piece_entities(app: &mut App) -> Vec<Entity> {
     q.iter(world).collect()
 }
 
-fn edit(app: &mut App, change: impl FnOnce(&mut EditorState)) {
+pub(in crate::workshop_scene) fn edit(app: &mut App, change: impl FnOnce(&mut EditorState)) {
     change(&mut app.world_mut().resource_mut::<EditorState>());
     app.update();
 }
@@ -329,7 +330,7 @@ fn a_craft_of_vehicle_parts_alone_adds_no_materials_while_nothing_changes() {
     assert_eq!(added, 0);
 }
 
-fn hud(app: &mut App) -> String {
+pub(in crate::workshop_scene) fn hud(app: &mut App) -> String {
     let world = app.world_mut();
     let mut q = world.query_filtered::<&Text, With<BuildHud>>();
     q.single(world).expect("the Build HUD").0.clone()
@@ -348,10 +349,10 @@ fn the_build_hud_counts_vehicle_parts_when_there_are_any() {
 // ---- opening a craft ----------------------------------------------------------------------------
 
 /// A folder for one test, removed when it ends.
-struct Folder(PathBuf);
+pub(in crate::workshop_scene) struct Folder(pub(in crate::workshop_scene) PathBuf);
 
 impl Folder {
-    fn new(name: &str) -> Self {
+    pub(in crate::workshop_scene) fn new(name: &str) -> Self {
         let dir = format!("sounding-workshop-{name}-{}", std::process::id());
         Self(std::env::temp_dir().join(dir))
     }
@@ -499,4 +500,80 @@ fn opening_a_craft_moves_the_build_camera_back_and_never_nearer() {
     let mut large = default_lattice();
     large.cell_size = 10.0;
     assert_eq!(framed(3.0, &large), 80.0);
+}
+
+// ---- Test refuses -------------------------------------------------------------------------------
+
+const REFUSED: &str = "cannot be driven: it has no wheels";
+
+fn mode(app: &App) -> WorkshopMode {
+    app.world().resource::<State<WorkshopMode>>().get().clone()
+}
+
+#[test]
+fn test_refuses_a_vehicle_with_no_wheels_and_says_so() {
+    let on_wheels = shipped_truck();
+    let mut wheelless = on_wheels.clone();
+    wheelless.vehicle_parts.retain(|p| !p.is_wheel());
+    let mut seated = wheelless.clone();
+    seated.parts.push(sounding_sim::voxel::Part {
+        mount: DVec3::new(0.0, 1.0, 0.0),
+        mass: 10.0,
+        kind: sounding_sim::voxel::PartKind::Seat,
+        station: None,
+    });
+    for craft in [wheelless, seated] {
+        for open in [false, true] {
+            let mut app = workshop(craft.clone());
+            app.world_mut().resource_mut::<VehicleTool>().open = open;
+            app.update();
+            assert!(!hud(&mut app).contains(REFUSED));
+            toggle(&mut app);
+            assert_eq!(mode(&app), WorkshopMode::Build);
+            assert!(hud(&mut app).ends_with(REFUSED), "{}", hud(&mut app));
+            app.update();
+            assert!(hud(&mut app).contains(REFUSED));
+            edit(&mut app, |e| e.cursor.x += 1);
+            assert!(hud(&mut app).contains(REFUSED));
+            let wheel = on_wheels.vehicle_parts.iter().find(|p| p.is_wheel());
+            let wheel = wheel.unwrap().clone();
+            edit(&mut app, |e| e.craft.vehicle_parts.push(wheel));
+            assert!(!hud(&mut app).contains(REFUSED));
+            toggle(&mut app);
+            assert_eq!(mode(&app), WorkshopMode::Test);
+            assert_eq!(rover(&app).rover.wheels.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn test_takes_a_vehicle_on_voxel_wheels_and_a_craft_with_no_vehicle() {
+    let mut on_voxel_wheels = wheeled_lattice();
+    on_voxel_wheels.vehicle_parts = shipped_truck().vehicle_parts[..1].to_vec();
+    for craft in [on_voxel_wheels, default_lattice(), VoxelCraft::new(0.1)] {
+        let mut app = workshop(craft);
+        toggle(&mut app);
+        assert_eq!(mode(&app), WorkshopMode::Test);
+    }
+}
+
+#[test]
+fn a_start_in_test_opens_build_for_a_craft_that_test_refuses() {
+    let start = |args: &str, craft: &VoxelCraft| {
+        let args: Vec<String> = args.split(' ').map(Into::into).collect();
+        let (mode, refused) = opening_mode(&args, craft);
+        (mode, refused.0)
+    };
+    let truck = shipped_truck();
+    let mut wheelless = truck.clone();
+    wheelless.vehicle_parts.retain(|p| !p.is_wheel());
+    use WorkshopMode::{Build, Test};
+    assert_eq!(start("sounding workshop test", &truck), (Test, false));
+    assert_eq!(start("sounding workshop test", &wheelless), (Build, true));
+    assert_eq!(start("sounding workshop", &wheelless), (Build, false));
+    assert_eq!(start("sounding workshop", &truck), (Build, false));
+    assert_eq!(
+        start("sounding workshop test", &default_lattice()),
+        (Test, false)
+    );
 }

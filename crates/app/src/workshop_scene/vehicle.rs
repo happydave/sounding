@@ -94,4 +94,4 @@ pub(super) fn track_test_vehicle(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

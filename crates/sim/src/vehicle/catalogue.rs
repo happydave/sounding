@@ -298,6 +298,55 @@ impl VehicleCatalogue {
         name: &str,
         on: Option<(u32, &str)>,
     ) -> Result<u32, String> {
+        let part = self.fitted(craft, name, on)?;
+        let id = part.id;
+        craft.vehicle_parts.push(part);
+        Ok(id)
+    }
+
+    /// Puts the part `name` on a craft as [`VehicleCatalogue::fit`] does, and with `both_sides` another
+    /// on the partner of the point, if it has one that is free. Gives their ids, that of the part on `on`
+    /// first.
+    pub fn fit_sides(
+        &self,
+        craft: &mut VoxelCraft,
+        name: &str,
+        on: Option<(u32, &str)>,
+        both_sides: bool,
+    ) -> Result<Vec<u32>, String> {
+        let mut added = vec![self.fit(craft, name, on)?];
+        if let (true, Some((id, point))) = (both_sides, on) {
+            let of = craft.vehicle_part(id).and_then(|p| self.entry(&p.name));
+            let point = of.and_then(|e| e.points.iter().find(|p| p.name == point));
+            if let Some(partner) = point.and_then(|p| p.partner.as_deref()) {
+                added.extend(self.fit(craft, name, Some((id, partner))));
+            }
+        }
+        Ok(added)
+    }
+
+    /// The part `name` at every place on a craft where [`VehicleCatalogue::fit`] would put it now, in the
+    /// order of the craft's parts and of their points. Each has the id it would get by going on next, so
+    /// they share one.
+    pub fn places(&self, craft: &VoxelCraft, name: &str) -> Vec<VehiclePart> {
+        let points = craft.vehicle_parts.iter().flat_map(|p| {
+            let points = self.entry(&p.name).map(|e| e.points.as_slice());
+            let points = points.unwrap_or_default().iter();
+            points.map(|point| Some((p.id, point.name.as_str())))
+        });
+        std::iter::once(None)
+            .chain(points)
+            .filter_map(|on| self.fitted(craft, name, on).ok())
+            .collect()
+    }
+
+    /// The part `name` as it would be on a craft, or why it cannot go there.
+    fn fitted(
+        &self,
+        craft: &VoxelCraft,
+        name: &str,
+        on: Option<(u32, &str)>,
+    ) -> Result<VehiclePart, String> {
         let refuse = |why: String| match on {
             Some((id, point)) => Err(format!(
                 "cannot put `{name}` on point `{point}` of part {id}: {why}"
@@ -357,8 +406,7 @@ impl VehicleCatalogue {
         if let Some(fault) = part_fault(&part) {
             return refuse(fault.into());
         }
-        craft.vehicle_parts.push(part);
-        Ok(id)
+        Ok(part)
     }
 }
 

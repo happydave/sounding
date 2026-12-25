@@ -15,7 +15,8 @@
 //! (placed with `6`/`7`) or a vehicle's wheels (WI 3631), entering Test assembles a `rover::Rover`
 //! (mass/inertia from the voxels + parts, wheels from those parts, drive/steer groups from their
 //! flags) and drives it on a flat pad via `rover::Rover::step` — rendered rover-anchored with gizmos
-//! and a fixed chase camera, like `-- rover`. Otherwise Test **flies** the build as a `FlightCraft`
+//! and a fixed chase camera, like `-- rover`. A craft with vehicle parts
+//! and no wheels is refused, and stays in Build (WI 3632). Any other is **flown** as a `FlightCraft`
 //! (WI 604). The rover-vs-rocket discriminator is `rover::assemble_rover` returning Some (wheels ⇒ rover).
 //!
 //! Build and Test are different coordinate worlds (the editor works near the origin; the rocket
@@ -30,7 +31,8 @@
 //! brush on the hovered face, right-click removes, middle-drag orbits, scroll zooms. The brush is
 //! chosen with Tab (material) and 1-7 (1 control · 2 computer · 3 battery · 4 engine · 5 tank ·
 //! 6/7 wheel drive / drive+steer); the craft renders as a **solid** mesh, gizmos only overlay the
-//! CoM / inertia axes / hover. Arrows + Space remain a keyboard fallback.
+//! CoM / inertia axes / hover. Arrows + Space remain a keyboard fallback. The palette's second page
+//! puts a vehicle together from its parts (WI 3632, `vehicle_build`).
 
 mod build_mode;
 mod camera;
@@ -48,8 +50,11 @@ mod step;
 mod test_hud;
 mod test_mode;
 mod vehicle;
+mod vehicle_build;
+mod vehicle_page;
 mod world;
 
+use bevy::camera::visibility::VisibilitySystems;
 use bevy::prelude::*;
 use sounding_sim::scenario::ScenarioRoots;
 
@@ -62,13 +67,15 @@ use crate::editor::{
 use crate::floating_origin::FloatingOriginPlugin;
 use crate::gamepad::accumulate_chase_look;
 use crate::overlay::{update_overlay, CockpitOverlay};
-use crate::vehicle_render::{fill_meshes, load_catalogue, VehicleParts};
+use crate::vehicle_render::{
+    fill_meshes, load_catalogue, make_copies_see_through, VehicleCopy, VehicleParts,
+};
 
-use build_mode::{enter_build, sync_build_meshes, update_build_hud};
+use build_mode::{enter_build, sync_build_meshes, update_build_help, update_build_hud};
 use camera::{follow_camera, frame_loaded_craft, reset_chase_look, rover_chase_camera};
 use controls::workshop_input;
 use ground::parse_moon_mode;
-use mode::{opening, start_mode, take_craft, toggle_mode, WorkshopMode};
+use mode::{lift_refusal, opening, opening_mode, take_craft, toggle_mode, WorkshopMode};
 use moon::{moon_active, moon_reposition_chunks, moon_stream, publish_moon_readiness};
 use rocket_render::{reconcile_meshes, track_meshes};
 use rover_render::{
@@ -79,6 +86,11 @@ use step::{clear_rover_telemetry, publish_rover, step_workshop};
 use test_hud::update_test_hud;
 use test_mode::{enter_test, exit_test};
 use vehicle::{sync_build_vehicle, sync_test_vehicle, track_test_vehicle};
+use vehicle_build::{
+    aim, cells_page, clear_hover, click, draw_copy, draw_marks, vehicle_page, VehicleAim,
+    VehicleMarks, VehicleTool,
+};
+use vehicle_page::{show_page, sync_parts_page, update_vehicle_page, vehicle_page_input};
 use world::WorkshopWorld;
 
 /// The grounded build-and-test workshop scene.
@@ -89,8 +101,10 @@ impl Plugin for WorkshopScenePlugin {
         let args: Vec<String> = std::env::args().collect();
         let (craft, args) = take_craft(&args).unwrap_or_else(|e| panic!("{e}"));
         let (name, craft, cam) = opening(craft.as_deref()).unwrap_or_else(|e| panic!("{e}"));
+        let (mode, refused) = opening_mode(&args, &craft);
         app.add_plugins(FloatingOriginPlugin)
-            .insert_state(start_mode(&args))
+            .insert_state(mode)
+            .insert_resource(refused)
             .insert_resource(parse_moon_mode(&args))
             .insert_resource(WorkshopWorld::new())
             .insert_resource(EditorState {
@@ -108,6 +122,16 @@ impl Plugin for WorkshopScenePlugin {
             .insert_resource(cam)
             .insert_resource(name)
             .init_resource::<VehicleParts>()
+            .init_resource::<VehicleTool>()
+            .init_resource::<VehicleAim>()
+            .insert_gizmo_config(
+                VehicleMarks,
+                GizmoConfig {
+                    // In front of everything.
+                    depth_bias: -1.0,
+                    ..default()
+                },
+            )
             .insert_resource(CraftFolders {
                 shipped: Some(ScenarioRoots::default().content.join("blueprints")),
                 ..default()
@@ -136,18 +160,29 @@ impl Plugin for WorkshopScenePlugin {
                     (
                         crate::craft_library::craft_library_input,
                         frame_loaded_craft,
-                        editor_input,
+                        editor_input.run_if(cells_page),
                         mouse_orbit_input,
-                        update_hover,
+                        update_hover.run_if(cells_page),
+                        clear_hover.run_if(vehicle_page),
                         build::track_pointer_over_palette,
                         build::palette_click,
-                        mouse_build,
+                        (sync_parts_page, vehicle_page_input, show_page).chain(),
+                        mouse_build.run_if(cells_page),
+                        (aim, click).chain(),
                         orbit_camera,
-                        sync_build_meshes,
-                        sync_build_vehicle,
-                        build::draw_build_overlays,
-                        build::update_palette_highlight,
-                        update_build_hud,
+                        (
+                            // After what a click changed.
+                            aim.run_if(resource_changed::<EditorState>),
+                            sync_build_meshes,
+                            sync_build_vehicle,
+                            draw_copy,
+                            draw_marks,
+                        )
+                            .chain(),
+                        build::draw_cell_overlays.run_if(cells_page),
+                        build::draw_mass_axes,
+                        (build::update_palette_highlight, update_vehicle_page).chain(),
+                        (lift_refusal, update_build_hud, update_build_help).chain(),
                         crate::craft_library::draw_craft_library_overlay,
                     )
                         .chain()
@@ -182,6 +217,12 @@ impl Plugin for WorkshopScenePlugin {
                 )
                     .chain()
                     .in_set(crate::frame_order::FrameSystems::Scene),
+            )
+            .add_systems(
+                PostUpdate,
+                make_copies_see_through
+                    .run_if(any_with_component::<VehicleCopy>)
+                    .before(VisibilitySystems::CheckVisibility),
             );
         crate::frame_order::order_frame_systems(app);
     }

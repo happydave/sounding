@@ -1020,7 +1020,7 @@ pub(crate) struct HoverState(pub Option<Hovered>);
 pub(crate) struct PointerOnPalette(pub bool);
 
 /// Ray vs. one axis-aligned cell box; returns the entry distance and the entry-face normal.
-fn ray_aabb(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<(f32, IVec3)> {
+pub(crate) fn ray_aabb(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<(f32, IVec3)> {
     let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
     let t1 = (min - o) * inv;
     let t2 = (max - o) * inv;

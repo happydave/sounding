@@ -175,6 +175,12 @@ impl VoxelCraft {
         found
     }
 
+    /// Removes a part and everything mounted on it, directly or through other parts.
+    pub fn remove_vehicle_part(&mut self, id: u32) {
+        let gone = self.vehicle_subtree(id);
+        self.vehicle_parts.retain(|p| !gone.contains(&p.id));
+    }
+
     /// Put the parts in id order, removing none.
     pub fn normalize_vehicle_parts(&mut self) {
         self.vehicle_parts.sort_by_key(|p| p.id);

@@ -44,7 +44,7 @@ mod scripted_input {
             .init_resource::<CraftLibraryModal>()
             .init_resource::<PointerOnPalette>()
             .add_systems(Startup, |mut commands: Commands| {
-                spawn_palette(&mut commands)
+                spawn_palette(&mut commands, PALETTE_TOP);
             })
             .add_systems(
                 Update,

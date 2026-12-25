@@ -402,6 +402,181 @@ fn every_part_fits_wherever_it_can_go() {
     assert_eq!(fitted, 2 * 36);
 }
 
+// ---- where a part can go -------------------------------------------------------------------------
+
+/// Every point there is on a craft, and the root.
+fn everywhere(catalogue: &VehicleCatalogue, craft: &VoxelCraft) -> Vec<Option<(u32, String)>> {
+    let mut on = vec![None];
+    for p in &craft.vehicle_parts {
+        let points = catalogue.entry(&p.name).map(|e| e.points.clone());
+        let points = points.unwrap_or_default().into_iter();
+        on.extend(points.map(|point| Some((p.id, point.name))));
+    }
+    on
+}
+
+/// Asserts that every entry's places on this craft are where it can be fitted, and gives how many each has.
+fn assert_places(catalogue: &VehicleCatalogue, craft: &VoxelCraft) -> Vec<(String, usize)> {
+    let tried = |name: &str| {
+        let on = everywhere(catalogue, craft).into_iter();
+        let fitted = on.filter_map(|on| {
+            let mut craft = craft.clone();
+            let on = on.as_ref().map(|(id, point)| (*id, point.as_str()));
+            catalogue.fit(&mut craft, name, on).ok()?;
+            craft.vehicle_parts.pop()
+        });
+        fitted.collect::<Vec<_>>()
+    };
+    let entries = catalogue.entries().iter();
+    let counted = entries.map(|e| {
+        let places = catalogue.places(craft, &e.name);
+        assert_eq!(places, tried(&e.name), "{}", e.name);
+        (e.name.clone(), places.len())
+    });
+    counted.collect()
+}
+
+#[test]
+fn a_parts_places_are_where_it_can_be_fitted() {
+    let catalogue = shipped();
+    let whole = truck();
+    let mut craft = VoxelCraft::new(0.1);
+    let mut most_wheels = 0;
+    for step in 0..=whole.vehicle_parts.len() {
+        craft.vehicle_parts = whole.vehicle_parts[..step].to_vec();
+        let counts = assert_places(&catalogue, &craft);
+        let free: Vec<_> = counts.iter().filter(|(_, n)| *n > 0).collect();
+        match step {
+            0 => assert_eq!(free, [&("frame".to_owned(), 1)]),
+            37 => assert!(free.is_empty(), "{free:?}"),
+            _ => assert!(!free.is_empty()),
+        }
+        let wheels = counts.iter().find(|(name, _)| name == "wheel").unwrap();
+        most_wheels = most_wheels.max(wheels.1);
+    }
+    assert_eq!(
+        most_wheels, 2,
+        "an axle's wheels go on before the next axle"
+    );
+    assert_eq!(catalogue.places(&craft, "sidecar"), []);
+}
+
+/// What `fit` refuses for a reason other than the point's kind or its use.
+#[test]
+fn a_place_that_would_be_refused_is_not_listed() {
+    let catalogue = shipped();
+    let bare = |change: &dyn Fn(&mut VoxelCraft)| {
+        let mut craft = truck();
+        craft.vehicle_parts.retain(|p| {
+            let kept = ["frame", "front_axle"];
+            kept.contains(&p.name.as_str())
+        });
+        change(&mut craft);
+        assert_places(&catalogue, &craft).into_iter().collect()
+    };
+    let counts: std::collections::HashMap<_, _> = bare(&|_| {});
+    assert_eq!((counts["wheel"], counts["shock"], counts["cab"]), (2, 2, 1));
+    let counts = bare(&|craft| craft.vehicle_parts[1].job = Job::Structure);
+    assert_eq!((counts["wheel"], counts["shock"], counts["cab"]), (0, 2, 1));
+    let counts = bare(&|craft| craft.vehicle_parts[0].place.z = REACH - 0.5);
+    // The bed's boxes are behind the frame's middle, the front bumper is 1.98 m ahead of it.
+    assert_eq!((counts["bed"], counts["bumper_front"]), (1, 0));
+    let counts = bare(&|craft| craft.vehicle_parts[1].id = u32::MAX);
+    assert!(counts.values().all(|n| *n == 0), "{counts:?}");
+}
+
+#[test]
+fn both_sides_fills_the_point_and_its_free_partner() {
+    let catalogue = shipped();
+    let with_axle = || {
+        let mut craft = VoxelCraft::new(0.1);
+        let frame = catalogue.fit(&mut craft, "frame", None).unwrap();
+        let on = Some((frame, "front_axle"));
+        let axle = catalogue.fit(&mut craft, "front_axle", on).unwrap();
+        (craft, frame, axle)
+    };
+    let points = |craft: &VoxelCraft, ids: &[u32]| -> Vec<String> {
+        let part = |id: &u32| craft.vehicle_part(*id).unwrap();
+        let point = |p: &VehiclePart| p.mounting.as_ref().unwrap().point.clone();
+        ids.iter().map(part).map(point).collect()
+    };
+    let (mut craft, frame, axle) = with_axle();
+    let mut fit = |name: &str, on: (u32, &str), both| {
+        let ids = catalogue.fit_sides(&mut craft, name, Some(on), both);
+        points(&craft, &ids.unwrap())
+    };
+    assert_eq!(
+        fit("wheel", (axle, "hub_right"), true),
+        ["hub_right", "hub_left"]
+    );
+    assert_eq!(fit("shock", (axle, "shock_left"), false), ["shock_left"]);
+    // Its partner is taken.
+    assert_eq!(fit("shock", (axle, "shock_right"), true), ["shock_right"]);
+    assert_eq!(fit("cab", (frame, "cab"), true), ["cab"]);
+
+    let (mut one_by_one, _, axle) = with_axle();
+    for point in ["hub_right", "hub_left"] {
+        let on = Some((axle, point));
+        catalogue.fit(&mut one_by_one, "wheel", on).unwrap();
+    }
+    assert_eq!(craft.vehicle_parts[..4], one_by_one.vehicle_parts);
+
+    let refused = catalogue.fit_sides(&mut craft, "wheel", Some((axle, "hub_left")), true);
+    assert!(refused.unwrap_err().contains("is on it"));
+    assert_eq!(craft.vehicle_parts.len(), 7);
+    let mut empty = VoxelCraft::new(0.1);
+    let root = catalogue.fit_sides(&mut empty, "frame", None, true);
+    assert_eq!((root, empty.vehicle_parts.len()), (Ok(vec![1]), 1));
+}
+
+#[test]
+fn a_part_is_removed_with_what_is_mounted_on_it() {
+    let whole = truck();
+    let id = |name: &str| {
+        whole
+            .vehicle_parts
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap()
+            .id
+    };
+    let without = |id: u32| {
+        let mut craft = whole.clone();
+        craft.remove_vehicle_part(id);
+        craft
+    };
+    let names = |craft: &VoxelCraft| -> Vec<&str> {
+        let left = |id: u32| craft.vehicle_part(id).is_some();
+        let gone = whole.vehicle_parts.iter().filter(|p| !left(p.id));
+        gone.map(|p| TRUCK[p.id as usize - 1].0).collect()
+    };
+    let on_axle = [
+        "wheel",
+        "wheel",
+        "leaf_spring",
+        "leaf_spring",
+        "shock",
+        "shock",
+    ];
+    let axle: Vec<&str> = ["front_axle"]
+        .into_iter()
+        .chain(on_axle)
+        .chain(["front_shaft"])
+        .collect();
+    assert_eq!(names(&without(id("front_axle"))), axle);
+    assert_eq!(names(&without(id("cab"))), ["cab", "mirror", "mirror"]);
+    assert_eq!(names(&without(id("mirror"))), ["mirror"]);
+    assert_eq!(names(&without(id("frame"))).len(), 37);
+    assert_eq!(without(99), whole);
+    for id in 1..=37 {
+        let craft = without(id);
+        craft.check_vehicle_parts().unwrap();
+        let mut kept = whole.vehicle_parts.clone();
+        kept.retain(|p| craft.vehicle_part(p.id).is_some());
+        assert_eq!(craft.vehicle_parts, kept, "without {id}");
+    }
+}
+
 // ---- the check at load --------------------------------------------------------------------------
 
 fn position(entries: &[CatalogueEntry], name: &str) -> usize {

@@ -6,11 +6,13 @@
 //! drawn through the hubs of its two wheels, and everything on it goes with it.
 //!
 //! The pieces are children of one [`VehicleRoot`], which the scene places as it does the craft.
+//! Parts that are only being considered hang from a [`VehicleCopy`] instead, and are see-through.
 
 use std::path::PathBuf;
 
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::{GltfAssetLabel, GltfMesh};
+use bevy::light::NotShadowCaster;
 use bevy::math::{DMat3, DQuat, DVec3};
 use bevy::prelude::*;
 
@@ -412,6 +414,10 @@ pub fn load_catalogue(mut parts: ResMut<VehicleParts>) {
 #[derive(Component)]
 pub struct VehicleRoot;
 
+/// Parts that are not on the craft, drawn see-through where they would go (WI 3632).
+#[derive(Component)]
+pub struct VehicleCopy;
+
 /// A piece whose model is one mesh of its file, until that has loaded.
 #[derive(Component)]
 pub struct AwaitsMesh(Handle<GltfMesh>);
@@ -443,12 +449,30 @@ impl VehicleDrawer<'_, '_> {
         if craft.vehicle_parts.is_empty() {
             return;
         }
+        let tags = (VehicleRoot, root, tags);
+        self.draw_pieces(craft, gear, tags, piece_tags);
+    }
+
+    /// Draws these parts as built, see-through, under a new [`VehicleCopy`] with `tags`.
+    pub fn draw_copy(&mut self, parts: &[VehiclePart], tags: impl Bundle) {
+        let mut craft = VoxelCraft::new(1.0);
+        craft.vehicle_parts = parts.to_vec();
+        let gear = RunningGear::default();
+        let tags = (VehicleCopy, Transform::default(), tags);
+        self.draw_pieces(&craft, &gear, tags, ());
+    }
+
+    /// Draws the pieces of a craft's parts under a new entity with `tags`.
+    fn draw_pieces(
+        &mut self,
+        craft: &VoxelCraft,
+        gear: &RunningGear,
+        tags: impl Bundle,
+        piece_tags: impl Bundle + Clone,
+    ) {
         let placer = Placer::new(craft, gear);
         let mut unit = None;
-        let root = self
-            .commands
-            .spawn((VehicleRoot, root, Visibility::default(), tags))
-            .id();
+        let root = self.commands.spawn((Visibility::default(), tags)).id();
         for piece in pieces(craft, &self.parts.catalogue) {
             let Some(at) = placer.place(&piece) else {
                 continue;
@@ -507,6 +531,37 @@ pub fn fill_meshes(
                 material.map_or_else(Handle::default, |path| assets.load(path));
             commands.spawn((Mesh3d(p.mesh.clone()), MeshMaterial3d(material), ChildOf(e)));
         }
+    }
+}
+
+const COPY_COLOUR: Color = Color::srgba(0.35, 0.80, 1.0, 0.35);
+
+/// Makes each mesh that has come under a [`VehicleCopy`] see-through and keeps it from casting a shadow.
+/// Run it after scenes spawn and before the frame's visibility is worked out.
+pub fn make_copies_see_through(
+    mut commands: Commands,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut see_through: Local<Option<Handle<StandardMaterial>>>,
+    copies: Query<(), With<VehicleCopy>>,
+    parents: Query<&ChildOf>,
+    mut meshes: Query<
+        (Entity, &mut MeshMaterial3d<StandardMaterial>),
+        Added<MeshMaterial3d<StandardMaterial>>,
+    >,
+) {
+    for (e, mut material) in &mut meshes {
+        if !parents.iter_ancestors(e).any(|a| copies.contains(a)) {
+            continue;
+        }
+        let see_through = see_through.get_or_insert_with(|| {
+            materials.add(StandardMaterial {
+                base_color: COPY_COLOUR,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            })
+        });
+        material.0 = see_through.clone();
+        commands.entity(e).insert(NotShadowCaster);
     }
 }
 
