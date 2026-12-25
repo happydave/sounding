@@ -2,7 +2,7 @@ use super::*;
 use crate::{add_scene, add_shared_plugins, Scene};
 
 /// Every scene `main` can select. The scenario aliases differ only by document.
-const SCENES: [Scene; 22] = [
+const SCENES: [Scene; 23] = [
     Scene::Editor,
     Scene::Bodies,
     Scene::Planet,
@@ -25,6 +25,7 @@ const SCENES: [Scene; 22] = [
     Scene::Moon,
     Scene::Scenario("content/scenarios/first-flight.ron"),
     Scene::Resume,
+    Scene::Truck,
 ];
 
 /// A distinct number per variant; a new variant does not compile until it has one.
@@ -52,6 +53,7 @@ fn variant(scene: Scene) -> usize {
         Scene::Moon => 19,
         Scene::Scenario(_) => 20,
         Scene::Resume => 21,
+        Scene::Truck => 22,
     }
 }
 

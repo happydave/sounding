@@ -96,6 +96,7 @@ mod sun_rig;
 mod surface_scene;
 mod surface_stream;
 mod terrain_mesh_scene;
+mod truck_scene;
 mod ui_font;
 #[cfg(test)]
 mod ui_layout;
@@ -122,6 +123,7 @@ use scenario_scene::ScenarioScenePlugin;
 use skins_scene::SkinsScenePlugin;
 use surface_scene::SurfaceScenePlugin;
 use terrain_mesh_scene::TerrainMeshScenePlugin;
+use truck_scene::TruckScenePlugin;
 use wind_tunnel_scene::WindTunnelScenePlugin;
 use workshop_scene::WorkshopScenePlugin;
 
@@ -150,6 +152,7 @@ enum Scene {
     Harbor,
     Surface,
     Moon,
+    Truck,
     /// The scenario scene with the given default document (an explicit
     /// `-- <alias> <path>` still overrides it).
     Scenario(&'static str),
@@ -182,6 +185,7 @@ fn selected_scene() -> Scene {
         Some("harbor") => Scene::Harbor,
         Some("surface") => Scene::Surface,
         Some("moon") => Scene::Moon,
+        Some("truck") => Scene::Truck,
         Some("scenario") => Scene::Scenario("content/scenarios/first-flight.ron"),
         Some("resume") => Scene::Resume,
         _ => Scene::Editor,
@@ -314,8 +318,8 @@ fn add_shared_plugins(app: &mut App, bus_port: u16) {
     .add_plugins(net::NetPlugin);
 }
 
-/// Adds `scene`'s plugin. `fixtures_from_args` lets the collide and crash scenes read their
-/// craft fixtures from the process arguments.
+/// Adds `scene`'s plugin. `fixtures_from_args` lets the collide, crash and truck scenes read their
+/// options from the process arguments.
 fn add_scene(app: &mut App, scene: Scene, fixtures_from_args: bool) {
     match scene {
         Scene::Editor => {
@@ -377,6 +381,10 @@ fn add_scene(app: &mut App, scene: Scene, fixtures_from_args: bool) {
         }
         Scene::Moon => {
             app.add_plugins(MoonScenePlugin);
+        }
+        Scene::Truck => {
+            let demo = fixtures_from_args && std::env::args().nth(2).as_deref() == Some("demo");
+            app.add_plugins(TruckScenePlugin { demo });
         }
         Scene::Scenario(default_doc) => {
             app.add_plugins(ScenarioScenePlugin {

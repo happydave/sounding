@@ -29,24 +29,24 @@ use sounding_sim::terrain::Terrain;
 use sounding_sim::voxel::{Material, Part, PartKind, SuspensionSpec, Voxel, VoxelCraft};
 
 /// Maximum physics sub-steps per frame (keeps up at 60 fps with headroom).
-const MAX_SUBSTEPS: u32 = 64;
+pub(crate) const MAX_SUBSTEPS: u32 = 64;
 const MAX_TRACK: usize = 600;
 
 /// Rover acceleration gravity (m/s²).
-const ROVER_GRAVITY: f64 = 9.81;
+pub(crate) const ROVER_GRAVITY: f64 = 9.81;
 /// Voxel cell size (m) of the fixed sandbox chassis (WI 641). Editor-scale so the rover is a light
 /// buggy, not a 3-tonne solid-composite brick that the hills throw around. Wheel size, mounts, spawn,
 /// and the chase camera all scale from this.
 const ROVER_CELL: f64 = 0.3;
 // Drive feel — mirrors the workshop Test (`workshop_scene.rs`) so the standalone scene drives the same.
 /// Brake torque per kg of rover mass (so braking scales with the build).
-const ROVER_BRAKE_PER_KG: f64 = 35.0;
+pub(crate) const ROVER_BRAKE_PER_KG: f64 = 35.0;
 /// Steering lock (rad) at a standstill; tapers with speed (see [`STEER_SPEED_REF`]).
-const ROVER_STEER: f64 = 0.35;
+pub(crate) const ROVER_STEER: f64 = 0.35;
 /// Steer-input slew rate (per second) — a tap is a small correction, not instant full lock.
-const STEER_RATE: f64 = 3.0;
+pub(crate) const STEER_RATE: f64 = 3.0;
 /// Speed (m/s) at which steering authority halves: `ROVER_STEER / (1 + v/ref)`.
-const STEER_SPEED_REF: f64 = 7.0;
+pub(crate) const STEER_SPEED_REF: f64 = 7.0;
 
 /// The rover, its drivetrain groups + powertrain, drive intent, terrain, track trail, and accumulator.
 #[derive(Resource)]
