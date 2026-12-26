@@ -21,7 +21,7 @@ use sounding_sim::telemetry::RoverTelemetry;
 use sounding_sim::voxel::{Device, DeviceKind, Material, Voxel};
 
 /// The craft in the drive Test, standing on the pad.
-fn scene(craft: VoxelCraft) -> App {
+pub(super) fn scene(craft: VoxelCraft) -> App {
     let mut app = workshop(craft);
     toggle(&mut app);
     for _ in 0..60 {
@@ -30,7 +30,7 @@ fn scene(craft: VoxelCraft) -> App {
     app
 }
 
-fn state(app: &mut App) -> Mut<'_, RoverState> {
+pub(super) fn state(app: &mut App) -> Mut<'_, RoverState> {
     rover_mut(app).map_unchanged(|world| world.rover.as_mut().expect("the craft is a rover"))
 }
 
