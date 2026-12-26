@@ -23,7 +23,7 @@ tungstenite = "0.30"
 
 [dev-dependencies]
 # In-process socket round-trip test (the companion's client library).
-ureq = "3"
+ureq = { workspace = true }
 # Test fixtures build sim types (orbits, world positions) with glam vectors.
 glam = { workspace = true }
 tungstenite = "0.30"

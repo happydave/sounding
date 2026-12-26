@@ -10,4 +10,4 @@ description = "Sounding AI companion — an external agent that flies the craft 
 sounding_sim = { workspace = true }
 glam = { workspace = true }
 serde_json = { workspace = true }
-ureq = "3"
+ureq = { workspace = true }

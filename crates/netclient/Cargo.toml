@@ -15,7 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Blocking HTTP client (the companion's library); all I/O lives on the sync
 # worker thread, never on a frame path.
-ureq = "3"
+ureq = { workspace = true }
 # f64 vectors for record positions (same glam the sim re-exports).
 glam = { workspace = true }
 tungstenite = "0.30"
