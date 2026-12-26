@@ -24,6 +24,8 @@ use crate::vehicle::ground_points;
 use crate::voxel::{DeviceKind, PartKind, RimSpec, SuspensionSpec, TireSpec, VoxelCraft};
 use glam::{DMat3, DQuat, DVec3, IVec3};
 
+mod going_on;
+
 /// Longitudinal slip stiffness (shape of the slip-ratio → force curve).
 const C_LONG: f64 = 5.0;
 /// Lateral slip stiffness (shape of the slip-angle → force curve).

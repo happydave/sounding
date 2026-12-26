@@ -8,7 +8,7 @@ use sounding_sim::command::{Command, SasMode};
 use crate::gamepad::{GamepadMap, PadSample};
 
 use super::mode::WorkshopMode;
-use super::world::{CraftState, WorkshopWorld};
+use super::world::{CraftState, RoverState, WorkshopWorld};
 
 const THROTTLE_RATE: f64 = 1.0;
 
@@ -43,9 +43,9 @@ pub(super) fn workshop_input(
 ) {
     let pad = pad_map.sample(&gamepads);
     if keys.just_pressed(KeyCode::Backspace) {
-        // A fractured wreck can't reset in place (its intact meshes were despawned for debris);
+        // A shattered voxel rover can't reset in place (its intact meshes were despawned for debris);
         // return to Build instead, so re-entering Test rebuilds a fresh rover (WI 629).
-        if world.rover.as_ref().is_some_and(|rs| rs.fractured) {
+        if world.rover.as_ref().is_some_and(RoverState::shattered) {
             next_mode.set(WorkshopMode::Build);
         } else {
             world.reset();
@@ -147,9 +147,10 @@ fn drive_rover(keys: &ButtonInput<KeyCode>, pad: &PadSample, world: &mut Worksho
     let Some(rs) = world.rover.as_mut() else {
         return;
     };
-    if rs.fractured {
-        return; // driving ends once the chassis is debris (WI 629)
-    }
+    let Some(d) = rs.driven.as_mut() else {
+        return; // driving ends once there is no rover (WI 629)
+    };
+    let rover = &mut d.asm.rover;
     // Set the throttle/brake **intent**; the powertrain turns throttle into (fuel-gated) torque each
     // frame in `step_workshop` (WI 609). The gamepad triggers give bipolar analog throttle and win
     // over the digital keys when past the deadzone (WI 617).
@@ -163,7 +164,7 @@ fn drive_rover(keys: &ButtonInput<KeyCode>, pad: &PadSample, world: &mut Worksho
         0.0
     };
     rs.brake = if keys.pressed(KeyCode::Space) || pad.brake {
-        rs.rover.body.mass * ROVER_BRAKE_PER_KG
+        rover.body.mass * ROVER_BRAKE_PER_KG
     } else {
         0.0
     };
@@ -184,11 +185,9 @@ fn drive_rover(keys: &ButtonInput<KeyCode>, pad: &PadSample, world: &mut Worksho
     rs.steer_input += (target - rs.steer_input).clamp(-step, step);
     // Speed-sensitive authority: full lock when slow, progressively gentler with speed so a flick at
     // speed can't spin the rover.
-    let speed = rs.rover.body.velocity.length();
+    let speed = rover.body.velocity.length();
     let max_angle = ROVER_STEER / (1.0 + speed / STEER_SPEED_REF);
     // Coordinated counter-steer: each steered wheel's angle ∝ its longitudinal offset from the CoM,
     // so rear steer-wheels invert and the rover turns about itself instead of fighting itself.
-    let steer = rs.steer.clone();
-    let steer_input = rs.steer_input;
-    rs.rover.set_steer(steer_input, max_angle, &steer);
+    rover.set_steer(rs.steer_input, max_angle, &d.asm.steer);
 }

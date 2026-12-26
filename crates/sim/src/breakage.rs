@@ -21,10 +21,6 @@
 //!   re-deriving its own mass/inertia, conserving total momentum.
 
 use crate::active::ActiveBody;
-use crate::collision::{craft_bounds, craft_collision_shape, Bounds, CollisionShape};
-use crate::contact::{
-    body_contact, body_contact_wrench, ground_contact_wrench, pair_contact, ContactParams,
-};
 use crate::panel_mesh::{edge_cells, panel_edges};
 use crate::voxel::{Axis, VoxelCraft, PANEL_FILL};
 use glam::{DVec3, IVec3};
@@ -525,106 +521,6 @@ pub fn fracture_on_impact(
         return None;
     }
     fracture(craft, body, contact_force / body.mass)
-}
-
-/// A static (immovable) collider the debris stepper resolves fragments against — e.g. a pad obstacle
-/// (WI 674). Borrows the collider's authoritative body/shape so the caller's own obstacle type need
-/// not be visible here; the collider does not move (its contact reaction is discarded).
-pub struct StaticCollider<'a> {
-    pub body: &'a ActiveBody,
-    pub shape: &'a CollisionShape,
-    pub bounds: Option<Bounds>,
-}
-
-/// The ground and obstacle contact of a debris fragment of `mass` built from `voxels` at substep `dt`.
-pub fn debris_contact(mass: f64, voxels: &VoxelCraft, dt: f64) -> ContactParams {
-    body_contact(mass, voxels, dt)
-}
-
-/// The contact between two debris fragments with contacts `a` and `b`.
-pub fn debris_pair(a: &ContactParams, b: &ContactParams) -> ContactParams {
-    pair_contact(a, b)
-}
-
-/// Advance a set of fracture fragments one substep in a **local frame** (WI 629): each fragment is a
-/// rigid body under a constant gravity acceleration, a static `ground`, and pairwise inter-fragment
-/// contact, integrated via [`ActiveBody::integrate_wrench`]. This is the headless, rover-frame
-/// analogue of the rocket Test's app-side `step_fragments`: the rover Test calls it with
-/// `gravity = (0, -g, 0)` and a flat-pad `HalfSpace` ground. Fragments with degenerate mass
-/// properties contribute no shape/contact but are still integrated (gravity only), never panicking.
-/// Each fragment's contact is sized to it ([`debris_contact`], also against the obstacles) and each
-/// pair's is [`debris_pair`] of the two (WI 3121).
-pub fn step_debris(
-    fragments: &mut [(VoxelCraft, ActiveBody)],
-    ground: &CollisionShape,
-    obstacles: &[StaticCollider<'_>],
-    gravity: DVec3,
-    dt: f64,
-) {
-    let n = fragments.len();
-    let shapes: Vec<CollisionShape> = fragments
-        .iter()
-        .map(|(v, _)| craft_collision_shape(v))
-        .collect();
-    let bounds: Vec<Option<Bounds>> = fragments.iter().map(|(v, _)| craft_bounds(v)).collect();
-    let coms: Vec<DVec3> = fragments
-        .iter()
-        .map(|(v, _)| {
-            v.mass_properties()
-                .map(|mp| mp.center_of_mass)
-                .unwrap_or(DVec3::ZERO)
-        })
-        .collect();
-
-    let contact: Vec<ContactParams> = fragments
-        .iter()
-        .map(|(v, b)| debris_contact(b.mass, v, dt))
-        .collect();
-
-    let mut acc = vec![(DVec3::ZERO, DVec3::ZERO); n];
-    for (i, item) in acc.iter_mut().enumerate() {
-        let (_, b) = &fragments[i];
-        let own = contact[i];
-        item.0 += gravity * b.mass;
-        let (gf, gt) = ground_contact_wrench(b, &shapes[i], bounds[i], coms[i], ground, &own);
-        item.0 += gf;
-        item.1 += gt;
-        // Static obstacle contact (WI 674): each fragment is pushed out of the pad obstacles so the
-        // debris piles up against a wall instead of ghosting through it. The obstacle is immovable —
-        // its equal-and-opposite reaction is discarded.
-        for ob in obstacles {
-            let ((f, t), _) = body_contact_wrench(
-                b,
-                &shapes[i],
-                bounds[i],
-                coms[i],
-                ob.body,
-                ob.shape,
-                ob.bounds,
-                DVec3::ZERO,
-                &own,
-            );
-            item.0 += f;
-            item.1 += t;
-        }
-    }
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let (_, bi) = &fragments[i];
-            let (_, bj) = &fragments[j];
-            let pair = debris_pair(&contact[i], &contact[j]);
-            let ((fa, ta), (fb, tb)) = body_contact_wrench(
-                bi, &shapes[i], bounds[i], coms[i], bj, &shapes[j], bounds[j], coms[j], &pair,
-            );
-            acc[i].0 += fa;
-            acc[i].1 += ta;
-            acc[j].0 += fb;
-            acc[j].1 += tb;
-        }
-    }
-    for (i, (_, b)) in fragments.iter_mut().enumerate() {
-        b.integrate_wrench(acc[i].0, acc[i].1, dt);
-    }
 }
 
 #[cfg(test)]

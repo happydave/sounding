@@ -233,7 +233,7 @@ pub fn pair_contact(a: &ContactParams, b: &ContactParams) -> ContactParams {
 /// `v_rel = v_A(point) − v_B(point)`. `None` when the normal magnitude is non-positive (the
 /// contact is separating faster than the spring pushes — never adhesive). The reaction on body
 /// B is the negation of this force.
-fn penalty_contact_force(
+pub(crate) fn penalty_contact_force(
     normal: DVec3,
     depth: f64,
     v_rel: DVec3,
@@ -383,12 +383,12 @@ pub fn body_contact_wrench_stuck(
 
 /// World pose `(position, orientation)` that places `body`'s lattice-frame collision shape so
 /// the CoM at `dry_com` sits at `body.position`.
-fn shape_pose(body: &ActiveBody, dry_com: DVec3) -> (DVec3, DQuat) {
+pub(crate) fn shape_pose(body: &ActiveBody, dry_com: DVec3) -> (DVec3, DQuat) {
     (body.position - body.orientation * dry_com, body.orientation)
 }
 
 /// Contact-point velocity of `body` at world `point`: `v + ω × (point − CoM)`.
-fn point_velocity(body: &ActiveBody, point: DVec3) -> DVec3 {
+pub(crate) fn point_velocity(body: &ActiveBody, point: DVec3) -> DVec3 {
     body.velocity + body.angular_velocity().cross(point - body.position)
 }
 

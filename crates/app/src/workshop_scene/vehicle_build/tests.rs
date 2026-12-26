@@ -1,6 +1,7 @@
 use bevy::input::keyboard::Key;
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Sender};
+use std::sync::LazyLock;
 
 use bevy::camera::visibility::VisibilitySystems;
 use sounding_sim::collision::{craft_bounding_radius, BoxShape};
@@ -17,7 +18,7 @@ use crate::workshop_scene::camera::{chase_distance, frame_build};
 use crate::workshop_scene::markers::TestEntity;
 use crate::workshop_scene::tests::wheeled_lattice;
 use crate::workshop_scene::vehicle::tests::{
-    count, edit, hold, hud, press, rover, toggle, workshop, Folder,
+    count, driven, edit, hold, hud, press, toggle, workshop, Folder,
 };
 use crate::workshop_scene::vehicle_page::VehicleButton;
 
@@ -138,6 +139,17 @@ impl Bench {
             .unwrap_or_else(|| panic!("part {id} is not in view"))
     }
 
+    /// Takes off a part, and what is on it, with a right click.
+    fn take_off(&mut self, name: &str) {
+        let craft = self.craft().clone();
+        let id = id_of(&craft, name);
+        let at = self.pixel_on(id);
+        self.click(at, "right");
+        let gone = craft.vehicle_subtree(id);
+        let left = only(craft, |p| !gone.contains(&p.id));
+        assert_eq!(self.craft(), &left, "{name}");
+    }
+
     /// Picks a part and clicks at the middle of each of its places until none is free.
     fn place_all(&mut self, name: &str) {
         self.pick(name);
@@ -174,19 +186,19 @@ fn id_of(craft: &VoxelCraft, name: &str) -> u32 {
 
 // ---- building it --------------------------------------------------------------------------------
 
-/// Each part by the names of the points from it down to the root, without its id and the one it is on.
+/// The names of the mounting points from the root to a part.
+pub(in crate::workshop_scene) fn path_of(craft: &VoxelCraft, id: u32) -> String {
+    let mut path = String::new();
+    let mut part = craft.vehicle_part(id).unwrap();
+    while let Some(m) = &part.mounting {
+        path = format!("/{}{path}", m.point);
+        part = craft.vehicle_part(m.on).unwrap();
+    }
+    path
+}
+
+/// Each part by its path, without its id and the one it is on.
 fn by_path(craft: &VoxelCraft) -> BTreeMap<String, VehiclePart> {
-    let ids = craft.vehicle_parts.iter().map(|p| (p.id, p));
-    let parts: BTreeMap<u32, &VehiclePart> = ids.collect();
-    let path = |of: &VehiclePart| {
-        let mut p = of;
-        let mut path = String::new();
-        while let Some(m) = &p.mounting {
-            path = format!("{path}/{}", m.point);
-            p = parts[&m.on];
-        }
-        path
-    };
     let without_ids = |p: &VehiclePart| {
         let mounting = p.mounting.clone().map(|m| Mounting { on: 0, ..m });
         let p = p.clone();
@@ -197,7 +209,11 @@ fn by_path(craft: &VoxelCraft) -> BTreeMap<String, VehiclePart> {
         }
     };
     let parts = craft.vehicle_parts.iter();
-    parts.map(|p| (path(p), without_ids(p))).collect()
+    let paths: BTreeMap<_, _> = parts
+        .map(|p| (path_of(craft, p.id), without_ids(p)))
+        .collect();
+    assert_eq!(paths.len(), craft.vehicle_parts.len(), "two on one point");
+    paths
 }
 
 /// Asserts that two crafts have the same parts, their numbers equal within 1e-9.
@@ -225,8 +241,14 @@ fn assert_same_parts(got: &VoxelCraft, want: &VoxelCraft) {
     }
 }
 
-#[test]
-fn the_truck_can_be_put_together_with_the_mouse() {
+/// The truck put together with the mouse, some of it twice, and saved and opened again. Its ids have gaps,
+/// and its front wheels come after the rear ones.
+pub(in crate::workshop_scene) fn built_truck() -> VoxelCraft {
+    static BUILT: LazyLock<VoxelCraft> = LazyLock::new(put_together);
+    BUILT.clone()
+}
+
+fn put_together() -> VoxelCraft {
     let folder = Folder::new("by-mouse");
     let mut bench = Bench::open(default_lattice());
     bench.app.world_mut().resource_mut::<CraftFolders>().saves = folder.0.clone();
@@ -271,6 +293,11 @@ fn the_truck_can_be_put_together_with_the_mouse() {
         "bed",
     ];
     body.iter().for_each(|name| bench.place_all(name));
+    for name in ["bumper_rear", "cab"] {
+        bench.take_off(name);
+        bench.place_all(name);
+    }
+    bench.place_all("mirror");
     // The only file in the folder is the first in the list.
     save_empty_and_load(&mut bench, "half");
     std::fs::remove_file(folder.0.join("half.json")).unwrap();
@@ -287,18 +314,36 @@ fn the_truck_can_be_put_together_with_the_mouse() {
         "rear_shaft",
     ];
     running.iter().for_each(|name| bench.place_all(name));
-    assert_same_parts(bench.craft(), &shipped_truck());
+    // The front wheels hide the axle.
+    for name in ["wheel", "wheel", "front_axle"] {
+        bench.take_off(name);
+    }
+    for name in ["front_axle", "wheel", "leaf_spring", "shock", "front_shaft"] {
+        bench.place_all(name);
+    }
     save_empty_and_load(&mut bench, "whole");
-    let craft = bench.craft();
-    assert_same_parts(craft, &shipped_truck());
+    let craft = bench.craft().clone();
+    toggle(&mut bench.app);
+    assert_eq!(driven(&bench.app).asm.rover.wheels.len(), 4);
+    craft
+}
+
+#[test]
+fn the_truck_can_be_put_together_with_the_mouse() {
+    let craft = built_truck();
+    assert_same_parts(&craft, &shipped_truck());
+    let wheels = craft.vehicle_parts.iter().filter(|p| p.is_wheel());
+    let wheels: Vec<_> = wheels.map(|p| (path_of(&craft, p.id), p.id)).collect();
+    assert_eq!(wheels[0].0, "/rear_axle/hub_left");
+    assert!(wheels[3].1 > 37, "{wheels:?}");
     assert_eq!((craft.voxels.len(), craft.devices.len()), (0, 0));
 
-    let app = &mut bench.app;
+    let app = &mut workshop(craft);
     toggle(app);
-    assert_eq!(rover(app).rover.wheels.len(), 4);
+    assert_eq!(driven(app).asm.rover.wheels.len(), 4);
     hold(app, KeyCode::KeyS);
     (0..90).for_each(|_| app.update());
-    let speed = rover(app).rover.body.velocity.length();
+    let speed = driven(app).asm.rover.body.velocity.length();
     assert!(speed > 1.0, "it drives at {speed} m/s");
 }
 

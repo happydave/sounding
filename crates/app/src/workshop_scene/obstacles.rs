@@ -4,10 +4,13 @@ use bevy::math::{DMat3, DVec3};
 use bevy::prelude::*;
 
 use sounding_sim::active::ActiveBody;
-use sounding_sim::collision::{craft_body_shape, Bounds, BoxShape, CollisionShape, ConvexShape};
+use sounding_sim::collision::{
+    craft_body_shape, craft_bounds, Bounds, BoxShape, CollisionShape, ConvexShape,
+};
 use sounding_sim::contact::{
     body_contact_wrench, shape_vertices, sized_contact, vertices_inverse_mass, ContactParams,
 };
+use sounding_sim::debris::Shape;
 use sounding_sim::rover::{Rover, SUBSTEP_DT as ROVER_SUBSTEP_DT};
 use sounding_sim::voxel::VoxelCraft;
 
@@ -26,24 +29,55 @@ pub(super) fn rover_obstacles() -> Vec<Obstacle> {
     ]
 }
 
+/// The course for a craft with vehicle parts (WI 3633): the wall far enough ahead to reach a speed that
+/// breaks it, the rocks as far before the wall as [`rover_obstacles`] has them, and a post half way to
+/// catch a mirror on.
+pub(super) fn vehicle_obstacles(lattice: &VoxelCraft) -> Vec<Obstacle> {
+    // It starts with its centre of mass at z = 0.
+    let com = lattice
+        .mass_properties()
+        .map_or(0.0, |mp| mp.center_of_mass.z);
+    let nose = craft_bounds(lattice).map_or(0.0, |b| b.aabb_max.z) - com;
+    let mut course = rover_obstacles();
+    let farther = nose + WALL_AHEAD + course[0].half.z - course[0].body.position.z;
+    for o in &mut course {
+        o.body.position.z += farther;
+    }
+    course.push(Obstacle::new(
+        DVec3::new(POST_LEFT, 1.5, nose + POST_AHEAD),
+        DVec3::new(0.15, 1.5, 0.15),
+    ));
+    course
+}
+
+/// How far ahead of a vehicle's nose the wall's near face is (m).
+const WALL_AHEAD: f64 = 30.0;
+/// Where a vehicle's post is, ahead of its nose and to its left (m).
+const POST_AHEAD: f64 = 15.0;
+const POST_LEFT: f64 = 3.0;
+
 /// A static collidable obstacle on the rover pad (WI 610): a fixed box the rover bumps into.
 pub(super) struct Obstacle {
     /// Fixed body at the box centre (zero velocity, effectively infinite mass).
     pub(super) body: ActiveBody,
     pub(super) shape: CollisionShape,
     pub(super) bounds: Option<Bounds>,
+    /// The same shape, for the loose pieces.
+    pub(super) solid: Shape,
     /// Half-extents (m), for rendering the box mesh.
     pub(super) half: DVec3,
 }
 
 impl Obstacle {
-    fn new(center: DVec3, half: DVec3) -> Self {
+    pub(super) fn new(center: DVec3, half: DVec3) -> Self {
+        let shape = CollisionShape::CuboidCompound(vec![BoxShape {
+            center: DVec3::ZERO,
+            half_extents: half,
+        }]);
         Self {
             body: ActiveBody::new(center, DVec3::ZERO, 1.0e12, DMat3::IDENTITY),
-            shape: CollisionShape::CuboidCompound(vec![BoxShape {
-                center: DVec3::ZERO,
-                half_extents: half,
-            }]),
+            solid: Shape::of_obstacle(&shape),
+            shape,
             bounds: Some(Bounds {
                 aabb_min: -half,
                 aabb_max: half,

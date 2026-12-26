@@ -129,20 +129,35 @@ fn boxes_vs_plane(
 ) -> Vec<ContactPoint> {
     let mut out = Vec::new();
     for b in boxes {
-        for s in CORNER_SIGNS {
-            let local = b.center + b.half_extents * DVec3::from_array(s);
-            let corner = pose.0 + pose.1 * local;
-            let sd = corner.dot(normal) - offset;
-            if sd < 0.0 {
-                out.push(ContactPoint {
-                    point: corner,
-                    normal,
-                    depth: -sd,
-                });
-            }
-        }
+        points_vs_plane(box_corners(b), pose, normal, offset, &mut out);
     }
     out
+}
+
+fn box_corners(b: &BoxShape) -> impl Iterator<Item = DVec3> + '_ {
+    let corner = |s| b.center + b.half_extents * DVec3::from_array(s);
+    CORNER_SIGNS.into_iter().map(corner)
+}
+
+/// Each of a body's `points` below the plane is a contact.
+fn points_vs_plane(
+    points: impl Iterator<Item = DVec3>,
+    pose: Pose6,
+    normal: DVec3,
+    offset: f64,
+    out: &mut Vec<ContactPoint>,
+) {
+    for local in points {
+        let point = pose.0 + pose.1 * local;
+        let sd = point.dot(normal) - offset;
+        if sd < 0.0 {
+            out.push(ContactPoint {
+                point,
+                normal,
+                depth: -sd,
+            });
+        }
+    }
 }
 
 /// Each convex-part hull vertex below the ground plane is a contact pushing the craft
@@ -156,17 +171,7 @@ fn convexes_vs_plane(
 ) -> Vec<ContactPoint> {
     let mut out = Vec::new();
     for c in convexes {
-        for &p in &c.points {
-            let vertex = pose.0 + pose.1 * p;
-            let sd = vertex.dot(normal) - offset;
-            if sd < 0.0 {
-                out.push(ContactPoint {
-                    point: vertex,
-                    normal,
-                    depth: -sd,
-                });
-            }
-        }
+        points_vs_plane(c.points.iter().copied(), pose, normal, offset, &mut out);
     }
     out
 }
@@ -327,27 +332,152 @@ fn boxes_vs_boxes(
         for bb in boxes_b {
             let cb = Cuboid::new(to_v(bb.half_extents));
             let pb = box_pose(b_pose, bb);
-            let pos12 = pa.inv_mul(&pb); // pose of B in A's frame
-            let mut manifold: ContactManifold<(), ()> = ContactManifold::new();
-            contact_manifold_cuboid_cuboid(&pos12, &ca, &cb, prediction, &mut manifold);
-            if manifold.points.is_empty() {
-                continue;
-            }
-            // local_n1 is A's outward normal (A→B); the push-A-out direction is its negation.
-            let normal = -from_v(pa.transform_vector(manifold.local_n1));
-            for p in &manifold.points {
-                if p.dist <= 0.0 {
-                    out.push(ContactPoint {
-                        point: from_v(pa.transform_point(p.local_p1)),
-                        normal,
-                        depth: -p.dist,
-                    });
-                }
-            }
+            box_pair(&ca, &pa, &cb, &pb, prediction, &mut out);
         }
     }
     out
 }
+
+/// One pair of [`boxes_vs_boxes`].
+fn box_pair(
+    ca: &Cuboid,
+    pa: &Pose,
+    cb: &Cuboid,
+    pb: &Pose,
+    prediction: f64,
+    out: &mut Vec<ContactPoint>,
+) {
+    let pos12 = pa.inv_mul(pb); // pose of B in A's frame
+    let mut manifold: ContactManifold<(), ()> = ContactManifold::new();
+    contact_manifold_cuboid_cuboid(&pos12, ca, cb, prediction, &mut manifold);
+    if manifold.points.is_empty() {
+        return;
+    }
+    // local_n1 is A's outward normal (A→B); the push-A-out direction is its negation.
+    let normal = -from_v(pa.transform_vector(manifold.local_n1));
+    for p in &manifold.points {
+        if p.dist <= 0.0 {
+            out.push(ContactPoint {
+                point: from_v(pa.transform_point(p.local_p1)),
+                normal,
+                depth: -p.dist,
+            });
+        }
+    }
+}
+
+/// One convex solid of a body, in the body's frame, made ready once to be tried against others many times
+/// (WI 3633).
+#[derive(Clone, Debug)]
+pub struct Solid {
+    form: Form,
+    extent: BoxShape,
+}
+
+#[derive(Clone, Debug)]
+enum Form {
+    Box(BoxShape),
+    /// The corners it meets a plane with, and the hull it meets the rest with, if there is one.
+    Convex(Vec<DVec3>, Option<ConvexPolyhedron>),
+}
+
+impl Solid {
+    pub fn of_box(b: BoxShape) -> Self {
+        Self {
+            form: Form::Box(b),
+            extent: b,
+        }
+    }
+
+    pub fn convex(c: ConvexShape) -> Self {
+        let (low, high) = c
+            .points
+            .iter()
+            .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(low, high), p| {
+                (low.min(*p), high.max(*p))
+            });
+        let extent = BoxShape {
+            center: (low + high) / 2.0,
+            half_extents: (high - low) / 2.0,
+        };
+        Self {
+            form: Form::Convex(c.points.clone(), convex_poly(&c)),
+            extent,
+        }
+    }
+
+    /// A wheel about the x axis through `center`: a prism of `rolls` sides to a plane, and of the fewer
+    /// `meets` to another solid, which costs more the more corners it has.
+    pub fn wheel(center: DVec3, half_width: f64, radius: f64, rolls: usize, meets: usize) -> Self {
+        let prism = |sides: usize| -> Vec<DVec3> {
+            let corner = |i: usize| {
+                let at = std::f64::consts::TAU * (i / 2) as f64 / sides as f64;
+                let side = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+                center + DVec3::new(side * half_width, radius * at.cos(), radius * at.sin())
+            };
+            (0..2 * sides).map(corner).collect()
+        };
+        let hull = ConvexShape {
+            points: prism(meets),
+        };
+        Self {
+            form: Form::Convex(prism(rolls), convex_poly(&hull)),
+            extent: BoxShape {
+                center,
+                half_extents: DVec3::new(half_width, radius, radius),
+            },
+        }
+    }
+
+    /// The box, square to the body's axes, that holds it.
+    pub fn extent(&self) -> BoxShape {
+        self.extent
+    }
+
+    /// Adds its contacts with the plane `p·normal = offset`, each of its corners that is below it.
+    pub fn on_plane(&self, pose: Pose6, normal: DVec3, offset: f64, out: &mut Vec<ContactPoint>) {
+        match &self.form {
+            Form::Box(b) => points_vs_plane(box_corners(b), pose, normal, offset, out),
+            Form::Convex(points, _) => {
+                points_vs_plane(points.iter().copied(), pose, normal, offset, out);
+            }
+        }
+    }
+
+    /// Adds its contacts with another body's solid. Their normals push this one out.
+    pub fn against(&self, pose: Pose6, b: &Solid, b_pose: Pose6, out: &mut Vec<ContactPoint>) {
+        let (pa, pb) = (self.placed(pose), b.placed(b_pose));
+        let (a_box, b_box) = (self.cuboid(), b.cuboid());
+        if let (Form::Box(_), Form::Box(_)) = (&self.form, &b.form) {
+            box_pair(&a_box, &pa, &b_box, &pb, 0.0, out);
+        } else if let (Some(a), Some(b)) = (self.hull(&a_box), b.hull(&b_box)) {
+            pfm_pair(a, &pa, b, &pb, 0.0, out);
+        }
+    }
+
+    fn placed(&self, pose: Pose6) -> Pose {
+        match &self.form {
+            Form::Box(b) => box_pose(pose, b),
+            Form::Convex(..) => body_pose(pose),
+        }
+    }
+
+    fn cuboid(&self) -> Cuboid {
+        Cuboid::new(to_v(self.extent.half_extents))
+    }
+
+    /// What parry tries it as, `cuboid` being a box's. Nothing for corners with no hull.
+    fn hull<'a>(&'a self, cuboid: &'a Cuboid) -> Option<&'a dyn Hull> {
+        match &self.form {
+            Form::Box(_) => Some(cuboid),
+            Form::Convex(_, hull) => hull.as_ref().map(|h| h as &dyn Hull),
+        }
+    }
+}
+
+/// A shape [`pfm_pair`] takes.
+trait Hull: PolygonalFeatureMap + Shape {}
+impl<T: PolygonalFeatureMap + Shape> Hull for T {}
 
 #[cfg(test)]
 mod tests;

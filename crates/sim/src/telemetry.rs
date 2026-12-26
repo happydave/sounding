@@ -4,14 +4,13 @@
 //! not a separate model). WI 502's bus serves this over a transport; the AI
 //! companion, second-screen, and replay read the same shape. Rendering-free.
 
-use crate::active::ActiveBody;
 use crate::content::Setting;
 use crate::control::ControlTier;
+use crate::debris::Loose;
 use crate::flight::FlightCraft;
 use crate::orbit::Orbit;
 use crate::rover::Rover;
 use crate::sim::SimClock;
-use crate::voxel::VoxelCraft;
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -433,13 +432,17 @@ pub struct RoverTelemetry {
     /// Additive/serde-defaulted.
     #[serde(default)]
     pub fractured: bool,
-    /// Number of debris fragments while `fractured` (0 when intact). Additive/serde-defaulted.
+    /// Number of debris fragments while `fractured`, or of pieces that have come off a rover of vehicle
+    /// parts (WI 3633); 0 when intact. Additive/serde-defaulted.
     #[serde(default)]
     pub fragment_count: usize,
-    /// Whether the debris has settled (every fragment below a small speed). Meaningful only while
-    /// `fractured`. Additive/serde-defaulted.
+    /// Whether the debris has settled (every fragment below a small speed). `false` while there is none.
+    /// Additive/serde-defaulted.
     #[serde(default)]
     pub debris_at_rest: bool,
+    /// Number of vehicle parts on the rover (WI 3633). Left out for a rover built without any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vehicle_parts: Option<usize>,
 }
 
 /// One wheel's live state on the bus (WI 640).
@@ -518,6 +521,18 @@ impl RoverTelemetry {
             fractured: false,
             fragment_count: 0,
             debris_at_rest: false,
+            vehicle_parts: None,
+        }
+    }
+
+    /// The same, of a rover with so many vehicle parts on it, with what has come off it (WI 3633).
+    pub fn with_vehicle_parts(self, on: usize, loose: &[Loose]) -> Self {
+        let rest = |p: &Loose| p.body.velocity.length() < Self::DEBRIS_REST_SPEED;
+        Self {
+            vehicle_parts: Some(on),
+            fragment_count: loose.len(),
+            debris_at_rest: !loose.is_empty() && loose.iter().all(rest),
+            ..self
         }
     }
 
@@ -527,14 +542,13 @@ impl RoverTelemetry {
     /// Snapshot a **fractured** rover's debris (WI 629/671): the rover is gone, so report the
     /// aggregate — mass-weighted centroid `position`, total-momentum/total-mass `velocity`, the
     /// fragment count, and whether every piece has settled. `wheels` is empty and `orientation` is
-    /// identity (a debris field has no single body frame). Pure — borrows only the fragment
-    /// `(VoxelCraft, ActiveBody)` pairs.
-    pub fn from_debris(fragments: &[(VoxelCraft, ActiveBody)]) -> Self {
+    /// identity (a debris field has no single body frame). Pure — borrows only the pieces.
+    pub fn from_debris(fragments: &[Loose]) -> Self {
         let mut total_mass = 0.0;
         let mut weighted_pos = DVec3::ZERO;
         let mut momentum = DVec3::ZERO;
         let mut at_rest = true;
-        for (_, b) in fragments {
+        for b in fragments.iter().map(|p| &p.body) {
             // A degenerate (massless) fragment contributes nothing to the weighting.
             if b.mass > 0.0 {
                 total_mass += b.mass;
@@ -567,6 +581,7 @@ impl RoverTelemetry {
             fractured: true,
             fragment_count: fragments.len(),
             debris_at_rest: at_rest,
+            vehicle_parts: None,
         }
     }
 }

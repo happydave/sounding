@@ -2,7 +2,7 @@
 
 use bevy::prelude::*;
 
-use sounding_sim::rover::SUBSTEP_DT as ROVER_SUBSTEP_DT;
+use sounding_sim::rover::{ImpactOutcome, SUBSTEP_DT as ROVER_SUBSTEP_DT};
 
 /// Duration of the post-impact watch (s): how long after an impact to watch for a kraken / fall-through.
 const IMPACT_WATCH_SECONDS: f64 = 2.5;
@@ -53,8 +53,34 @@ pub(super) struct ImpactReport {
     pub(super) bent_rims: Vec<usize>,
     /// Wheels whose damper blew at this impact (WI 631b).
     pub(super) blown_dampers: Vec<usize>,
+}
+
+/// The last impact as the read-out shows it.
+pub(super) struct LastImpact {
+    /// What happened, in one line.
+    pub(super) line: String,
+    /// Whether it did any damage.
+    pub(super) damage: bool,
     /// Filled in when the post-impact watch finishes.
     pub(super) watch: Option<WatchResult>,
+}
+
+impl LastImpact {
+    pub(super) fn new(line: String, damage: bool) -> Self {
+        Self {
+            line,
+            damage,
+            watch: None,
+        }
+    }
+
+    /// The line, with the post-impact verdict once the watch finishes.
+    pub(super) fn hud_line(&self) -> String {
+        match &self.watch {
+            Some(w) => format!("{} · {}", self.line, w.verdict),
+            None => self.line.clone(),
+        }
+    }
 }
 
 /// The in-progress post-impact watch (WI 618): tracks the seconds after an impact for kraken /
@@ -69,6 +95,35 @@ pub(super) struct ImpactWatch {
 }
 
 impl ImpactReport {
+    /// Of a rover going at `speed`, met at `closing` m/s on what `impacted` says.
+    pub(super) fn new(
+        speed: f64,
+        closing: f64,
+        impacted: &'static str,
+        outcome: &ImpactOutcome,
+    ) -> Self {
+        Self {
+            speed,
+            closing,
+            impacted,
+            peak_wheel: outcome.peak_wheel,
+            demand: outcome.peak_demand,
+            capacity: outcome.peak_capacity,
+            sheared: outcome.sheared.clone(),
+            blown_tires: outcome.blown_tires.clone(),
+            bent_rims: outcome.bent_rims.clone(),
+            blown_dampers: outcome.blown_dampers.clone(),
+        }
+    }
+
+    /// Whether anything failed, a wheel or a part of one.
+    pub(super) fn damaged(&self) -> bool {
+        !(self.sheared.is_empty()
+            && self.blown_tires.is_empty()
+            && self.bent_rims.is_empty()
+            && self.blown_dampers.is_empty())
+    }
+
     /// A compact "what failed" summary across components and shear (WI 631b), or "intact".
     fn damage_summary(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -91,17 +146,13 @@ impl ImpactReport {
         }
     }
 
-    /// A one-line HUD summary (plus the post-impact verdict once the watch finishes).
+    /// A one-line HUD summary.
     pub(super) fn hud_line(&self) -> String {
         let result = self.damage_summary();
-        let base = format!(
+        format!(
             "impact: {:.1} m/s ({}) · load {:.1}/{:.1} m/s · {result}",
             self.closing, self.impacted, self.demand, self.capacity
-        );
-        match &self.watch {
-            Some(w) => format!("{base} · {}", w.verdict),
-            None => base,
-        }
+        )
     }
 
     /// A multi-line, copy-pasteable diagnostic block (logged to the console at each impact).

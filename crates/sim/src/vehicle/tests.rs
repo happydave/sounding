@@ -77,6 +77,12 @@ fn craft_of(vehicle_parts: Vec<VehiclePart>) -> VoxelCraft {
     }
 }
 
+/// The truck the game ships.
+pub(crate) fn shipped_truck() -> VoxelCraft {
+    let content = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content");
+    crate::library::load_craft(&content.join("blueprints/truck.json")).unwrap()
+}
+
 /// A 2,400 kg four-wheel-drive truck, 22 parts, standing on y = 0. Its front springs are shorter than
 /// its rear ones, and each wheel has a shear speed of its own.
 pub(crate) fn truck() -> VoxelCraft {

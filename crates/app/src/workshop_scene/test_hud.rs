@@ -61,31 +61,38 @@ pub(super) fn update_test_hud(
     );
     if let Ok(mut text) = hud.single_mut() {
         if let Some(rs) = &world.rover {
-            // Chassis fractured (WI 629): the rover is debris — show the wreck state, not drive stats.
-            if rs.fractured {
-                let pieces = rs.fragments.len();
-                let impact = rs
-                    .last_impact
-                    .as_ref()
-                    .map(|r| format!("\n{}", r.hud_line()))
-                    .unwrap_or_default();
-                text.0 = format!(
-                    "workshop · TEST ({scene_tag}){paused}\nCHASSIS FRACTURED — {pieces} piece(s)\ndriving ended · Backspace → BUILD to rebuild{impact}"
-                );
-                return;
-            }
-            let speed = rs.rover.body.velocity.length();
-            let height = rs.rover.height_above_terrain(&rs.ground);
-            let live = rs.rover.wheels.iter().filter(|w| !w.inert).count();
             let impact = rs
                 .last_impact
                 .as_ref()
                 .map(|r| format!("\n{}", r.hud_line()))
                 .unwrap_or_default();
+            // No rover left (WI 629): show the wreck state, not drive stats.
+            let Some(d) = &rs.driven else {
+                let pieces = rs.debris.pieces.len();
+                let (what, how) = if rs.shattered() {
+                    ("CHASSIS FRACTURED", "Backspace → BUILD to rebuild")
+                } else {
+                    ("WRECKED", "Backspace starts again")
+                };
+                text.0 = format!(
+                    "workshop · TEST ({scene_tag}){paused}\n{what} — {pieces} piece(s)\ndriving ended · {how}{impact}"
+                );
+                return;
+            };
+            let rover = &d.asm.rover;
+            let speed = rover.body.velocity.length();
+            let height = rover.height_above_terrain(&rs.ground);
+            let live = rover.wheels.iter().filter(|w| !w.inert).count();
+            let wheels = rover.wheels.len() + rs.lost.len();
+            // What is left of a craft with vehicle parts, once any has come off (WI 3633).
+            let on = d.craft.vehicle_parts.len();
+            let parts = match rs.lattice.vehicle_parts.len() - on {
+                0 => String::new(),
+                off => format!("\nparts:  {on} on, {off} off"),
+            };
             // Per-wheel component readout (WI 630): the lead wheel's grip, effective radius, slip, and
             // ride (sprung vs riding on the tire), so swapping a component shows a measurable change.
-            let tires = rs
-                .rover
+            let tires = rover
                 .wheels
                 .first()
                 .map(|w| {
@@ -97,10 +104,9 @@ pub(super) fn update_test_hud(
                 })
                 .unwrap_or_default();
             text.0 = format!(
-                "workshop · TEST ({scene_tag}){paused}\nspeed:  {speed:6.2} m/s\nheight: {height:6.2} m\nwheels: {live}/{}{tires}\n{}:  {:3.0}%{impact}",
-                rs.rover.wheels.len(),
-                rs.powertrain.label(),
-                rs.powertrain.fraction() * 100.0,
+                "workshop · TEST ({scene_tag}){paused}\nspeed:  {speed:6.2} m/s\nheight: {height:6.2} m\nwheels: {live}/{wheels}{parts}{tires}\n{}:  {:3.0}%{impact}",
+                d.asm.powertrain.label(),
+                d.asm.powertrain.fraction() * 100.0,
             );
             return;
         }
