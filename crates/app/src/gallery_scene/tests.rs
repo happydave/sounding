@@ -35,3 +35,32 @@ fn the_list_and_the_inspector_fit_and_stay_apart_for_every_part() {
         );
     }
 }
+
+#[test]
+fn the_inspector_says_what_the_kits_manifest_says_of_each_part() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets/models/rover-parts/manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut app = App::new();
+    app.insert_resource(Selected(None))
+        .add_systems(Update, update_inspector);
+    let text = app.world_mut().spawn((Text::default(), InspectorText)).id();
+    for (i, part) in CATALOG.iter().enumerate() {
+        app.world_mut().resource_mut::<Selected>().0 = Some(i);
+        app.update();
+        let shown = &app.world().get::<Text>(text).unwrap().0;
+        let kit = &manifest["parts"][part.name];
+        for line in [
+            format!("material: {}", kit["material_set"].as_str().unwrap()),
+            format!("orientation: {}", kit["orientation"].as_str().unwrap()),
+            format!("verts: {}", kit["verts"]),
+        ] {
+            assert!(
+                shown.lines().any(|l| l == line),
+                "{}: {line:?} is not in {shown:?}",
+                part.name
+            );
+        }
+    }
+}

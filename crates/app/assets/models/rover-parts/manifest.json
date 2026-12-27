@@ -1,0 +1,438 @@
+{
+  "frame": "+Y up, +Z forward, +X lateral(axle); metres; glTF Y-up",
+  "cell_size": 0.5,
+  "reference_cell": 0.5,
+  "parts": {
+    "tire": {
+      "file": "tire.glb",
+      "material": "rubber",
+      "origin": "hub centre",
+      "orientation": "+X axle; disc in YZ (rolls +Z)",
+      "verts": 192,
+      "material_set": "rubber",
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "uv_unwrap": "cylindrical (axle X)",
+      "bounds_m": {
+        "min": [-0.09, -0.3, -0.3],
+        "max": [0.09, 0.3, 0.3]
+      }
+    },
+    "rim": {
+      "file": "rim.glb",
+      "material": "metal",
+      "origin": "hub centre",
+      "orientation": "+X axle",
+      "verts": 256,
+      "material_set": "metal_panel",
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "uv_unwrap": "cylindrical (axle X)",
+      "bounds_m": {
+        "min": [-0.1, -0.185, -0.185],
+        "max": [0.1, 0.185, 0.185]
+      }
+    },
+    "suspension": {
+      "file": "suspension.glb",
+      "material": "metal_dark",
+      "origin": "axle (bottom)",
+      "orientation": "strut along +Y to chassis plate",
+      "verts": 152,
+      "material_set": "metal_panel",
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "uv_unwrap": "smart",
+      "bounds_m": {
+        "min": [-0.06, 0.0, -0.06],
+        "max": [0.06, 0.35, 0.06]
+      }
+    },
+    "seat": {
+      "file": "seat.glb",
+      "material": "fabric",
+      "origin": "base centre",
+      "orientation": "faces +Z, up +Y",
+      "verts": 48,
+      "material_set": "seat_fabric",
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "uv_unwrap": "smart",
+      "bounds_m": {
+        "min": [-0.17, 0.0, -0.175],
+        "max": [0.17, 0.375, 0.17]
+      }
+    },
+    "antenna": {
+      "file": "antenna.glb",
+      "material": "metal",
+      "origin": "base",
+      "orientation": "mast along +Y",
+      "verts": 610,
+      "material_set": "metal_panel",
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "uv_unwrap": "smart",
+      "bounds_m": {
+        "min": [-0.05, 0.0, -0.05],
+        "max": [0.05, 0.595, 0.05]
+      }
+    },
+    "solar_panel": {
+      "file": "solar_panel.glb",
+      "material": "solar_glass",
+      "origin": "base centre",
+      "orientation": "panel in XZ, normal +Y",
+      "verts": 80,
+      "material_set": "solar_cells",
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "uv_unwrap": "smart",
+      "bounds_m": {
+        "min": [-0.37, 0.0, -0.25],
+        "max": [0.37, 0.06, 0.25]
+      }
+    },
+    "bumper": {
+      "file": "bumper.glb",
+      "material": "metal_dark",
+      "origin": "mount centre",
+      "orientation": "long axis +X, front +Z",
+      "verts": 56,
+      "material_set": "metal_panel",
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "uv_unwrap": "smart",
+      "bounds_m": {
+        "min": [-0.36, -0.05, -0.02],
+        "max": [0.36, 0.05, 0.1]
+      }
+    },
+    "seat_leather": {
+      "file": "seat_leather.glb",
+      "origin": "base centre",
+      "orientation": "faces +Z, up +Y",
+      "material_set": "leather_light",
+      "uv_unwrap": "smart",
+      "verts": 48,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.17, 0.0, -0.175],
+        "max": [0.17, 0.375, 0.17]
+      }
+    },
+    "solar_panel_2x1": {
+      "file": "solar_panel_2x1.glb",
+      "origin": "base centre",
+      "orientation": "panel in XZ, normal +Y",
+      "material_set": "solar_cells_2x1",
+      "uv_unwrap": "smart",
+      "verts": 80,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.37, 0.0, -0.25],
+        "max": [0.37, 0.06, 0.25]
+      }
+    },
+    "steering_wheel": {
+      "file": "steering_wheel.glb",
+      "origin": "hub centre (column mount)",
+      "orientation": "rim in XY, faces +Z (driver); tilt via the column",
+      "material_set": "leather_light",
+      "uv_unwrap": "toroidal (axis Z)",
+      "verts": 664,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.198, -0.198, -0.025],
+        "max": [0.198, 0.198, 0.025]
+      }
+    },
+    "fuel_tank": {
+      "file": "fuel_tank.glb",
+      "origin": "bottom centre",
+      "orientation": "axis +Y; stacks up",
+      "material_set": "white_hull",
+      "uv_unwrap": "cylindrical (axis Y)",
+      "verts": 128,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.25, 0.0, -0.25],
+        "max": [0.25, 0.78, 0.25]
+      }
+    },
+    "nose_cone": {
+      "file": "nose_cone.glb",
+      "origin": "base centre",
+      "orientation": "axis +Y; tip up",
+      "material_set": "white_hull",
+      "uv_unwrap": "cylindrical (axis Y)",
+      "verts": 33,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.25, 0.0, -0.25],
+        "max": [0.25, 0.46, 0.25]
+      }
+    },
+    "engine_bell": {
+      "file": "engine_bell.glb",
+      "origin": "throat (top) centre",
+      "orientation": "axis +Y; exit flares down -Y",
+      "material_set": "heat_metal",
+      "uv_unwrap": "cylindrical (axis Y)",
+      "verts": 64,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.22, -0.3, -0.22],
+        "max": [0.22, 0.0, 0.22]
+      }
+    },
+    "decoupler": {
+      "file": "decoupler.glb",
+      "origin": "bottom centre",
+      "orientation": "axis +Y; inter-stage band",
+      "material_set": "metal_panel",
+      "uv_unwrap": "cylindrical (axis Y)",
+      "verts": 128,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.27, 0.0, -0.27],
+        "max": [0.27, 0.08, 0.27]
+      }
+    },
+    "fin": {
+      "file": "fin.glb",
+      "origin": "inner-bottom root",
+      "orientation": "blade +X, up +Y, thin Z",
+      "material_set": "metal_panel",
+      "uv_unwrap": "smart",
+      "verts": 24,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [0.0, 0.0, -0.01],
+        "max": [0.22, 0.3, 0.01]
+      }
+    },
+    "hatch_round": {
+      "file": "hatch_round.glb",
+      "origin": "hull-mount centre",
+      "orientation": "disc in XY, faces +Z",
+      "material_set": "metal_panel",
+      "uv_unwrap": "smart",
+      "verts": 328,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.2, -0.2, -0.02],
+        "max": [0.2, 0.2, 0.045]
+      }
+    },
+    "hatch_rect": {
+      "file": "hatch_rect.glb",
+      "origin": "hull-mount centre",
+      "orientation": "panel in XY, faces +Z",
+      "material_set": "metal_panel",
+      "uv_unwrap": "smart",
+      "verts": 72,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.17, -0.22, -0.02],
+        "max": [0.17, 0.22, 0.055]
+      }
+    },
+    "dish_small": {
+      "file": "dish_small.glb",
+      "origin": "back mount centre",
+      "orientation": "opens +Z",
+      "material_set": "white_hull",
+      "uv_unwrap": "smart",
+      "verts": 674,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.15, -0.15, 0.0],
+        "max": [0.15, 0.15, 0.3]
+      }
+    },
+    "dish_large": {
+      "file": "dish_large.glb",
+      "origin": "back mount centre",
+      "orientation": "opens +Z",
+      "material_set": "white_hull",
+      "uv_unwrap": "smart",
+      "verts": 674,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.35, -0.35, 0.0],
+        "max": [0.35, 0.35, 0.38]
+      }
+    },
+    "tablet": {
+      "file": "tablet.glb",
+      "origin": "back centre",
+      "orientation": "screen faces +Z",
+      "material_set": "screen_ui",
+      "uv_unwrap": "planar (front window), plain patch elsewhere",
+      "verts": 56,
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "bounds_m": {
+        "min": [-0.08, -0.12, 0.0],
+        "max": [0.08, 0.12, 0.012]
+      }
+    },
+    "motor": {
+      "file": "motor.glb",
+      "material": "metal",
+      "origin": "body centre (axle)",
+      "orientation": "+X axle; output shaft +X to wheel",
+      "verts": 792,
+      "material_set": "motor_casing",
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "uv_unwrap": "smart",
+      "bounds_m": {
+        "min": [-0.13, -0.125, -0.125],
+        "max": [0.25, 0.15, 0.125]
+      }
+    },
+    "battery": {
+      "file": "battery.glb",
+      "material": "battery",
+      "origin": "base centre",
+      "orientation": "upright box; terminals up +Y",
+      "verts": 304,
+      "material_set": "battery",
+      "embedded_maps": [
+        "albedo",
+        "normal",
+        "metallic_roughness"
+      ],
+      "uv_unwrap": "smart",
+      "split": true,
+      "subparts": [
+        {
+          "node": "battery_body",
+          "role": "body",
+          "material_set": "battery",
+          "base_color_factor": [0.06301, 0.088656, 0.254152, 1.0]
+        },
+        {
+          "node": "battery_lid",
+          "role": "lid",
+          "material_set": "battery",
+          "base_color_factor": [0.194618, 0.194618, 0.194618, 1.0]
+        },
+        {
+          "node": "battery_terminal_pos",
+          "role": "terminal",
+          "polarity": "positive",
+          "material_set": "metal_panel",
+          "base_color_factor": [1.0, 0.0, 0.0, 1.0]
+        },
+        {
+          "node": "battery_terminal_neg",
+          "role": "terminal",
+          "polarity": "negative",
+          "material_set": "metal_panel",
+          "base_color_factor": [0.0, 0.0, 0.0, 1.0]
+        }
+      ],
+      "bounds_m": {
+        "min": [-0.16, 0.0, -0.12],
+        "max": [0.16, 0.26, 0.12]
+      }
+    }
+  },
+  "textured": true,
+  "texture_size": 512,
+  "surfaces": "AI PBR (pbr-materials: Z-Image albedo -> normal/metallic-roughness), embedded in glb",
+  "schema_version": 4,
+  "id": "rover-parts",
+  "class": "mechanical-part-collection",
+  "license_record": {
+    "status": "clean",
+    "commercial_in_game": true,
+    "standalone_redistributable": true,
+    "source": {
+      "kind": "local-generation",
+      "note": "asset-harness clean lane; AI PBR surfaces generated locally (pbr-materials)"
+    }
+  },
+  "provenance": {
+    "source_of_truth": "manual-import",
+    "generator_script": "blender_parts.py"
+  }
+}

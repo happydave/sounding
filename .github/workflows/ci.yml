@@ -70,5 +70,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-pil fonts-dejavu-core
       - run: /usr/bin/python3 -m unittest discover -s dev/lane
       - run: /usr/bin/python3 -m unittest discover -s dev -p 'test_mp_*.py'
+      - run: /usr/bin/python3 dev/check_assets.py
+      - run: /usr/bin/python3 -m unittest discover -s dev -p test_check_assets.py
       - run: /usr/bin/python3 -m unittest discover -s dev/mcp -p test_screenshot.py
       - run: timeout -k 5 60 /usr/bin/python3 dev/mcp/test_bridge.py

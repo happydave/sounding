@@ -273,6 +273,7 @@ fn update_inspector(sel: Res<Selected>, mut q: Query<&mut Text, With<InspectorTe
         None => "(no part selected)".to_string(),
         Some(i) => {
             let p = &CATALOG[i];
+            let facts = p.facts();
             let mass = part_device_mass(p, DISPLAY_CELL)
                 .map(|m| format!("\ndevice mass: {m:.1} kg (@ {DISPLAY_CELL} m cell)"))
                 .unwrap_or_default();
@@ -284,9 +285,9 @@ fn update_inspector(sel: Res<Selected>, mut q: Query<&mut Text, With<InspectorTe
                 "{}\ncategory: {}\nmaterial: {}\norientation: {}\nverts: {}{}{}",
                 p.name,
                 p.category.label(),
-                p.material_set,
-                p.orientation,
-                p.verts,
+                facts.material_set,
+                facts.orientation,
+                facts.verts,
                 device,
                 mass,
             )

@@ -3,6 +3,7 @@
 - [scenes.md](scenes.md) — every scene and command, with controls
 - [building.md](building.md) — the crates, what to install, building, testing, the gates
 - [content.md](content.md) — the content documents: packs, settings, scenarios, missions, vehicle parts
+- [assets.md](assets.md) — the models that come from the asset catalogue, and how they are updated
 - [runtime-bus.md](runtime-bus.md) — telemetry and commands over local HTTP, and the AI companion
 - [multiplayer.md](multiplayer.md) — the universe server, joining it, and the end-to-end harnesses
 - [visual-tests.md](visual-tests.md) — the lane that compares rendered frames

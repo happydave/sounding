@@ -35,6 +35,9 @@ headless() {
 echo "$(cargo --version) at $(git rev-parse --short HEAD)"
 # A test module of 100 lines or more lives in its own file outside a crate root (WI 2982).
 gate inline-tests env PYTHONDONTWRITEBYTECODE=1 python3 dev/extract_test_modules.py --check 100
+# The assets taken from the catalogue are the ones their lockfile names (docs/assets.md).
+gate assets     env PYTHONDONTWRITEBYTECODE=1 python3 dev/check_assets.py
+gate assets-py  env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev -p test_check_assets.py
 gate fmt-check  cargo fmt --all --check
 gate build      cargo build
 gate build-dev  cargo build -p sounding --features dev

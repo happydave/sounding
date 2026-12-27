@@ -32,7 +32,8 @@
 - Test the headless core (no display required): `cargo test -p sounding_sim`
 - Quality gates: `dev/gates.sh [tag]` runs the full chain as discrete steps — no inline
   `#[cfg(test)]` module of 100 lines or more outside a crate root
-  (`dev/extract_test_modules.py --check 100`), `cargo fmt --all --check`, `cargo build` (plain
+  (`dev/extract_test_modules.py --check 100`), the assets against their lockfile
+  (`dev/check_assets.py`, [assets.md](assets.md)) and that check's tests, `cargo fmt --all --check`, `cargo build` (plain
   and `--features dev`), `cargo clippy --all-targets` (plain and
   `dev`, warnings denied), `cargo test --workspace`, the Python unit tests of `dev/lane`,
   `dev/mp_e2e.py` (`dev/test_mp_e2e.py`), the scripted fly-in (`dev/test_mp_flyin.py`), the dev
@@ -47,7 +48,7 @@
 
 Running the server, joining it and adding a headless peer are in [multiplayer.md](multiplayer.md). Continuous
 integration ([ci.yml](../.github/workflows/ci.yml)) runs formatting, clippy, the tests of the crates that need
-no window, and the headless checks.
+no window, the Python tests, the asset check and the headless checks.
 
 ## Notes
 

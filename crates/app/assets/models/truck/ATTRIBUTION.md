@@ -6,7 +6,6 @@ repository, **engine-spikes** (`truck/godot` at `3f91c4d`), which holds the sour
 (`content/catalogs/vehicle-parts.ron`) says which part uses which file and where it mounts, and the workshop and `-- truck`
 draw them (WIs 3623, 3631).
 
-`kit_seat.glb` is from asset-harness's mechanical kit: Blender geometry with a Z-Image surface (Apache-2.0). The steering
-wheel is the same kit's, in `../parts/`.
+The seats and the steering wheel are asset-harness's mechanical kit's, in `../rover-parts/`.
 
 License: Apache-2.0 / MIT. No generated mesh is among these files.

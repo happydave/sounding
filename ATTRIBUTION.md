@@ -43,7 +43,7 @@ each folder records the tools and their terms.
 | PBR material sets (sixteen, four maps each) | `crates/app/assets/materials/` | albedo generated with Z-Image (Apache-2.0), the other maps derived from it; see [materials/ATTRIBUTION.md](crates/app/assets/materials/ATTRIBUTION.md) |
 | Packed terrain textures (`terrain_*.ktx2`, three) | `crates/app/assets/materials/` | ten of these sets, the terrain ones, packed into texture arrays; same terms |
 | Terrain mesh (`terrain.glb`) | `crates/app/assets/models/` | Z-Image concept → MoGe-2 depth (`Ruicheng/moge-2-vitl-normal`, MIT; DINOv2 Apache-2.0) → Blender displacement; see [models/ATTRIBUTION.md](crates/app/assets/models/ATTRIBUTION.md) |
-| Mechanical-kit parts (22 `.glb` files) | `crates/app/assets/models/parts/` | scripted in Blender, with Z-Image surfaces (Apache-2.0); see [parts/ATTRIBUTION.md](crates/app/assets/models/parts/ATTRIBUTION.md) |
-| Truck parts (20 `.glb` files) | `crates/app/assets/models/truck/` | scripted in Blender, with a seat from the mechanical kit; see [truck/ATTRIBUTION.md](crates/app/assets/models/truck/ATTRIBUTION.md) |
+| Mechanical-kit parts (22 `.glb` files and their manifest) | `crates/app/assets/models/rover-parts/` | scripted in Blender, with Z-Image surfaces (Apache-2.0); see [rover-parts/ATTRIBUTION.md](crates/app/assets/models/rover-parts/ATTRIBUTION.md) |
+| Truck parts (19 `.glb` files) | `crates/app/assets/models/truck/` | scripted in Blender; the truck's seats and steering wheel are the mechanical kit's; see [truck/ATTRIBUTION.md](crates/app/assets/models/truck/ATTRIBUTION.md) |
 
 The shader in `crates/app/assets/shaders/` is this project's own code.
