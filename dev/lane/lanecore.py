@@ -41,7 +41,10 @@ def parse_config(text):
 
 
 def guard_argv(config, wi):
-    """The guard's argument list for one run."""
+    """The guard's argument list for one run. Raises ValueError for a blank work item, which a claim tool
+    can read as "any claim"."""
+    if not str(wi).strip():
+        raise ValueError("--wi is blank")
     return [a.replace("{host}", config["host"]).replace("{wi}", str(wi)) for a in config["guard"]]
 
 

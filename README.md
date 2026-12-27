@@ -1,6 +1,6 @@
 # Sounding
 
-![An ocean world from 1,000 km, under a night sky of real stars](docs/images/planet.jpg)
+![An ocean world from 1,000 km, with stars behind it](docs/images/planet.jpg)
 
 Sounding is a space-flight sandbox in the spirit of Kerbal Space Program, written in Rust with the
 [Bevy](https://bevyengine.org) engine. You build craft from blocks and parts, and fly, drive, sail or sink
@@ -14,8 +14,8 @@ covers both ends, from orbit to the sea floor.
 |---|---|
 | ![A green 4x4 truck driving over cracked ground](docs/images/truck.jpg) | ![The truck in the workshop, with the parts palette](docs/images/workshop.jpg) |
 | A truck built from 37 parts, each with its own mass and mounting point | The workshop, where vehicles are built and then test-driven |
-| ![A cratered moon with bright ray systems](docs/images/moon.jpg) | ![A rocket on its launch pad, with the flight display](docs/images/rocket.jpg) |
-| A generated moon, to land and drive on | A rocket on the pad, ready to fly by hand |
+| ![A cratered moon with bright ray systems](docs/images/moon.jpg) | ![A rocket standing on the ground, with the flight display](docs/images/rocket.jpg) |
+| A generated moon, seen from orbit | A rocket ready to fly by hand |
 
 ## What works
 
@@ -66,7 +66,7 @@ Start each with `cargo run -p sounding -- <scene>`.
 | `dive` | Orbit to atmosphere to ocean, in one continuous fall | Watch |
 | `harbor` | Build a boat, float it, dive it | `Enter` build or float, `W` `A` `S` `D` drive, `F`/`G` dive and surface |
 | `surface 7 ocean` | Fly over a generated ocean world | `W` `A` `S` `D` move, `R`/`F` up and down, arrows look |
-| `moon` | Drive a rover on a generated moon | `W`/`S` drive, `A`/`D` steer |
+| `moon` | Drive a rover, drawn as a wireframe, on a generated moon | `W`/`S` drive, `A`/`D` steer |
 
 With no scene, the game opens an older block editor. [docs/scenes.md](docs/scenes.md) lists every scene and
 command.

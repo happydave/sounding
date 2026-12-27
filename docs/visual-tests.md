@@ -61,10 +61,11 @@ without it:
 {"host": "gpuhost", "guard": ["my-claims", "check", "{host}", "{wi}"]}
 ```
 
-- `host` is the capture host's ssh name. It needs Rust, Python 3 with Pillow, an NVIDIA GPU, and a ComfyUI
-  server on port 8188, which the lane asks to free its GPU memory.
+- `host` is the capture host's ssh name. It needs Rust, rsync, Python 3 with Pillow, an NVIDIA GeForce RTX 5090
+  (`ADAPTER` in `dev/lane/lanecore.py`: a frame from any other adapter fails), and a ComfyUI server on port 8188,
+  which the lane asks to free its GPU memory.
 - `guard` is a command that says whether the host is free for this run. It runs before the copy and again before
   the build, with `{host}` and `{wi}` (the `--wi` argument) replaced, and any exit but 0 refuses the run. A host
   that nobody shares can use `["true"]`.
 
-The golden images are not in this repository, so a run elsewhere needs goldens of its own (`approve`).
+The golden images are not in this repository, so a run on another host with that GPU needs goldens of its own (`approve`).

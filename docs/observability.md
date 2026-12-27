@@ -12,7 +12,7 @@ build/speed). The items below remove that blindfold.
 
 | Thread | Why | Status / work item |
 | --- | --- | --- |
-| **Vehicle (craft) save/load** | Save a built rover/craft to a file; reload it. Saves the user re-building; lets the assistant load the *exact* craft under test. | **Done (WI 637)** — `editor.rs` `K` save / `O` open `craft.json` via the versioned `persist` envelope. |
+| **Vehicle (craft) save/load** | Save a built rover/craft to a file; reload it. Saves the user re-building; lets the assistant load the *exact* craft under test. | **Done (WI 637)** — `K` saves and `O` opens a named craft in `saves/crafts/` (`craft_library.rs`), via the versioned `persist` envelope. |
 | **World pause** | Freeze the running scene to inspect a state without it evolving. | **Done (WI 638)** — `P` emits `Command::SetPaused` on the bus; `workshop`/`rover`/`play` gate their step on `SimClock.paused`, with a `⏸ PAUSED` HUD banner (`crate::pause`). |
 | **World save/load + save-file inspector** | Persist a whole scenario (craft + world + clock); a CLI/tool to **dump/inspect** a save file so the assistant can read what's there. | **Save and resume done (WI 553)** — `F5` in a scenario scene and `-- resume`. The *inspector tool* is not built. |
 | **Dev MCP (live introspection)** | An MCP bridge to the running game so the assistant can query ECS state / telemetry / the command bus live. | **Done (WI 639/640) and grown into the "Glass Cockpit"** — see below. Remaining follow-up: user registers the MCP. |
@@ -75,7 +75,7 @@ Summary:
 
 ## Notes
 
-- Keep all of this **dev-only** (cargo `dev` feature) and out of release/headless builds.
+- The bus is in every build of the game. Keep Bevy's Remote Protocol **dev-only** (cargo `dev` feature).
 - The `Telemetry` snapshot and `Command` envelope are the **versioned public surface** — prefer
   exposing observability through them (sweep consumers on change) rather than ad-hoc taps.
 - Save-file formats should reuse the versioned `persist` path; the inspector reads the same format.

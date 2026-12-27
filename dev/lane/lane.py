@@ -343,9 +343,10 @@ def cmd_run(a):
             refuse(f"--against: {e}")
     try:
         config = lane_config(CONFIG)
+        guard = core.guard_argv(config, a.wi)
     except ValueError as e:
         refuse(str(e))
-    host, guard = config["host"], core.guard_argv(config, a.wi)
+    host = config["host"]
     why = guard_refusal(guard)
     if why:
         refuse(why)

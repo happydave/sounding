@@ -1054,7 +1054,7 @@ fn raise_interior_water(
     }
 }
 
-/// Middle-drag orbit (L/R swapped per Dave), wheel zoom.
+/// Writes the Float read-out.
 fn update_hud(readout: Res<HarborReadout>, mut hud: Query<&mut Text, With<Hud>>) {
     if let Ok(mut text) = hud.single_mut() {
         // Net buoyancy is the displaced weight minus the hull weight: ~0 floating at its waterline,

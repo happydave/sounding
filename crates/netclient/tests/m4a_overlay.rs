@@ -152,7 +152,10 @@ fn engagement_forms_motion_flows_and_a_stalled_member_is_demoted() {
     wait("alice's engagement dissolved", 10, || {
         tick_clocks(&p, true);
         let a = p.alice.shared.lock().unwrap();
-        a.engagement.is_none() && a.presences.is_empty()
+        // The poll can end the engagement before the push event is drained.
+        a.engagement.is_none()
+            && a.presences.is_empty()
+            && a.push_events.iter().any(|l| l.starts_with("dissolved"))
     });
     {
         let a = p.alice.shared.lock().unwrap();

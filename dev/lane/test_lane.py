@@ -47,6 +47,9 @@ class Config(unittest.TestCase):
         c = core.parse_config(json.dumps(self.GOOD))
         self.assertEqual(c, self.GOOD)
         self.assertEqual(core.guard_argv(c, 3001), ["claims", "gpuhost", "--for=3001", "x"])
+        for blank in ("", " "):
+            with self.subTest(wi=blank), self.assertRaisesRegex(ValueError, "--wi is blank"):
+                core.guard_argv(c, blank)
 
     def test_each_unusable_file_is_refused_by_the_part_at_fault(self):
         bad = [("not JSON", "{"), ("not JSON", ""), ("object", "[]"),
@@ -92,9 +95,9 @@ class RunGuard(unittest.TestCase):
             self.addCleanup(setattr, lane, name, getattr(lane, name))
             setattr(lane, name, value)
 
-    def run_exit(self):
+    def run_exit(self, wi="3001"):
         with self.assertRaises(SystemExit) as cm:
-            lane.main(["run", "--wi", "3001"])
+            lane.main(["run", "--wi", wi])
         self.assertFalse(os.path.exists(lane.REPO))
         return cm.exception.code
 
@@ -104,6 +107,11 @@ class RunGuard(unittest.TestCase):
     def test_a_guard_that_fails_refuses_before_anything_else_starts(self):
         write_json(lane.CONFIG, {"host": "gpuhost", "guard": ["claims", "{host}", "{wi}"]})
         self.assertEqual((self.run_exit(), self.calls), (2, [["claims", "gpuhost", "3001"]]))
+
+    def test_a_blank_work_item_refuses_before_the_guard(self):
+        self.rc = 0
+        write_json(lane.CONFIG, {"host": "gpuhost", "guard": ["claims", "{host}", "{wi}"]})
+        self.assertEqual((self.run_exit(wi=""), self.calls), (2, []))
 
 
 class RunHost(unittest.TestCase):
