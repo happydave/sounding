@@ -181,18 +181,18 @@
       "vbios": "98.02.2E.00.F3"
     },
     "gallery@start": {
-      "approved_at": "2026-12-19T10:31:54-07:00",
+      "approved_at": "2026-12-27T12:34:15-07:00",
       "bevy": "0.20.1",
-      "code_tree_sha256": "3b4df0955b6d8c11d8232f120d950c1ebc9f3ccd68de6647c90f6bf1cdd78c4c",
-      "commit": "f0e9ea57ecab8c17c1f46ab5acbf01a6d516a2ac",
+      "code_tree_sha256": "53bd57b3395e4b908474892f62e4b0cb5bfac3114ec87dc2245691252d3cece2",
+      "commit": "a252979a2886fa714edb8e5b59a2498d4296afc9",
       "driver": "620.73.04",
       "gpu": "NVIDIA GeForce RTX 5090",
       "host": "ai3",
       "kernel": "7.0.0-44-generic",
-      "pixel_sha256": "6e60b58d25bd6995231bf736d1c4e315deb8709464d965f623212a2f3726e78d",
-      "png_sha256": "5b8c998e76a6df56f14a0636d961d5390c19b953b210dc8540f48f4abfc43fb7",
+      "pixel_sha256": "7a45253374835cdcc1247e7018a148e8e107ba73ce25d134db94c1d780f2fd60",
+      "png_sha256": "0964559cc338326de08faec4157edf20a39cccdea0ae031e489d87cc78385154",
       "resolution": "1280x720",
-      "run_id": "20261219-023505-3b4df095",
+      "run_id": "20261227-013747-53bd57b3",
       "size": [
         1280,
         720
@@ -681,23 +681,23 @@
       "vbios": "98.02.2E.00.F3"
     },
     "workshop@start": {
-      "approved_at": "2026-12-25T09:17:52-07:00",
+      "approved_at": "2026-12-27T12:34:15-07:00",
       "bevy": "0.20.1",
-      "code_tree_sha256": "0026ab8618f0d672a513c71a2dfcde60837762ad3e6bb5f4ac5b363ef25cf6e9",
-      "commit": "c655e2c67bc753ece6d367c115a02e4e1cef6dac",
+      "code_tree_sha256": "53bd57b3395e4b908474892f62e4b0cb5bfac3114ec87dc2245691252d3cece2",
+      "commit": "a252979a2886fa714edb8e5b59a2498d4296afc9",
       "driver": "620.73.04",
       "gpu": "NVIDIA GeForce RTX 5090",
       "host": "ai3",
       "kernel": "7.0.0-44-generic",
-      "pixel_sha256": "56633fc9e5ffcbfbc792d0e4ed9a3d8069c2a45bf5f1afa9c89bef44668c8d5f",
-      "png_sha256": "5326a12db6aaa1a0a0e95f26c4fd22177175205729fa0cdde45efbf01e56f5a2",
+      "pixel_sha256": "ac8e7f42b03ab3f63c79d52079f8b1849e794ed51b63402bd8df013e2a291bcd",
+      "png_sha256": "0a4180292e7d956462e3881993de642483357d0384330fdcb6c0c69c575ad39a",
       "resolution": "1280x720",
-      "run_id": "20261225-065157-0026ab86",
+      "run_id": "20261227-013747-53bd57b3",
       "size": [
         1280,
         720
       ],
-      "tree_dirty": true,
+      "tree_dirty": false,
       "vbios": "98.02.2E.00.F3"
     },
     "workshop@test": {
