@@ -9,9 +9,9 @@ committed here, so **building and running the game needs neither the service nor
 | The version taken, with each file's SHA-256 and size | [dev/assets/assets.lock.json](../dev/assets/assets.lock.json) |
 | The files | `crates/app/assets/models/<asset>/` |
 
-Today that is one asset, `rover-parts`: the mechanical kit's 22 parts and `manifest.json`, which gives each part's
-size, orientation, surface and vertex count. The game's own numbers for a part, such as its mass, strength and mounting
-place, are not in it. They are in `crates/app/src/parts.rs`, `crates/sim/src/voxel.rs` and
+`rover-parts` is the mechanical kit: its parts, and `manifest.json`, which gives each part's size, orientation, surface
+and vertex count. The game's own numbers for a part, such as its mass, strength and mounting place, are in
+`crates/app/src/parts.rs`, `crates/sim/src/voxel.rs` and
 [content/catalogs/vehicle-parts.ron](../content/catalogs/vehicle-parts.ron).
 
 `dev/check_assets.py` compares the files with the lockfile. The gates and continuous integration run it. A file changed
