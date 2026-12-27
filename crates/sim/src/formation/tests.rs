@@ -1396,10 +1396,9 @@ fn calibration_report() {
 // =======================================================================
 // WI 952 reality audit — report-only probe machinery.
 //
-// Everything below measures engine demographics against the discover.md
-// observational benchmarks. Report-only
-// (plan I-3): nothing here asserts a band; the probe prints.
-// Deterministic (plan I-2): pinned corpora only — the §G 512-seed
+// Everything below measures engine demographics against observational
+// benchmarks. Report-only: nothing here asserts a band; the probe prints.
+// Deterministic: pinned corpora only — the §G 512-seed
 // property corpus × `fixture_stars()`, plus pinned [Fe/H] grids on pinned
 // fixture clones. Test-side libm (`powf`/`ln`/`cbrt`) is fine per the
 // source-scan exemption.
