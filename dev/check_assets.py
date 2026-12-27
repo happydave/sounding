@@ -4,11 +4,12 @@
 Usage: dev/check_assets.py [<repository root>]
 
 Each file the lockfile names must be under crates/app/assets/models/<asset>/ with its size and hash,
-and nothing else may be there but ATTRIBUTION.md. Exits 0 when so, and 1 with a line for each fault.
+and nothing else may be there but ATTRIBUTION.md, nor any link. Exits 0 when so, and 1 with a line for each fault.
 """
 import hashlib
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 INTENT = "dev/assets/intent.json"
@@ -32,9 +33,9 @@ def check(root):
         intent = json.loads((root / INTENT).read_text(encoding="utf-8"))
         lock = json.loads((root / LOCK).read_text(encoding="utf-8"))
         lane = intent.get("lane")
-        wanted = {e["id"] for e in intent["entries"]}
-        locked = {a["id"]: {r["format"]: (r["content_hash"], r["bytes"]) for r in a["representations"]}
-                  for a in lock["resolved"]}
+        wanted = [e["id"] for e in intent["entries"]]
+        locked = [(a["id"], [(r["format"], r["content_hash"], r["bytes"]) for r in a["representations"]])
+                  for a in lock["resolved"]]
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         return [f"cannot read {INTENT} and {LOCK}: {type(e).__name__}: {e}"], 0
 
@@ -43,22 +44,36 @@ def check(root):
         faults.append(f"{INTENT}: the lane is {lane!r}, and must be {LANE!r}")
     if not locked:
         faults.append(f"{LOCK}: names no asset")
-    faults += [f"{i}: in the intent and not in the lockfile" for i in sorted(wanted - set(locked))]
-    faults += [f"{i}: in the lockfile and not in the intent" for i in sorted(set(locked) - wanted)]
-    for asset, files in sorted(locked.items()):
-        bad = [n for n in (asset, *files) if not one_name(n)]
-        if bad:
-            faults += [f"{asset}: {n!r} is not a plain name" for n in bad]
-            continue
+    names = [*wanted, *(a for a, _ in locked), *(f[0] for _, files in locked for f in files)]
+    bad = dict.fromkeys(repr(n) for n in names if not one_name(n))
+    if bad:
+        return faults + [f"{n} is not a plain name" for n in bad], 0
+
+    assets = Counter(a for a, _ in locked)
+    faults += [f"{i}: in the intent and not in the lockfile" for i in sorted(set(wanted) - set(assets))]
+    faults += [f"{i}: in the lockfile and not in the intent" for i in sorted(set(assets) - set(wanted))]
+    faults += [f"{i}: in the lockfile more than once" for i, n in sorted(assets.items()) if n > 1]
+    for asset, files in locked:
         folder = root / ASSETS / asset
-        there = {p.name for p in folder.iterdir()} if folder.is_dir() else set()
-        faults += [f"{asset}/{n}: not in the lockfile" for n in sorted(there - set(files) - OURS)]
-        for name, (digest, size) in sorted(files.items()):
-            if not (folder / name).is_file():
+        if folder.is_symlink():
+            faults.append(f"{asset}: is a link")
+        if not files:
+            faults.append(f"{asset}: the lockfile names no file")
+        formats = Counter(name for name, _, _ in files)
+        faults += [f"{asset}/{f}: in the lockfile more than once" for f, n in sorted(formats.items()) if n > 1]
+        there = {p.name: p.is_symlink() for p in folder.iterdir()} if folder.is_dir() else {}
+        faults += [f"{asset}/{n}: not in the lockfile" for n in sorted(set(there) - set(formats) - OURS)]
+        faults += [f"{asset}/{n}: is a link" for n in sorted(there) if there[n]]
+        for name, digest, size in sorted(files):
+            try:
+                data = (folder / name).read_bytes()
+            except FileNotFoundError:
                 faults.append(f"{asset}/{name}: missing")
                 continue
+            except OSError as e:
+                faults.append(f"{asset}/{name}: cannot be read: {e.strerror}")
+                continue
             compared += 1
-            data = (folder / name).read_bytes()
             if len(data) != size:
                 faults.append(f"{asset}/{name}: {len(data)} bytes, the lockfile says {size}")
             elif "sha256:" + hashlib.sha256(data).hexdigest() != digest:

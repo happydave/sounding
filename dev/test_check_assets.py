@@ -110,6 +110,46 @@ class CheckAssets(unittest.TestCase):
         self.lock["resolved"] = []
         self.refused("names no asset", "kit: in the intent and not in the lockfile")
 
+    def test_an_asset_locked_twice(self):
+        first = {"id": "kit", "representations": [entry("wheel.glb", b"round thinG"), entry("gone.glb", b"")]}
+        self.lock["resolved"].insert(0, first)
+        self.refused("kit: in the lockfile more than once", "kit/manifest.json: not in the lockfile",
+                     "kit/gone.glb: missing", "kit/wheel.glb: its hash is not")
+
+    def test_a_file_locked_twice(self):
+        self.reps.insert(0, entry("wheel.glb", b"round thinG"))
+        self.refused("kit/wheel.glb: in the lockfile more than once", "kit/wheel.glb: its hash is not")
+
+    def test_an_asset_with_no_file(self):
+        self.reps.clear()
+        for name in FILES:
+            (self.kit / name).unlink()
+        self.refused("kit: the lockfile names no file")
+
+    def test_a_file_that_is_a_link(self):
+        (self.kit / "wheel.glb").rename(self.root / "elsewhere")
+        (self.kit / "wheel.glb").symlink_to(self.root / "elsewhere")
+        self.refused("kit/wheel.glb: is a link")
+
+    def test_a_folder_that_is_a_link(self):
+        self.kit.rename(self.root / "elsewhere")
+        self.kit.symlink_to(self.root / "elsewhere")
+        self.refused("kit: is a link")
+
+    def test_a_file_that_cannot_be_read(self):
+        (self.kit / "wheel.glb").unlink()
+        (self.kit / "wheel.glb").mkdir()
+        self.refused("kit/wheel.glb: cannot be read")
+
+    def test_a_name_that_is_not_text(self):
+        self.lock["resolved"].append({"id": 7, "representations": []})
+        self.refused("7 is not a plain name")
+        self.lock["resolved"][1]["id"] = ["kit"]
+        self.refused("['kit'] is not a plain name")
+        del self.lock["resolved"][1]
+        self.intent["entries"].append({"id": 7})
+        self.refused("7 is not a plain name")
+
     def test_a_file_name_that_leaves_the_folder(self):
         outside = self.kit.parent / "out.glb"
         outside.write_bytes(b"outside")

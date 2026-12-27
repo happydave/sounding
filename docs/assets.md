@@ -29,7 +29,9 @@ dev/check_assets.py
 ```
 
 - **`not in the lockfile`** names a file the new version no longer has. `sync` deletes nothing, so delete it.
+- **An asset taken out of the intent** leaves its folder behind, which the check does not look at. Delete it.
 - **If `sync` stops partway,** some files are new and some old. Run it again.
+- **If `sync` exits 2,** it could not get some files, or their hashes were wrong. It names them and leaves the old ones.
 - **If `sync` exits 3,** the version has been withdrawn, for its licence for instance. The files are written all the
   same; take another version before you commit them.
 
