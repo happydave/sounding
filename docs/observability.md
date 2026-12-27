@@ -2,7 +2,7 @@
 
 How to **see what a running scenario is doing** — for faster iteration and so an AI assistant can
 inspect the exact situation being tested (instead of re-deriving it from playtest prose). This is the
-standing reference; the actionable items are tracked as work items (linked below).
+standing reference.
 
 Motivation: several recent rover playtest loops were slow because the assistant couldn't see the
 running build (e.g. the ramp-lip kraken was only found by reproducing headlessly and guessing the
@@ -14,7 +14,7 @@ build/speed). The items below remove that blindfold.
 | --- | --- | --- |
 | **Vehicle (craft) save/load** | Save a built rover/craft to a file; reload it. Saves the user re-building; lets the assistant load the *exact* craft under test. | **Done (WI 637)** — `editor.rs` `K` save / `O` open `craft.json` via the versioned `persist` envelope. |
 | **World pause** | Freeze the running scene to inspect a state without it evolving. | **Done (WI 638)** — `P` emits `Command::SetPaused` on the bus; `workshop`/`rover`/`play` gate their step on `SimClock.paused`, with a `⏸ PAUSED` HUD banner (`crate::pause`). |
-| **World save/load + save-file inspector** | Persist a whole scenario (craft + world + clock); a CLI/tool to **dump/inspect** a save file so the assistant can read what's there. | Partly designed: **WI 537** (fp-world-save, deferred) and **WI 553** (sc-content-aware-persistence, pending — subsumes 537). The *inspector tool* is the new, assistant-facing piece → tracked in 553's scope / a small CLI. |
+| **World save/load + save-file inspector** | Persist a whole scenario (craft + world + clock); a CLI/tool to **dump/inspect** a save file so the assistant can read what's there. | **Save and resume done (WI 553)** — `F5` in a scenario scene and `-- resume`. The *inspector tool* is not built. |
 | **Dev MCP (live introspection)** | An MCP bridge to the running game so the assistant can query ECS state / telemetry / the command bus live. | **Done (WI 639/640) and grown into the "Glass Cockpit"** — see below. Remaining follow-up: user registers the MCP. |
 
 (Foundational observability already exists: **WI 499** observability harness + physics-invariant
@@ -22,7 +22,7 @@ metrics; `crates/sim/src/{telemetry,diagnostics}.rs`; the `Telemetry` snapshot i
 
 ## The Glass Cockpit (sub-initiative `sounding-observability`, 642–648 done)
 
-The dev-MCP thread became its own [design + sub-initiative](../../../tickets/docs/projects/sounding/observability/project.md)
+The dev-MCP thread became its own design
 ("Glass Cockpit"): make the running sim legible to a human and to the assistant, on the always-on bus.
 Shipped (crate ≥ 0.1.78), four layers:
 
@@ -47,7 +47,7 @@ Shipped (crate ≥ 0.1.78), four layers:
   deterministic crash-cam is the deferred WI 649 (needs the world-save line + a determinism audit).
 
 **dev-MCP tools** (`dev/mcp/sounding_mcp.py`): `get_telemetry`, `get_telemetry_history`,
-`get_screenshot`, `replay`, `send_command`. The bridge is a stdlib stdio proxy over the bus; its
+`get_screenshot`, `replay`, `send_command`, `send_input`, `set_camera`, `get_camera`, `set_overlay`. The bridge is a stdlib stdio proxy over the bus; its
 self-test (`test_bridge.py`) covers the toolset without a window.
 
 **Rover drive feel (650/651), found via the cockpit:** the slip cue showed the rover spinning its
@@ -57,7 +57,7 @@ up; the slip indicator/cockpit signal confirm it. A motor-stat-selection follow-
 
 ## Dev-MCP findings (WI 639 spike — resolved)
 
-Full write-up: `tickets/docs/pending/639-snd-dev-mcp-spike/spike.md`. Summary:
+Summary:
 
 - **Verdict: GO**, via the **command bus** (`bus.rs`, always-on `127.0.0.1:8787`), not BRP-generic.
   The bus is always compiled (no `dev` rebuild), already JSON, and a **versioned public surface**
@@ -79,4 +79,3 @@ Full write-up: `tickets/docs/pending/639-snd-dev-mcp-spike/spike.md`. Summary:
 - The `Telemetry` snapshot and `Command` envelope are the **versioned public surface** — prefer
   exposing observability through them (sweep consumers on change) rather than ad-hoc taps.
 - Save-file formats should reuse the versioned `persist` path; the inspector reads the same format.
-</content>

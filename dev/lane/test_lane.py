@@ -1,7 +1,7 @@
 """Unit tests for the visual-test lane's pure parts and image checks (WI 2991).
 
 Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev/lane
-No test starts the app, ssh, rsync or reeve, and no test hands a destructive step a path it did not
+No test starts the app, ssh, rsync or a configured guard, and no test hands a destructive step a path it did not
 create: the predicates are called directly.
 """
 import json
@@ -10,8 +10,11 @@ import shutil
 import stat
 import sys
 import tempfile
+import types
 import unittest
 
+# A path that does not exist, so no test reads the machine's own configuration.
+os.environ["SOUNDING_LANE_CONFIG"] = os.path.join(tempfile.gettempdir(), "no-such-dir", "sounding-lane.json")
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lanecore as core  # noqa: E402
@@ -19,7 +22,7 @@ import laneimg  # noqa: E402
 import lane  # noqa: E402
 from PIL import Image  # noqa: E402
 
-HW = {"host": "ai3", "gpu": "NVIDIA GeForce RTX 5090", "driver": "615.71.09", "vbios": "98", "kernel": "7"}
+HW = {"host": "gpuhost", "gpu": "NVIDIA GeForce RTX 5090", "driver": "615.71.09", "vbios": "98", "kernel": "7"}
 POSE = {"id": "p@start", "args": ["p"], "golden": True, "shot_frame": 600, "ready_window": 300,
         "size": [8, 8]}
 
@@ -35,6 +38,103 @@ def png(path, colour=(10, 20, 30), size=(8, 8), poke=None):
         im.putpixel(poke[0], poke[1])
     im.save(path)
     return path
+
+
+class Config(unittest.TestCase):
+    GOOD = {"host": "gpuhost", "guard": ["claims", "{host}", "--for={wi}", "x"]}
+
+    def test_a_good_file_and_its_guard(self):
+        c = core.parse_config(json.dumps(self.GOOD))
+        self.assertEqual(c, self.GOOD)
+        self.assertEqual(core.guard_argv(c, 3001), ["claims", "gpuhost", "--for=3001", "x"])
+
+    def test_each_unusable_file_is_refused_by_the_part_at_fault(self):
+        bad = [("not JSON", "{"), ("not JSON", ""), ("object", "[]"),
+               ("`host`", {"guard": ["true"]}), ("`host`", {"host": " ", "guard": ["true"]}),
+               ("`host`", {"host": 3, "guard": ["true"]}),
+               ("`guard`", {"host": "h"}), ("`guard`", {"host": "h", "guard": None}),
+               ("`guard`", {"host": "h", "guard": []}), ("`guard`", {"host": "h", "guard": "true"}),
+               ("`guard`", {"host": "h", "guard": ["true", 1]}), ("`guard`", {"host": "h", "guard": ["true", ""]})]
+        for part, doc in bad:
+            with self.subTest(doc=doc), self.assertRaisesRegex(ValueError, part):
+                core.parse_config(doc if isinstance(doc, str) else json.dumps(doc))
+
+    def test_the_guard_permits_only_on_exit_zero(self):
+        def exits(rc):
+            return lambda argv: types.SimpleNamespace(returncode=rc)
+
+        def absent(argv):
+            raise FileNotFoundError(2, "No such file or directory")
+
+        self.assertIsNone(lane.guard_refusal(["g", "h"], run=exits(0)))
+        self.assertIn("`g h` exited 1", lane.guard_refusal(["g", "h"], run=exits(1)))
+        self.assertIn("`g h` exited -9", lane.guard_refusal(["g", "h"], run=exits(-9)))
+        self.assertIn("`g h` did not run", lane.guard_refusal(["g", "h"], run=absent))
+
+
+class RunGuard(unittest.TestCase):
+    """`run` up to its guard. `lane.out` is replaced, so nothing past the guard could start either."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.calls = []
+        self.rc = 1
+
+        def out(cmd, **_):
+            self.calls.append(cmd)
+            if cmd[0] != "claims":
+                raise AssertionError(f"started {cmd}")
+            return types.SimpleNamespace(returncode=self.rc, stdout="", stderr="")
+
+        for name, value in (("CONFIG", os.path.join(self.d, "lane.json")), ("out", out),
+                            ("REPO", os.path.join(self.d, "repo"))):
+            self.addCleanup(setattr, lane, name, getattr(lane, name))
+            setattr(lane, name, value)
+
+    def run_exit(self):
+        with self.assertRaises(SystemExit) as cm:
+            lane.main(["run", "--wi", "3001"])
+        self.assertFalse(os.path.exists(lane.REPO))
+        return cm.exception.code
+
+    def test_no_configuration_refuses_before_anything_starts(self):
+        self.assertEqual((self.run_exit(), self.calls), (2, []))
+
+    def test_a_guard_that_fails_refuses_before_anything_else_starts(self):
+        write_json(lane.CONFIG, {"host": "gpuhost", "guard": ["claims", "{host}", "{wi}"]})
+        self.assertEqual((self.run_exit(), self.calls), (2, [["claims", "gpuhost", "3001"]]))
+
+
+class RunHost(unittest.TestCase):
+    """`run` from the guard to the build, every process it would start replaced by a recorder."""
+
+    def test_every_step_names_the_configured_host_and_a_lapsed_guard_stops_the_build(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        write_json(os.path.join(d, "lane.json"), {"host": "gpuhost", "guard": ["claims", "{wi}"]})
+        calls, guards = [], [0, 1]
+        empty_tree = core.code_tree_hash([])
+
+        def run(cmd, **kw):
+            calls.append((cmd, kw.get("input") or ""))
+            if cmd[0] == "claims":
+                return types.SimpleNamespace(returncode=guards.pop(0), stdout="", stderr="")
+            text = "http=200" if "/free" in calls[-1][1] else empty_tree if "treehash" in calls[-1][1] else ""
+            return types.SimpleNamespace(returncode=0, stdout=text, stderr="")
+
+        fake = types.SimpleNamespace(run=run, STDOUT=None)
+        for name, value in (("CONFIG", os.path.join(d, "lane.json")), ("REPO", d), ("subprocess", fake)):
+            self.addCleanup(setattr, lane, name, getattr(lane, name))
+            setattr(lane, name, value)
+        with self.assertRaises(SystemExit) as cm:
+            lane.main(["run", "--wi", "3001"])
+        self.assertEqual((cm.exception.code, guards), (2, []))
+        self.assertFalse([c for c in calls if "cargo build" in c[1]])
+        remote = [c[0] for c in calls if c[0][0] in ("ssh", "rsync")]
+        self.assertEqual([c[0] for c in remote], ["ssh", "rsync", "ssh", "ssh"])
+        for cmd in remote:
+            self.assertTrue("gpuhost" in cmd or "gpuhost:sounding-lane/tree/" in cmd, cmd)
 
 
 class TreeHash(unittest.TestCase):
@@ -102,10 +202,10 @@ class Prune(unittest.TestCase):
 
 class RunRemoval(unittest.TestCase):
     def test_only_a_fully_verified_run_directly_under_runs(self):
-        runs = "/home/x/sounding-lane/runs"
+        runs = "/srv/x/sounding-lane/runs"
         files = {"a": "1", "b": "2"}
         self.assertEqual(core.may_remove_run(runs + "/r1", runs, dict(files), dict(files)), (True, ""))
-        for path in (runs, "/home/x", runs + "/r1/deeper", "/", ""):
+        for path in (runs, "/srv/x", runs + "/r1/deeper", "/", ""):
             self.assertFalse(core.may_remove_run(path, runs, files, files)[0], path)
         self.assertFalse(core.may_remove_run(runs + "/r1", runs, {"a": "1"}, files)[0])
         self.assertFalse(core.may_remove_run(runs + "/r1", runs, {"a": "1", "b": "x"}, files)[0])
@@ -666,16 +766,21 @@ class CompareRuns(unittest.TestCase):
             lane.main(["compare", run, "--against", broken])
         self.assertEqual(cm.exception.code, 2)
 
-    def test_run_against_a_missing_reference_refuses_before_the_claim_check(self):
+    def test_run_against_a_missing_reference_refuses_before_the_guard(self):
         calls = []
-        saved = lane.claim_live
-        # The double refuses, so a reference check moved after the claim still stops before ssh.
-        lane.claim_live = lambda wi: calls.append(wi) and False
+        saved = lane.lane_config
+
+        # The double refuses, so a reference check moved after the guard still stops before ssh.
+        def config(path):
+            calls.append(path)
+            raise ValueError("refused")
+
+        lane.lane_config = config
         try:
             with self.assertRaises(SystemExit) as cm:
                 lane.main(["run", "--wi", "3001", "--against", os.path.join(self.d, "nope")])
         finally:
-            lane.claim_live = saved
+            lane.lane_config = saved
         self.assertEqual((cm.exception.code, calls), (2, []))
         self.assertFalse(os.path.exists(os.path.join(self.repo, "tmp")))
 

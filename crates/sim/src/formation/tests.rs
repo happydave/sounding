@@ -1397,9 +1397,8 @@ fn calibration_report() {
 // WI 952 reality audit — report-only probe machinery.
 //
 // Everything below measures engine demographics against the discover.md
-// observational benchmarks (docs/pending/952-…/discover.md). Report-only
-// (plan I-3): nothing here asserts a band; the probe prints, the durable
-// judgment lives in docs/projects/sounding/worldbuilding/reality-audit.md.
+// observational benchmarks. Report-only
+// (plan I-3): nothing here asserts a band; the probe prints.
 // Deterministic (plan I-2): pinned corpora only — the §G 512-seed
 // property corpus × `fixture_stars()`, plus pinned [Fe/H] grids on pinned
 // fixture clones. Test-side libm (`powf`/`ln`/`cbrt`) is fine per the
@@ -1890,8 +1889,7 @@ fn audit_metallicity_sweep(seeds: &[u64]) {
 /// WI 952 reality-audit probe (dev tool, run explicitly with
 /// --nocapture): prints every §B facet statistic per fixture over the
 /// 512-seed §G property corpus, plus the facet-2 metallicity-swept
-/// corpora. Report-only — the durable, severity-ranked judgment lives in
-/// docs/projects/sounding/worldbuilding/reality-audit.md.
+/// corpora. Report-only.
 #[test]
 #[ignore = "WI 952 reality-audit probe; run explicitly with --nocapture"]
 fn reality_audit_report() {

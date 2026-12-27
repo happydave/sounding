@@ -18,8 +18,7 @@
 //! `synth_*` constructors invent devices a player should place and a catalog
 //! should describe; the assembly hardcodes world/medium conventions the
 //! scenario document should supply. Each site below carries a `SCAFFOLD:`
-//! marker naming its replacement route; the inventory lives at
-//! `docs/projects/sounding/scaffolding.md`. The flood physics (`FloodComps`,
+//! marker naming its replacement route. The flood physics (`FloodComps`,
 //! `step_flooding`, `unflooded_cells`) is real engine and stays.
 
 use crate::active::ActiveBody;

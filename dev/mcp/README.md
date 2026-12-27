@@ -50,12 +50,12 @@ python3 -m unittest discover -s dev/mcp -p test_screenshot.py   # get_screenshot
 
 ## Register it with Claude — **user step (not done automatically)**
 
-Per project convention, registering tooling into your Claude config is left to you. Easiest is the CLI:
+Replace `/path/to/sounding` with your clone. Easiest is the CLI:
 
 ```sh
 claude mcp add sounding --scope user \
   --env SOUNDING_BUS_URL=http://127.0.0.1:8787 \
-  -- python3 /home/notdave/Documents/projects/sounding/dev/mcp/sounding_mcp.py
+  -- python3 /path/to/sounding/dev/mcp/sounding_mcp.py
 ```
 
 (`--` separates Claude's own flags from the command to run.) Verify with `claude mcp list`.
@@ -66,7 +66,7 @@ claude mcp add sounding --scope user \
 ```sh
 claude mcp add-json sounding --scope user '{
   "command": "python3",
-  "args": ["/home/notdave/Documents/projects/sounding/dev/mcp/sounding_mcp.py"],
+  "args": ["/path/to/sounding/dev/mcp/sounding_mcp.py"],
   "env": { "SOUNDING_BUS_URL": "http://127.0.0.1:8787" }
 }'
 ```
@@ -78,7 +78,7 @@ Or edit `~/.claude.json` (or a project `.mcp.json`) by hand — *this* is where 
   "mcpServers": {
     "sounding": {
       "command": "python3",
-      "args": ["/home/notdave/Documents/projects/sounding/dev/mcp/sounding_mcp.py"],
+      "args": ["/path/to/sounding/dev/mcp/sounding_mcp.py"],
       "env": { "SOUNDING_BUS_URL": "http://127.0.0.1:8787" }
     }
   }
@@ -94,5 +94,3 @@ The spike's recommended follow-up — rover pose / contact signals in `Telemetry
 (the `rover` block: pose, `hull_penetration`, per-wheel state); the bridge forwarded it unchanged, as
 predicted. Later additions rode the same pattern: history (644), screenshots (647), replay (648),
 debug camera (784), and input injection (830 — the one tool that needs a `--features dev` game build).
-
-For the full go/no-go and the BRP-vs-command-bus decision, see the work item's `spike.md`.

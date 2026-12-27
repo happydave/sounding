@@ -44,8 +44,7 @@ pub struct GamepadMap {
     /// Throttle reverse / decrease.
     pub throttle_rev: GamepadButton,
 
-    // Bumpers + buttons (digital). The unified ground/air layout (see
-    // `docs/projects/sounding/controller-mapping-research.md`) puts yaw on the bumpers so the right
+    // Bumpers + buttons (digital). The unified ground/air layout puts yaw on the bumpers so the right
     // stick is free for the camera, and the rover handbrake on a bumper too; the same physical
     // button means different things per scene, which is fine — each scene reads only its own field.
     /// Flight yaw left (bumper).

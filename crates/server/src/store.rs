@@ -3,8 +3,7 @@
 //! explicit `now` (monotonic seconds, caller-supplied), so time is fully
 //! test-controlled and the store never simulates or reads a clock.
 //!
-//! Rules enforced here (multiplayer design, `tickets/docs/projects/sounding/
-//! multiplayer/design.md`):
+//! Rules enforced here:
 //! - **Bounded storage**: exactly one current record per vessel id (a tombstone
 //!   is that one row); a monotonic change cursor; no queues, no history.
 //! - **Single-writer authority**: first publish of an unknown vessel grants the

@@ -3,8 +3,7 @@
 //! Where autopilot lives: the inner-loop executor (`Flight Control`) is always
 //! present, but what a craft can do *autonomously* is a function of its mounted
 //! **control devices** and available **power** — the root of the autopilot tier
-//! ladder (the Starbase chassis / MechJeb-as-a-part pattern, generalised; see
-//! `tickets/docs/projects/sounding/design.md` → *Control Computers*).
+//! ladder (the Starbase chassis / MechJeb-as-a-part pattern, generalised).
 //!
 //! Three device functions (WI 570 — placed devices carry these as data, assembled by
 //! [`assemble_control`]):

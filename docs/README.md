@@ -1,52 +1,15 @@
-# Sounding — repo docs
+# Sounding: documents
 
-Map of where things live. This repo (`sounding`) is the **code**; the **planning/backlog**
-lives in the workflow ticket tree (a separate location), and this folder points to both.
+- [scenes.md](scenes.md) — every scene and command, with controls
+- [building.md](building.md) — the crates, what to install, building, testing, the gates
+- [content.md](content.md) — the content documents: packs, settings, scenarios, missions, vehicle parts
+- [runtime-bus.md](runtime-bus.md) — telemetry and commands over local HTTP, and the AI companion
+- [multiplayer.md](multiplayer.md) — the universe server, joining it, and the end-to-end harnesses
+- [visual-tests.md](visual-tests.md) — the lane that compares rendered frames
+- [observability.md](observability.md) — how to see what a running scene is doing
+- [../ARCHITECTURE.md](../ARCHITECTURE.md) — the code map; read it first to find code
+- [../CLAUDE.md](../CLAUDE.md) — conventions for coding sessions
+- [../dev/mcp/README.md](../dev/mcp/README.md) — the development MCP bridge over the runtime bus
 
-## In this repo (code-adjacent docs)
-
-- [`../ARCHITECTURE.md`](../ARCHITECTURE.md) — the LLM-oriented **code map**: crate layout, the
-  `Forbidden:`/`Required:` boundaries, the component index, and the primary data flow. Read this first
-  to find code.
-- [`../CLAUDE.md`](../CLAUDE.md) — load-bearing repo conventions (headless-crate rule, command-routed
-  state, **scale-relative physics** + its relationships/dissipative corollaries, dev-feature gating,
-  one-patch-per-ticket).
-- [`../README.md`](../README.md) — build/run, and the catalog of `cargo run -p sounding -- <scene>`
-  scenarios.
-- [`observability.md`](observability.md) — how to **observe a running scenario** (dev tooling: craft
-  save/load + world pause (done), the dev-MCP bridge, BRP, save-file inspection, world save). The
-  standing reference for the observability work.
-- [`../dev/mcp/README.md`](../dev/mcp/README.md) — the dev-only **MCP bridge** over the runtime bus
-  (`get_telemetry`/`send_command`); run it, self-test it, and register it (WI 639).
-
-## Planning / backlog (workflow tickets, outside this repo)
-
-Source of truth for *what to build and why* (do not duplicate it here — link to it):
-
-- **Sounding (parent):** `tickets/docs/projects/sounding/project.md` — the game vision, the
-  Toys/foundation, the dev-tooling plan (BRP + MCP), and the run catalog.
-- **Sounding — Rover:** `tickets/docs/projects/sounding-rover/project.md` — the buildable-rover
-  initiative backlog (the active line), with `design.md`, `design-drivetrain.md`, `design-contact.md`
-  and their reviews.
-- **Other Sounding lines:** `sounding-first-playable`, `sounding-content` (scenario/mission/economy +
-  content-aware persistence, which subsumes the old world-save WI 537 → 553).
-- **Work items:** `tickets/docs/pending/<id>-<slug>/` — each has `workitem.md` (+ `plan.md`,
-  `code.md`, `reflect.md`, … as it progresses).
-
-> Path note: the ticket tree is at `/home/notdave/Documents/tickets/docs/…` in the current environment.
-
-## How to run (quick)
-
-`cargo run -p sounding -- <scene>` — e.g. `workshop` (build & drive a rover), `rover`, `dive`, `planet`,
-`play`. See [`../README.md`](../README.md) for the full list and controls.
-
-## Conventions recap (see CLAUDE.md for the authority)
-
-- Headless core: `crates/sim` (`sounding_sim`) never pulls render deps (`cargo tree -p sounding_sim`
-  clean).
-- Scale-relative physics: per-body coefficients are mass/inertia-relative **rates**; coupled rates keep
-  their ordering scale-relative too; prefer a dissipative force over deleting one.
-- **Test the shipping configuration:** rover contact/ride tests use a light editor-scale build, not the
-  heavy 3-ton fixture (heavy fixtures mask instabilities).
-- One patch version bump per work item.
-</content>
+`WI <n>`, here and in the code, is the number of a work item in a private tracker. "Toy <n>" is one of the small
+scenes the project began with.

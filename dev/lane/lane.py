@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """Sounding's visual-test lane (WI 2991).
 
-On `ai`:
+On the developer's machine:
   lane.py run --wi WI [--pose ID ...] [--repeat N] [--jobs N] [--extra-shots F,F] [--no-compare]
               [--against RUN]
-      copy the tree to ai3, build there, capture every pose off-screen on the RTX 5090, judge
+      copy the tree to the capture host, build there, capture every pose off-screen on its GPU, judge
       smoke, compare exactly with the goldens, fetch the run to tmp/lane/<run-id>/ and make a sheet
       of what moved. Exit 0 pass, 1 fail, 2 a precondition refused the run. With --against (a run
       id under tmp/lane/ or a path), also classify each pose against that run's frames by hash
       (against-<run>.json, and against-<run>.jpg with crops of each changed region), and exit by
       that verdict instead of the goldens'.
   lane.py compare RUN --against RUN
-      the same comparison for two runs already fetched; no ai3, no claim.
+      the same comparison for two runs already fetched; no capture host, no guard.
   lane.py approve RUN_DIR [--pose ID ...]
       make the run's frames goldens (default: every moved, rebaseline or new pose); the only
       command that changes dev/lane/goldens.json or the frame store.
-On `ai3` (run calls these over ssh):
+On the capture host (run calls these over ssh):
   lane.py capture ...   lane.py prune ...   lane.py treehash ...   lane.py rmrun ...
+
+`run` reads ~/.config/sounding-lane.json (or the file SOUNDING_LANE_CONFIG names):
+  {"host": "<ssh name>", "guard": ["<command>", "<argument>", ...]}
+The guard says whether the host is free for this run: it is run before the copy and again before the
+build, with {host} and {wi} replaced, and any exit but 0 refuses the run. `run` refuses without the file.
 """
 import argparse
 import datetime
@@ -34,7 +39,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import lanecore as core  # noqa: E402
 
-REMOTE = "ai3"
+CONFIG = os.environ.get("SOUNDING_LANE_CONFIG", os.path.expanduser("~/.config/sounding-lane.json"))
 LANE = "~/sounding-lane"
 REPO = os.path.dirname(os.path.dirname(HERE))
 PORTS = (7092, 7093, 7094, 7095)
@@ -51,7 +56,7 @@ def now():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-# ==== capture (ai3) ===============================================================================
+# ==== capture (on the capture host) ===============================================================
 
 class Stop(Exception):
     pass
@@ -254,7 +259,7 @@ def compare_run(manifest, poses, tree, run_dir, laneimg):
     return result
 
 
-# ==== small ai3 helpers ===========================================================================
+# ==== small capture-host helpers ==================================================================
 
 def cmd_treehash(a):
     root = os.path.abspath(a.root)
@@ -284,22 +289,39 @@ def cmd_rmrun(a):
     print(f"removed {run_dir}")
 
 
-# ==== run (ai) ====================================================================================
+# ==== run =========================================================================================
 
-def ssh(script, check=True, stream=False):
-    """Runs a script through a login shell on ai3 (PATH there needs `bash -l`)."""
-    cmd = ["ssh", "-o", "BatchMode=yes", REMOTE, "bash -l -s"]
+def ssh(host, script, check=True, stream=False):
+    """Runs a script through a login shell on the capture host (PATH there needs `bash -l`)."""
+    cmd = ["ssh", "-o", "BatchMode=yes", host, "bash -l -s"]
     if stream:
         p = subprocess.run(cmd, input=script, text=True)
         return p.returncode, ""
     p = subprocess.run(cmd, input=script, capture_output=True, text=True)
     if check and p.returncode != 0:
-        raise RuntimeError(f"ai3 script failed ({p.returncode}): {p.stderr.strip()[-2000:]}")
+        raise RuntimeError(f"{host} script failed ({p.returncode}): {p.stderr.strip()[-2000:]}")
     return p.returncode, p.stdout
 
 
-def claim_live(wi):
-    return out(["reeve", "claims", REMOTE, "--wi", str(wi)]).returncode == 0
+def lane_config(path):
+    """The lane's configuration; ValueError, naming the file, when it cannot be used."""
+    try:
+        text = core.read_text(path)
+    except OSError as e:
+        raise ValueError(f"{path}: {e.strerror}; it holds the lane's `host` and `guard`") from e
+    try:
+        return core.parse_config(text)
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from e
+
+
+def guard_refusal(argv, run=None):
+    """Why the guard refuses this run, or None when it exited 0."""
+    try:
+        rc = (run or out)(argv).returncode
+    except OSError as e:
+        return f"the guard `{' '.join(argv)}` did not run: {e.strerror}"
+    return None if rc == 0 else f"the guard `{' '.join(argv)}` exited {rc}"
 
 
 def local_tree():
@@ -319,8 +341,14 @@ def cmd_run(a):
             ref_dir = load_run(resolve_run(a.against))[0]
         except ValueError as e:
             refuse(f"--against: {e}")
-    if not claim_live(a.wi):
-        refuse(f"no live claim: `reeve claims {REMOTE} --wi {a.wi}` did not exit 0")
+    try:
+        config = lane_config(CONFIG)
+    except ValueError as e:
+        refuse(str(e))
+    host, guard = config["host"], core.guard_argv(config, a.wi)
+    why = guard_refusal(guard)
+    if why:
+        refuse(why)
     rels, code_hash = local_tree()
     commit = out(["git", "-C", REPO, "rev-parse", "HEAD"]).stdout.strip()
     dirty = "1" if out(["git", "-C", REPO, "status", "--porcelain"]).stdout.strip() else "0"
@@ -329,7 +357,7 @@ def cmd_run(a):
     os.makedirs(local_run)
     t0 = time.monotonic()
     print(f"run {run_id}: commit {commit[:12]} dirty {dirty} tree {code_hash[:12]}", flush=True)
-    rc, free = ssh("curl -s -m 20 -X POST http://127.0.0.1:8188/free -H 'Content-Type: application/json' "
+    rc, free = ssh(host, "curl -s -m 20 -X POST http://127.0.0.1:8188/free -H 'Content-Type: application/json' "
                    "-d '{\"unload_models\": true, \"free_memory\": true}' -w ' http=%{http_code}' </dev/null; echo; "
                    "nvidia-smi --query-gpu=memory.used --format=csv,noheader </dev/null", check=False)
     print(f"comfyui /free: {free.strip()}", flush=True)
@@ -341,23 +369,24 @@ def cmd_run(a):
     with open(lst, "w") as f:
         f.write("\0".join(rels) + "\0")
     sync = out(["rsync", "-rlp", "--checksum", "--from0", f"--files-from={lst}", "./",
-                f"{REMOTE}:sounding-lane/tree/"], cwd=REPO)
+                f"{host}:sounding-lane/tree/"], cwd=REPO)
     if sync.returncode != 0:
         refuse(f"rsync failed: {sync.stderr.strip()[-500:]}")
-    prune = subprocess.run(["ssh", "-o", "BatchMode=yes", REMOTE,
+    prune = subprocess.run(["ssh", "-o", "BatchMode=yes", host,
                             f"python3 -B {LANE}/tree/dev/lane/lane.py prune --root {LANE}/tree"],
                            input="\0".join(rels), capture_output=True, text=True)
     if prune.returncode != 0:
         refuse(f"prune refused: {prune.stderr.strip()[-500:]}")
-    _, remote_hash = ssh(f"python3 -B {LANE}/tree/dev/lane/lane.py treehash --root {LANE}/tree")
-    print(f"synced {len(rels)} files; {prune.stdout.strip()}; ai3 tree {remote_hash.strip()[:12]}", flush=True)
+    _, remote_hash = ssh(host, f"python3 -B {LANE}/tree/dev/lane/lane.py treehash --root {LANE}/tree")
+    print(f"synced {len(rels)} files; {prune.stdout.strip()}; {host} tree {remote_hash.strip()[:12]}", flush=True)
     if remote_hash.strip() != code_hash:
-        refuse(f"ai3's tree hash {remote_hash.strip()} is not ai's {code_hash}")
-    if not claim_live(a.wi):
-        refuse("the claim lapsed before the build")
+        refuse(f"{host}'s tree hash {remote_hash.strip()} is not this tree's {code_hash}")
+    why = guard_refusal(guard)
+    if why:
+        refuse(f"before the build, {why}")
     blog = os.path.join(local_run, "build.log")
     with open(blog, "w") as f:
-        b = subprocess.run(["ssh", "-o", "BatchMode=yes", REMOTE, "bash -l -s"], text=True, stdout=f,
+        b = subprocess.run(["ssh", "-o", "BatchMode=yes", host, "bash -l -s"], text=True, stdout=f,
                            stderr=subprocess.STDOUT,
                            input=f"cd {LANE}/tree && CARGO_TARGET_DIR=$HOME/sounding-lane/target "
                                  f"timeout -k 10 1800 cargo build --locked -p sounding\n")
@@ -369,13 +398,13 @@ def cmd_run(a):
             f"--repeat {a.repeat}", f"--jobs {a.jobs}", f"--code-hash {code_hash}", f"--commit {commit}",
             f"--dirty {dirty}"] + [f"--pose {p}" for p in a.pose] + (
             [f"--extra-shots {a.extra_shots}"] if a.extra_shots else [])
-    rc, _ = ssh(f"python3 -B {LANE}/tree/dev/lane/lane.py capture {' '.join(args)}", check=False, stream=True)
-    fetch = out(["rsync", "-r", f"{REMOTE}:sounding-lane/runs/{run_id}/", local_run + "/"])
+    rc, _ = ssh(host, f"python3 -B {LANE}/tree/dev/lane/lane.py capture {' '.join(args)}", check=False, stream=True)
+    fetch = out(["rsync", "-r", f"{host}:sounding-lane/runs/{run_id}/", local_run + "/"])
     if fetch.returncode != 0:
-        refuse(f"fetch failed: {fetch.stderr.strip()[-500:]}; ai3's run directory is kept")
+        refuse(f"fetch failed: {fetch.stderr.strip()[-500:]}; {host}'s run directory is kept")
     listing = os.path.join(local_run, "files.sha256")
     if rc != 0 or not os.path.exists(listing):
-        refuse(f"capture ended with {rc}; ai3's run directory is kept ({LANE}/runs/{run_id})")
+        refuse(f"capture ended with {rc}; {host}'s run directory is kept ({LANE}/runs/{run_id})")
     bad = []
     lines = core.read_text(listing).splitlines()
     for line in lines:
@@ -383,8 +412,8 @@ def cmd_run(a):
         if core.file_digest(os.path.join(local_run, rel)) != digest:
             bad.append(rel)
     if bad:
-        refuse(f"{len(bad)} fetched file(s) differ, e.g. {bad[:3]}; ai3's run directory is kept")
-    rm = subprocess.run(["ssh", "-o", "BatchMode=yes", REMOTE,
+        refuse(f"{len(bad)} fetched file(s) differ, e.g. {bad[:3]}; {host}'s run directory is kept")
+    rm = subprocess.run(["ssh", "-o", "BatchMode=yes", host,
                          f"python3 -B {LANE}/tree/dev/lane/lane.py rmrun --run-dir {LANE}/runs/{run_id}"],
                         input="\n".join(lines + [f"{core.file_digest(listing)}  files.sha256"]) + "\n",
                         capture_output=True, text=True)
@@ -453,7 +482,7 @@ def make_report(run_dir, compare):
     return report
 
 
-# ==== against an earlier run (ai) =================================================================
+# ==== against an earlier run ======================================================================
 
 def resolve_run(arg):
     """A run directory from a path, or from a run id under tmp/lane/."""
@@ -573,7 +602,7 @@ def cmd_compare(a):
     sys.exit(0 if result["passed"] else 1)
 
 
-# ==== approve (ai) ================================================================================
+# ==== approve =====================================================================================
 
 def cmd_approve(a):
     run_dir = os.path.abspath(a.run_dir)

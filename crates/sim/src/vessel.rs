@@ -1,7 +1,7 @@
 //! Durable vessel identity + the vessel record (WI 855, multiplayer arc).
 //!
 //! The **vessel record** is the multiplayer sync unit and the future world-save
-//! element (design: `tickets/docs/projects/sounding/multiplayer/design.md`): a
+//! element: a
 //! vessel's semantic state — structure + rails motion — stamped with the
 //! **universe time** at which it is true, so any receiver materializes it in its
 //! own time-stream by rails arithmetic alone. No positions-at-wall-times, ever.

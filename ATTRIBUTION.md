@@ -30,19 +30,20 @@ third-party license report (including transitive dependencies) can be produced w
 
 | Font | Location | Licence | Notes |
 | ---- | -------- | ------- | ----- |
-| **Fira Mono Medium** 3.206, © 2012-2015 The Mozilla Foundation and Telefonica S.A. | `crates/app/assets/fonts/FiraMono-Medium.ttf` (compiled into the app as its UI font, `crates/app/src/ui_font.rs`) | [SIL OFL 1.1](crates/app/assets/fonts/FiraMono-LICENSE) | Unmodified; the copy Bevy 0.19.1 ships in `bevy_feathers`. Bevy's own default font is an ASCII-only subset of the same face. |
+| **Fira Mono Medium** 3.206, © 2012-2015 The Mozilla Foundation and Telefonica S.A. | `FiraMono-Medium.ttf` in `crates/app/assets/fonts/` (compiled into the app as its UI font, `crates/app/src/ui_font.rs`) | [SIL OFL 1.1](crates/app/assets/fonts/FiraMono-LICENSE) | Unmodified; the copy Bevy 0.19.1 ships in `bevy_feathers`. Bevy's own default font is an ASCII-only subset of the same face. |
 
 ## Bundled assets
 
-Baked outputs from the **asset-harness** pipeline (the workflow/seed/prompt in the asset-harness
-repo is the source of truth; the files here are the cached, versioned output):
+Most are baked outputs of **asset-harness**, a separate, private asset pipeline that keeps each asset's source
+(scripts, seeds, prompts). All may be redistributed under this project's `MIT OR Apache-2.0`; the linked file in
+each folder records the tools and their terms.
 
 | Asset | Location | Notes |
 | ----- | -------- | ----- |
-| PBR material sets (`hull_panel`, `rocky_ground`) | `crates/app/assets/materials/` | see [materials/ATTRIBUTION.md](crates/app/assets/materials/ATTRIBUTION.md) |
+| PBR material sets (sixteen, four maps each) | `crates/app/assets/materials/` | albedo generated with Z-Image (Apache-2.0), the other maps derived from it; see [materials/ATTRIBUTION.md](crates/app/assets/materials/ATTRIBUTION.md) |
+| Packed terrain textures (`terrain_*.ktx2`, three) | `crates/app/assets/materials/` | the ten terrain sets above, packed into texture arrays; same terms |
 | Terrain mesh (`terrain.glb`) | `crates/app/assets/models/` | Z-Image concept → MoGe-2 depth (`Ruicheng/moge-2-vitl-normal`, MIT; DINOv2 Apache-2.0) → Blender displacement; see [models/ATTRIBUTION.md](crates/app/assets/models/ATTRIBUTION.md) |
-| Truck parts (20 `.glb` files) | `crates/app/assets/models/truck/` | scripted in Blender in the engine-spikes repository, with a seat from the mechanical kit; see [truck/ATTRIBUTION.md](crates/app/assets/models/truck/ATTRIBUTION.md) |
+| Mechanical-kit parts (22 `.glb` files) | `crates/app/assets/models/parts/` | scripted in Blender, with Z-Image surfaces (Apache-2.0); see [parts/ATTRIBUTION.md](crates/app/assets/models/parts/ATTRIBUTION.md) |
+| Truck parts (20 `.glb` files) | `crates/app/assets/models/truck/` | scripted in Blender, with a seat from the mechanical kit; see [truck/ATTRIBUTION.md](crates/app/assets/models/truck/ATTRIBUTION.md) |
 
-> Note: the generated assets' licensing follows the terms of the generating models/tools, which
-> are recorded in the asset-harness track docs. Confirm those terms before redistributing the
-> baked assets outside this project.
+The shader in `crates/app/assets/shaders/` is this project's own code.

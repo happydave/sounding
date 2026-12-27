@@ -8,6 +8,8 @@
 /saves/
 # local screenshots
 /*.png
+# One machine's own instructions for coding sessions
+/CLAUDE.local.md
 # python
 dev/**/__pycache__
 

@@ -2,8 +2,7 @@
 //! **store-and-relay** — vessel records, subspace registry, authority ledger,
 //! session leases — behind a small versioned JSON-over-HTTP protocol. It
 //! **never simulates**: times are derived arithmetically from R1 anchors, and
-//! reconciliation stays state-based end to end (design:
-//! `tickets/docs/projects/sounding/multiplayer/design.md`).
+//! reconciliation stays state-based end to end.
 //!
 //! **WI 1331 (M4a):** a second listener — the **push channel** — carries the
 //! M4 amendment's ephemeral traffic: motion frames (client → server, relayed

@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_VERSION: "1.99.0"
+
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt && rustup default "$RUST_VERSION"
+      # Several minutes, nearly all of it one file of the simulation crate.
+      - run: cargo fmt --all --check
+      - run: python3 dev/extract_test_modules.py --check 100
+
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - run: cargo test --locked -p sounding_sim -p sounding_server -p sounding_netclient -p companion
+      - name: The headless crates pull in no rendering
+        run: |
+          for crate in sounding_sim sounding_server sounding_netclient; do
+            cargo tree --locked -p "$crate" > tree.txt
+            if grep -E 'bevy_render|bevy_winit|wgpu' tree.txt; then exit 1; fi
+          done
+
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-pil fonts-dejavu-core
+      - run: /usr/bin/python3 -m unittest discover -s dev/lane
+      - run: /usr/bin/python3 -m unittest discover -s dev -p 'test_mp_*.py'
+      - run: /usr/bin/python3 -m unittest discover -s dev/mcp -p test_screenshot.py
+      - run: timeout -k 5 60 /usr/bin/python3 dev/mcp/test_bridge.py

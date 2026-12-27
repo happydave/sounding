@@ -3,10 +3,6 @@
 # tmp/gate_<tag>_<name>.log; the chain stops at the first gate that fails.
 #
 #   dev/gates.sh [tag]      tag names the log set (default: local)
-#
-# On ai, cargo is the compile guard: run this under a reeve claim with
-# REEVE_WI=<wi> and LIVE_CHECK=<wi> set (the test gate is a live check), and
-# never with ~/.cargo/bin first on PATH, which bypasses the guard.
 set -u
 
 cd "$(dirname "$0")/.." || exit 99
@@ -45,11 +41,11 @@ gate build-dev  cargo build -p sounding --features dev
 gate clippy     cargo clippy --all-targets -- -D warnings
 gate clippy-dev cargo clippy -p sounding --features dev --all-targets -- -D warnings
 gate test       cargo test --workspace
-# The visual-test lane's own unit tests (WI 2991); the lane itself runs on ai3 (README).
+# The visual-test lane's own unit tests (WI 2991); the lane itself needs a GPU host (docs/visual-tests.md).
 gate lane-py    env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev/lane
 # The multiplayer e2e harness's screenshot copy (WI 3068).
 gate mp-e2e-py  env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev -p test_mp_e2e.py
-# The scripted fly-in's pilot and checks (WI 3326); the fly-in itself needs a GPU host (README).
+# The scripted fly-in's pilot and checks (WI 3326); the fly-in itself needs a GPU host (docs/multiplayer.md).
 gate mp-flyin-py env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev -p test_mp_flyin.py
 # The dev MCP bridge's screenshot wait (WI 3069).
 gate mcp-py     env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev/mcp -p test_screenshot.py

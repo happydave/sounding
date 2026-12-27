@@ -16,11 +16,36 @@ FAILING = ("moved", "rebaseline", "new", "unstable", "smoke-fail")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
-# ---- poses and plans -----------------------------------------------------------------------------
-
 def read_text(path):
     with open(path, errors="replace") as f:
         return f.read()
+
+
+# ---- configuration -------------------------------------------------------------------------------
+
+def parse_config(text):
+    """The lane's configuration, {"host": str, "guard": [str, ...]}. Raises ValueError. A guard is
+    never optional: an absent one would let a run start on a host that is in use."""
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"not JSON: {e}") from e
+    if not isinstance(doc, dict):
+        raise ValueError("not a JSON object")
+    host, guard = doc.get("host"), doc.get("guard")
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("`host` must be a non-empty string")
+    if not isinstance(guard, list) or not guard or not all(isinstance(a, str) and a.strip() for a in guard):
+        raise ValueError("`guard` must be a non-empty list of non-empty strings")
+    return {"host": host, "guard": guard}
+
+
+def guard_argv(config, wi):
+    """The guard's argument list for one run."""
+    return [a.replace("{host}", config["host"]).replace("{wi}", str(wi)) for a in config["guard"]]
+
+
+# ---- poses and plans -----------------------------------------------------------------------------
 
 
 def load_poses(text):
@@ -138,7 +163,7 @@ def prune_targets(root, expected_root, keep, existing):
 
 def may_remove_run(run_dir, runs_root, verified, present):
     """Whether a fetched run directory may be removed: it is directly under the runs root and
-    every file in it was verified on `ai` by hash (`verified` and `present` map path to digest)."""
+    every file in it was verified on the developer's machine by hash (`verified` and `present` map path to digest)."""
     if not run_dir or not runs_root:
         return False, "no path given"
     real = os.path.realpath(run_dir)

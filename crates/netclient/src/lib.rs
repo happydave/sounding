@@ -4,9 +4,8 @@
 //! plugin and the WI 858 headless resident participant.
 //!
 //! Wire contract: `sounding_server`'s `router.rs` module docs (protocol v4).
-//! Design: `tickets/docs/projects/sounding/multiplayer/design.md` and the M4
-//! amendment `design-m4.md` (WI 1331: the push channel, engagements,
-//! presences, the adjudicator role).
+//! Protocol v4 (WI 1331) adds the push channel, engagements, presences and the
+//! adjudicator role.
 //!
 //! Layers, deliberately separable:
 //! - [`NetClient`] — thin blocking protocol calls (one HTTP request each).

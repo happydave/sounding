@@ -1,6 +1,6 @@
 //! Shared-active-engagement wire types (WI 1331, multiplayer M4a).
 //!
-//! The M4 amendment (`tickets/docs/projects/sounding/multiplayer/design-m4.md`)
+//! The M4 amendment to the multiplayer design
 //! reintroduces live motion under one rule: **an overlay, never the truth**.
 //! A [`MotionFrame`] is an ephemeral, latest-wins rendering/adjudication feed
 //! for vessels inside an engagement — never persisted, never a persist
